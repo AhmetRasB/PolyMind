@@ -41,6 +41,20 @@ function withProjectName(records: ProjectRecord[], projectId: string, displayNam
   return records.map((record) => (record.id === projectId ? { ...record, displayName } : record));
 }
 
+/**
+ * POLYMIND: the server's own reason for a refused write ("The name is too long ..."), already in the reader's language.
+ * Without it the toast said that the change could not be confirmed, although the server had refused it.
+ */
+export function projectRefusalText(error: Error & { details?: unknown }): string | undefined {
+  const code = (error.details as { code?: unknown } | null | undefined)?.code;
+  if (typeof code !== "string") {
+    return undefined;
+  }
+  return code === "project_not_found"
+    ? t("projectsPage.actionErrors.projectMissing")
+    : formatUiError(error) || undefined;
+}
+
 function showProjectWriteError(
   project: ProjectRecord,
   action: "rename" | "remove" | "deleteCheckout",
@@ -58,6 +72,8 @@ function showProjectWriteError(
       response.message.startsWith("Project checkout is still referenced by ")
     ) {
       rejection = t("projectsPage.actionErrors.checkoutInUse");
+    } else {
+      rejection = projectRefusalText(response);
     }
   }
   showToast({
@@ -89,6 +105,7 @@ export class ProjectsModel {
   browserOpen = false;
   pendingAccess: { role: string; projectId: string; enabled: boolean } | null = null;
   pendingRename: ProjectsRenameParams | null = null;
+  private changedElsewhere = false;
   private readonly renameDrafts = new Map<string, string>();
   readonly browser: PlaceBrowserState;
   gateway!: ReturnType<typeof useGatewayPage>;
@@ -245,10 +262,24 @@ export class ProjectsModel {
       operation: null,
       pendingAccess: null,
     });
-    if (changed) {
+    const changedElsewhere = this.changedElsewhere;
+    this.changedElsewhere = false;
+    if (changed || changedElsewhere) {
       void projectsForGateway(this.context.gateway).refresh(true);
       await this.load({ afterChange: true });
     }
+  }
+
+  /** POLYMIND: another window changed the projects. While this window writes, the read waits for its end. */
+  refreshFromOtherWindow() {
+    if (!this.listLoaded) {
+      return;
+    }
+    if (this.operation !== null) {
+      this.changedElsewhere = true;
+      return;
+    }
+    void this.load({ afterChange: true });
   }
 
   openBrowser() {

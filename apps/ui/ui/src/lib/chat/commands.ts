@@ -19,6 +19,7 @@ import { registerChatGoalsEnglish } from "../../i18n/locales/en-chat-goals.ts";
 import { registerModelControlsEnglish } from "../../i18n/locales/en-model-controls.ts";
 import { registerSessionOrganizationSharedEnglish } from "../../i18n/locales/en-session-organization-shared.ts";
 import { registerEnglishCatalog } from "../reactive/i18n.ts";
+import { foldSearchText } from "../search-fold.ts";
 import { ct, type ChatKey } from "../../polymind/chat/i18n.ts"; // POLYMIND
 
 registerChatCommandsEnglish();
@@ -449,9 +450,9 @@ const TIER_ORDER: Record<SlashCommandTier, number> = {
 const NON_MATCHING_COMMAND_RANK = 4;
 
 function getSlashCommandRelevance(command: SlashCommandDef, filter: string): number {
-  const query = filter.normalize("NFC");
+  const query = foldSearchText(filter);
   const names = [command.name, ...(command.aliases ?? []), getSlashCommandTitle(command)].map(
-    (name) => normalizeLowercaseStringOrEmpty(name).normalize("NFC"),
+    (name) => foldSearchText(name),
   );
   if (names.some((name) => name === query)) {
     return 0;
@@ -462,9 +463,7 @@ function getSlashCommandRelevance(command: SlashCommandDef, filter: string): num
   if (names.some((name) => name.includes(query))) {
     return 2;
   }
-  return normalizeLowercaseStringOrEmpty(getSlashCommandDescription(command))
-    .normalize("NFC")
-    .includes(query)
+  return foldSearchText(getSlashCommandDescription(command)).includes(query)
     ? 3
     : NON_MATCHING_COMMAND_RANK;
 }
@@ -477,7 +476,7 @@ export function getSlashCommandCompletions(
     allowImmediateInlineCommands?: boolean;
   },
 ): SlashCommandDef[] {
-  const lower = normalizeLowercaseStringOrEmpty(filter);
+  const lower = foldSearchText(filter);
   const catalog = options?.commands ?? SLASH_COMMANDS;
   let commands = options?.inlineOnly
     ? catalog.filter(
@@ -532,7 +531,7 @@ export function findInlineSlashCompletion(
   }
   const query = match[1] ?? "";
   if (end > boundedCaret) {
-    const word = normalizeLowercaseStringOrEmpty(text.slice(start + 1, end).replace(/:$/u, ""));
+    const word = foldSearchText(text.slice(start + 1, end).replace(/:$/u, ""));
     if (!commands.some((command) => getSlashCommandRelevance(command, word) <= 1)) {
       end = boundedCaret;
     }
@@ -558,26 +557,20 @@ export function getSkillCommandCompletions(
   filter: string,
   commands: readonly SlashCommandDef[] = SLASH_COMMANDS,
 ): SlashCommandDef[] {
-  const lower = normalizeLowercaseStringOrEmpty(filter).normalize("NFC");
+  const lower = foldSearchText(filter);
   const normalized = lower.replace(/[\s_]+/gu, "-");
   return commands
     .filter(isReferenceableSkill)
     .filter((command) => {
-      const displayName = normalizeLowercaseStringOrEmpty(getSkillDisplayName(command)).normalize(
-        "NFC",
-      );
+      const displayName = foldSearchText(getSkillDisplayName(command));
       const displayLookup = displayName.replace(/[\s_]+/gu, "-");
-      const commandLookup = normalizeLowercaseStringOrEmpty(command.name)
-        .normalize("NFC")
-        .replace(/[\s_]+/gu, "-");
+      const commandLookup = foldSearchText(command.name).replace(/[\s_]+/gu, "-");
       return (
         !lower ||
         displayName.includes(lower) ||
         displayLookup.includes(normalized) ||
         commandLookup.startsWith(normalized) ||
-        normalizeLowercaseStringOrEmpty(getSlashCommandDescription(command))
-          .normalize("NFC")
-          .includes(lower)
+        foldSearchText(getSlashCommandDescription(command)).includes(lower)
       );
     })
     .toSorted((left, right) => getSkillDisplayName(left).localeCompare(getSkillDisplayName(right)));
@@ -607,11 +600,12 @@ export function parseSlashCommand(text: string): ParsedSlashCommand | null {
     return null;
   }
 
-  const normalizedName = normalizeLowercaseStringOrEmpty(name);
+  // POLYMIND: Turkish capitals name the same command ("/İNİT" is /init).
+  const normalizedName = foldSearchText(name);
   const command = SLASH_COMMANDS.find(
     (cmd) =>
-      cmd.name === normalizedName ||
-      cmd.aliases?.some((alias) => normalizeLowercaseStringOrEmpty(alias) === normalizedName),
+      foldSearchText(cmd.name) === normalizedName ||
+      cmd.aliases?.some((alias) => foldSearchText(alias) === normalizedName),
   );
   if (!command) {
     return null;

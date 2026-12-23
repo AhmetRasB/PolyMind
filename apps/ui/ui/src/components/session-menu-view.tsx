@@ -19,6 +19,7 @@ import { useSessionSnoozeEntries } from "./session-menu-snooze.tsx";
 import { HeaderSearch } from "./solid/header-search.tsx";
 import { Icon, type IconName } from "./solid/icon.tsx";
 import type { MenuControls, MenuEntry, MenuItem } from "./solid/menu.tsx";
+import { foldSearchText } from "../lib/search-fold.ts";
 
 registerSessionMenuEnglish();
 
@@ -214,9 +215,9 @@ export function useSessionMenuEntries(
     </div>,
   );
   function groupOptions(): MenuEntry[] {
-    const terms = groupQuery().trim().toLocaleLowerCase().normalize("NFC").split(/\s+/u);
+    const terms = foldSearchText(groupQuery()).split(/\s+/u);
     const groups = state.groups.filter((group) =>
-      terms.every((term) => group.toLocaleLowerCase().normalize("NFC").includes(term)),
+      terms.every((term) => foldSearchText(group).includes(term)),
     );
     const choices = groups.map((group) => ({
       label: group,

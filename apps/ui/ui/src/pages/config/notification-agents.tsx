@@ -9,6 +9,7 @@ import { SettingsRow, type SettingIdentifier } from "../../components/solid/sett
 import { normalizeAgentLabel } from "../../lib/agents/display.ts";
 import type { AgentCapability } from "../../lib/agents/index.ts";
 import { t } from "../../lib/reactive/i18n.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 export type NotificationAgentCatalog = Pick<
   AgentCapability["state"],
@@ -145,10 +146,10 @@ function AgentSelectionDialog(
     return missing.length ? rows.concat(missing) : rows;
   });
   const rows = createMemo(() => {
-    const search = query().trim().toLocaleLowerCase();
+    const search = foldSearchText(query());
     return search
       ? options().filter((agent) =>
-          [agent.name, agent.id].some((value) => value.toLocaleLowerCase().includes(search)),
+          [agent.name, agent.id].some((value) => foldSearchText(value).includes(search)),
         )
       : options();
   });

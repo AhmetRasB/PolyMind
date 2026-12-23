@@ -30,6 +30,7 @@ import {
   type WorkshopStartView,
   type WorkshopView,
 } from "./view-shared.tsx";
+import { searchTextIncludes } from "../../lib/search-fold.ts";
 
 const SORTS: readonly WorkshopSort[] = ["uses", "recent", "name"];
 const FILTERS: readonly WorkshopFilter[] = ["active", "archived"];
@@ -279,8 +280,7 @@ function LearnedSkills(
     onQuery: (query: string) => void;
   },
 ) {
-  const needle = () => props.query.trim().toLowerCase();
-  const matches = (text: string) => !needle() || text.toLowerCase().includes(needle());
+  const matches = (text: string) => searchTextIncludes(text, props.query);
   const rows = createMemo(() =>
     props.library[props.view().filter].filter((skill) =>
       matches("description" in skill ? skill.name + " " + skill.description : skill.name),
@@ -346,7 +346,7 @@ function LearnedSkills(
           fallback={
             <SettingsEmpty
               message={t(
-                needle()
+                props.query.trim()
                   ? "skillWorkshop.skills.noMatches"
                   : props.view().filter === "active"
                     ? "skillWorkshop.skills.noneActive"

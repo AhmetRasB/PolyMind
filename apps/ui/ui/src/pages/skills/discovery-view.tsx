@@ -29,6 +29,7 @@ import {
 } from "./skill-status.tsx";
 import "../../styles/skills-discovery.css";
 import type { SkillsPresentation, SkillsProps } from "./view-types.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 registerSkillsBrowserEnglish();
 
@@ -294,15 +295,12 @@ export function SkillDiscovery(props: SkillsProps) {
     return { installed: items, remote: remoteRows };
   });
   const installed = createMemo(() => {
-    const filter = props.state.clawhubSearchQuery.trim().toLowerCase().normalize("NFC");
+    const filter = foldSearchText(props.state.clawhubSearchQuery);
     return catalog().installed.filter(
       (entry) =>
         entry.remote ||
         !filter ||
-        `${entry.name} ${entry.description} ${entry.attribution}`
-          .toLowerCase()
-          .normalize("NFC")
-          .includes(filter),
+        foldSearchText(`${entry.name} ${entry.description} ${entry.attribution}`).includes(filter),
     );
   });
   const hasInstalled = createMemo(() => catalog().installed.length > 0);

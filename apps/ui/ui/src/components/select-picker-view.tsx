@@ -34,6 +34,7 @@ import { MenuNavigationError } from "./solid/menu-navigation-error.tsx";
 import { useOverlayControl } from "./solid/overlay-control.ts";
 import { createPhoneSheetLayout } from "./solid/phone-sheet-layout.ts";
 import "./solid/overlay.css";
+import { foldSearchText } from "../lib/search-fold.ts";
 
 type Section<Option> = { group?: PickerGroup; options: Option[]; expanded: boolean };
 const PickerWindow = lazy(() => import("./select-picker-window.tsx"));
@@ -47,7 +48,6 @@ const sheetAdapter: OverlayNativeAdapter = {
     surface.hidden = true;
   },
 };
-const normalizeSearch = (value: string) => value.toLocaleLowerCase().normalize("NFC");
 
 export function PickerContent<Option extends PickerOption>(props: {
   params: PickerParams<Option>;
@@ -130,13 +130,13 @@ export function PickerContent<Option extends PickerOption>(props: {
   const searchText = createMemo(
     () =>
       catalog().map(({ option, group }) =>
-        normalizeSearch([option.label, option.value, option.description, group?.label].join(" ")),
+        foldSearchText([option.label, option.value, option.description, group?.label].join(" ")),
       ),
     { lazy: true },
   );
   const sections = createMemo(
     () => {
-      const search = normalizeSearch(query().trim());
+      const search = foldSearchText(query().trim());
       const terms = search ? search.split(/\s+/u) : [];
       const text = search ? searchText() : undefined;
       const ungrouped: Section<Option> = { options: [], expanded: true };

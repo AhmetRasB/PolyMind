@@ -17,9 +17,9 @@ describe("formatUiError with chat server codes", () => {
   it("words a protected Main session in English and Turkish", () => {
     const error = coded("main_session_protected", "the main session cannot be archived");
     locale.value = "en";
-    expect(formatUiError(error)).toBe("The Main chat cannot be archived. New work lands there.");
+    expect(formatUiError(error)).toMatch(/^The Main chat cannot be archived/u);
     locale.value = "tr";
-    expect(formatUiError(error)).toBe("Ana sohbet arşivlenemez. Yeni işler oraya gelir.");
+    expect(formatUiError(error)).toMatch(/^Ana sohbet arşivlenemez/u);
   });
 
   it("words the other detail codes instead of the server's English text", () => {

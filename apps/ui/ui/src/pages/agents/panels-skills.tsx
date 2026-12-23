@@ -1,4 +1,3 @@
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import { normalizeStringEntries } from "@openclaw/normalization-core/string-normalization";
 import {
   Errored,
@@ -37,6 +36,7 @@ import { SkillStatusChips } from "../skills/skill-status.tsx";
 import type { AgentsPageView } from "./agents-page-state.ts";
 import { AgentPanelAction, type AgentConfigState } from "./panel-ui.tsx";
 import { ReportedAgentSkillsResetError } from "./skills.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 registerSettingsEnglish();
 
@@ -147,12 +147,10 @@ function AgentSkillsContent(
   const searchableSkills = createMemo(() =>
     rawSkills().map((skill) => ({
       skill,
-      text: normalizeLowercaseStringOrEmpty(
-        [skill.name, skill.description, skill.source].join(" "),
-      ).normalize("NFC"),
+      text: foldSearchText([skill.name, skill.description, skill.source].join(" ")),
     })),
   );
-  const filter = createMemo(() => normalizeLowercaseStringOrEmpty(params.filter).normalize("NFC"));
+  const filter = createMemo(() => foldSearchText(params.filter));
   const filtered = createMemo(
     () =>
       filter()

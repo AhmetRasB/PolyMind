@@ -4,6 +4,18 @@ import type { ApplicationGateway } from "../app/gateway.ts";
 import { createGatewayConnectionLifecycle } from "./gateway-connection-lifecycle.ts";
 import { canCallGatewayMethod } from "./gateway-methods.ts";
 
+/**
+ * POLYMIND: true for an event after which project lists must be read again. The server announces a project that was
+ * added, renamed or removed (in this window or another one) as `sessions.changed` with the reason "projects".
+ */
+export function refreshesProjects(event: { event: string; payload?: unknown }): boolean {
+  return (
+    event.event === "config.changed" ||
+    (event.event === "sessions.changed" &&
+      (event.payload as { reason?: unknown } | null | undefined)?.reason === "projects")
+  );
+}
+
 type ProjectCatalogSnapshot = {
   result: ProjectsListResult | null;
   ready: boolean;
@@ -147,7 +159,7 @@ export function projectsForGateway(gateway: ApplicationGateway): ProjectCatalog 
           }
         });
         const unsubscribeEvents = gateway.subscribeEvents((event) => {
-          if (event.event === "config.changed") {
+          if (refreshesProjects(event)) {
             void refresh(true);
           }
         });

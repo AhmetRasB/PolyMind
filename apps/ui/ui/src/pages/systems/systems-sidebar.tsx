@@ -19,6 +19,7 @@ import {
   type SystemsStatusFilter,
 } from "./systems-state.ts";
 import { systemMeasurements } from "./systems-telemetry.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 registerEnglishCatalog(registerSystemsEnglish);
 
@@ -124,9 +125,7 @@ function SystemsInventory(props: { controller: Systems }) {
     latest(inventoryRead.read);
     return null;
   };
-  const query = createMemo(() =>
-    controller().state.query.trim().toLocaleLowerCase().normalize("NFC"),
-  );
+  const query = createMemo(() => foldSearchText(controller().state.query));
   const rows = createMemo(() => {
     const sortMode = controller().state.sortMode;
     return controller()
@@ -143,7 +142,7 @@ function SystemsInventory(props: { controller: Systems }) {
             row.environment.id,
             systemPlatform(row) ?? "",
             row.environment.platform ?? row.node?.platform ?? "",
-          ].some((value) => value.toLocaleLowerCase().normalize("NFC").includes(query()))
+          ].some((value) => foldSearchText(value).includes(query()))
         );
       })
       .toSorted((a, b) => {

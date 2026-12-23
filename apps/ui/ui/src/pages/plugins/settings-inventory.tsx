@@ -18,13 +18,14 @@ import { pluginRowKey, renderPluginRowMessage } from "./plugin-row-message.tsx";
 import { PluginArtTile } from "./presentation.tsx";
 import { PluginRetryError } from "./settings-retry-error.tsx";
 import type { InventoryProps } from "./settings-view.tsx";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 const AdvancedSettings = lazy(() => import("./settings-advanced.tsx"), {
   export: "AdvancedSettings",
 });
 
 function InstalledInventory(props: InventoryProps): JSX.Element {
-  const query = createMemo(() => props.query.trim().toLocaleLowerCase().normalize("NFC"));
+  const query = createMemo(() => foldSearchText(props.query));
   const plugins = createMemo(() =>
     (props.result?.plugins ?? [])
       .filter(
@@ -32,7 +33,7 @@ function InstalledInventory(props: InventoryProps): JSX.Element {
           plugin.installed &&
           (!query() ||
             [plugin.name, plugin.id, plugin.description, plugin.packageName].some((value) =>
-              value?.toLocaleLowerCase().normalize("NFC").includes(query()),
+              foldSearchText(value).includes(query()),
             )),
       )
       .toSorted((left, right) => left.name.localeCompare(right.name)),

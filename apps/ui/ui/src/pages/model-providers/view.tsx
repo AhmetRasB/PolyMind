@@ -39,6 +39,7 @@ import {
 } from "./provider-row.tsx";
 import { hasVerifiedProvider, isProviderUsable, renderMutationMessage } from "./view-status.tsx";
 import type { ModelProvidersViewProps } from "./view-types.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 registerEnglishCatalog(registerSettingsEnglish);
 registerRouteSubtitlesEnglish();
@@ -298,11 +299,11 @@ function ProviderAccess(props: ModelProvidersViewProps) {
   const targetId = createSettingsTargetId();
   const routeQuery = createMemo(() => props.providerQuery ?? "");
   const [search, setSearch] = createSignal(() => routeQuery());
-  const query = () => search().trim().toLocaleLowerCase().normalize("NFC");
+  const query = () => foldSearchText(search());
   const matchingCards = createMemo(() =>
     props.cards.filter((card) =>
       [card.id, card.displayName, ...card.credentialProviderIds].some((value) =>
-        value.toLocaleLowerCase().normalize("NFC").includes(query()),
+        foldSearchText(value).includes(query()),
       ),
     ),
   );

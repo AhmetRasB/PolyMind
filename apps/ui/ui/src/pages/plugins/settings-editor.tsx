@@ -34,6 +34,7 @@ import "./settings-editor.css";
 import { renderPluginDetailBreadcrumb } from "./detail-shell.tsx";
 import { pluginEntryValue, type PluginSettingsEditorModel } from "./settings-model.ts";
 import { PluginSettingsReadStatus } from "./settings-read-status.tsx";
+import { searchTextIncludes } from "../../lib/search-fold.ts";
 
 registerPluginManagementEnglish();
 export type PluginSettingsField = ConfigLeafField & {
@@ -234,7 +235,7 @@ function PluginSettingsGroups(props: GroupsProps) {
       (a, b) => (a.order ?? 0) - (b.order ?? 0),
     ),
   );
-  const query = () => props.query.trim().toLocaleLowerCase().normalize("NFC");
+  const query = () => props.query.trim();
   const fields = createMemo(() =>
     object()
       .fields.flatMap((field) => flattenConfigLeafFields(field, String(field.path.at(-1))))
@@ -242,16 +243,15 @@ function PluginSettingsGroups(props: GroupsProps) {
         (field) =>
           !query() ||
           matchesNodeSearch({ ...field, criteria: { text: query(), tags: [] } }) ||
-          [
-            field.path.slice(4).join("."),
-            field.label,
-            field.help,
-            groups().find((group) => group.properties.includes(field.property))?.title,
-          ]
-            .join(" ")
-            .toLocaleLowerCase()
-            .normalize("NFC")
-            .includes(query()),
+          searchTextIncludes(
+            [
+              field.path.slice(4).join("."),
+              field.label,
+              field.help,
+              groups().find((group) => group.properties.includes(field.property))?.title,
+            ].join(" "),
+            query(),
+          ),
       ),
   );
   const sections = createMemo(() => [
@@ -370,13 +370,13 @@ export function PluginSettingsEditor(props: PluginSettingsEditorProps) {
   const permissionFields = createMemo(
     () =>
       props.permissions?.fields.filter((field) => {
-        const search = query().trim().toLocaleLowerCase().normalize("NFC");
+        const search = query().trim();
         return (
           !search ||
-          `${t("pluginsPage.editor.permissions")} ${field.label} ${field.help ?? ""}`
-            .toLocaleLowerCase()
-            .normalize("NFC")
-            .includes(search) ||
+          searchTextIncludes(
+            `${t("pluginsPage.editor.permissions")} ${field.label} ${field.help ?? ""}`,
+            search,
+          ) ||
           matchesNodeSearch({ ...field, criteria: { text: search, tags: [] } })
         );
       }) ?? [],

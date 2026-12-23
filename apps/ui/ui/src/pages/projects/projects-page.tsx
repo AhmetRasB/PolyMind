@@ -26,6 +26,7 @@ import { shortenHomePath } from "../../lib/path-display.ts";
 import { projectAgentRowContext } from "../../lib/reactive/agent-row-context.ts";
 import { projectCallbackOwner } from "../../lib/reactive/callback-owner.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
+import { refreshesProjects } from "../../lib/projects.ts";
 import { projectRuntimeConfig } from "../../lib/reactive/domain-capabilities.ts";
 import { useGatewayPage } from "../../lib/reactive/gateway-page.ts";
 import { t } from "../../lib/reactive/i18n.ts";
@@ -96,6 +97,12 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
   const runtimeConfig = projectRuntimeConfig(model.context.runtimeConfig);
   onSettled(() => {
     void model.context.runtimeConfig.ensureDisplayLoaded();
+    // POLYMIND: a project added, renamed or removed in another window shows here too.
+    return model.context.gateway.subscribeEvents((event) => {
+      if (refreshesProjects(event)) {
+        model.refreshFromOtherWindow();
+      }
+    });
   });
 
   const receipt = createMemo(() => view().listRead);

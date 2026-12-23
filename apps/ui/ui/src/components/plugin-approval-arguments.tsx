@@ -10,8 +10,7 @@ import { t } from "../lib/reactive/i18n.ts";
 // POLYMIND: write/edit approvals carry a unified diff; render it as a diff, not raw text.
 import { looksLikeUnifiedDiff } from "../polymind/coding/diff-view.tsx";
 import { ApprovalDiff } from "../polymind/coding/approval-diff.tsx";
-
-const TRUNCATION_MARKER = "…[truncated]";
+import { isTruncatedApprovalDetail } from "./plugin-approval-truncation.ts";
 
 export function PluginApprovalArguments(props: { approval: ExecApprovalRequest }) {
   const application = useOptionalApplication();
@@ -24,7 +23,7 @@ export function PluginApprovalArguments(props: { approval: ExecApprovalRequest }
   };
   const truncated = () =>
     props.approval.pluginHasReviewEvidence === true &&
-    props.approval.pluginDetail?.endsWith(TRUNCATION_MARKER) === true;
+    isTruncatedApprovalDetail(props.approval.pluginDetail);
 
   async function showAll() {
     const id = props.approval.id;

@@ -24,6 +24,7 @@ import {
 } from "./role-catalog.ts";
 import { RoleAvatar, profileLabel } from "./role-person.tsx";
 import type { RoleProfile, RolesState } from "./use-roles.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 export type RoleDialog =
   | { kind: "create" }
@@ -547,14 +548,14 @@ function AssignPeopleDialog(props: DialogProps) {
   const [query, setQuery] = createSignal("");
   const picked = selection();
   const people = createMemo(() => {
-    const needle = query().trim().toLowerCase();
+    const needle = foldSearchText(query());
     return props.roles
       .profiles()
       .filter(
         (profile) =>
           !needle ||
-          profileLabel(profile).toLowerCase().includes(needle) ||
-          Boolean(profile.githubIdentity?.login.toLowerCase().includes(needle)),
+          foldSearchText(profileLabel(profile)).includes(needle) ||
+          foldSearchText(profile.githubIdentity?.login).includes(needle),
       );
   });
   const chosen = () =>

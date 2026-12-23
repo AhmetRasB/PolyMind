@@ -19,6 +19,7 @@ import { createPickerScrollRef, PickerSkeleton } from "./picker.tsx";
 import { environmentCapabilityLabels } from "./place-facts.ts";
 import { DevicePoolIcon, EnvironmentDeviceIcon } from "./where-chip-icons.tsx";
 import type { WhereChipProps } from "./where-chip.tsx";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 function ConnectDeviceIcon() {
   return (
@@ -98,12 +99,9 @@ export function WherePickerContent(props: Omit<WhereChipProps, "ref">) {
   const inventoryRead = createMemo(() => inventoryCompletion().promise?.then(() => null));
   const view = createMemo(() => {
     const localName = props.params.gateway.gatewayName.trim() || t("newSession.local");
-    const query = props.params.place.browser.environmentQuery
-      .trim()
-      .toLocaleLowerCase()
-      .normalize("NFC");
+    const query = foldSearchText(props.params.place.browser.environmentQuery);
     const matches = (...values: (string | undefined)[]) =>
-      values.some((value) => value?.toLocaleLowerCase().normalize("NFC").includes(query));
+      values.some((value) => foldSearchText(value).includes(query));
     const showLocal = matches(
       t("newSession.local"),
       t("newSession.gatewayHost"),

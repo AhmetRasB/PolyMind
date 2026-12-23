@@ -12,6 +12,7 @@ import { ModelProviderIcon } from "../../lib/reactive/provider-presentation.tsx"
 import { PluginCatalogGrid } from "../plugins/catalog-grid.tsx";
 import type { LoginProvider } from "./login-providers.ts";
 import "../../styles/plugins.css";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 const POPULAR_FALLBACK_SIZE = 8;
 
@@ -56,7 +57,7 @@ export function ProviderCatalog(props: {
     const featured = props.providers.filter((provider) => provider.featured);
     return featured.length ? featured : props.providers.slice(0, POPULAR_FALLBACK_SIZE);
   });
-  const needle = () => query().trim().toLocaleLowerCase().normalize("NFC");
+  const needle = () => foldSearchText(query());
   const shown = createMemo(() =>
     needle()
       ? props.providers.filter((provider) =>
@@ -65,7 +66,7 @@ export function ProviderCatalog(props: {
             provider.label,
             ...provider.authProviders.flatMap((id) => [id, providerDisplayLabel(id)]),
             ...provider.choices.map((choice) => choice.label),
-          ].some((text) => text.toLocaleLowerCase().normalize("NFC").includes(needle())),
+          ].some((text) => foldSearchText(text).includes(needle())),
         )
       : showAll()
         ? props.providers

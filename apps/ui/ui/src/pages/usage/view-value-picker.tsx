@@ -17,6 +17,7 @@ import {
 } from "../../lib/ime.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { nativeListener } from "../../lib/solid-native-listener.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 export type UsageValueOption = {
   value: string;
@@ -40,8 +41,6 @@ export type UsageValuePickerConfig = {
   controls?: MenuControls;
 };
 
-const normalize = (value: string) => value.toLocaleLowerCase().normalize("NFC");
-
 export function createUsageValuePicker(config: UsageValuePickerConfig, closeMenu?: () => void) {
   const controls = config.controls ?? createMenuControls();
   const [query, setQuery] = createSignal("");
@@ -59,13 +58,13 @@ export function createUsageValuePicker(config: UsageValuePickerConfig, closeMenu
   };
   const rowId = (value: string) => `${config.id}:value:${encodeURIComponent(value)}`;
   const rows = createMemo(() => {
-    const terms = normalize(query().trim()).split(/\s+/u).filter(Boolean);
+    const terms = foldSearchText(query()).split(/\s+/u).filter(Boolean);
     const pinnedSet = pinnedAtOpen();
     const matches = config
       .options()
       .filter((option) =>
         terms.every((term) =>
-          normalize([option.label, option.value, option.secondary ?? ""].join(" ")).includes(term),
+          foldSearchText([option.label, option.value, option.secondary ?? ""].join(" ")).includes(term),
         ),
       );
     const byCount = (a: UsageValueOption, b: UsageValueOption) =>

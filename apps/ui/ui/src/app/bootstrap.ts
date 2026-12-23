@@ -68,6 +68,7 @@ import type { EarlyApplicationGateway } from "./early-gateway.ts";
 import { startGatewayPageActivation } from "./gateway-page-activation.ts";
 import { startGatewayPresenceActivity } from "./gateway-presence-activity.ts";
 import { createApplicationGateway } from "./gateway-store.ts";
+import { syncWindowLanguage } from "./window-language.ts";
 import { createGuestWelcome } from "./guest-welcome-handle.ts";
 import { startControlUiInteractionTiming } from "./interaction-timing.ts";
 import { startLinkReaderRouting } from "./link-reader-routing.ts";
@@ -228,6 +229,8 @@ export function bootstrapApplication(
       void i18n.setLocale(settings.locale);
     }
   }
+  // POLYMIND: the server's own texts follow a language switch without a reconnect.
+  startupLifecycle.addDisposer(syncWindowLanguage(gateway, i18n));
   let firstPreferencesConnection = true;
   const stopBootstrapPreferences = gateway.subscribe((snapshot) => {
     if (snapshot.phase !== "connected" || !snapshot.client || !firstPreferencesConnection) {

@@ -1,4 +1,3 @@
-import { normalizeLowercaseStringOrEmpty } from "@openclaw/normalization-core/string-coerce";
 import type { JSX } from "@solidjs/web";
 import {
   createMemo,
@@ -37,6 +36,7 @@ import { SkillDiscovery } from "./discovery-view.tsx";
 import { SkillPageBoundary } from "./skill-page-boundary.tsx";
 import { SkillTile, SkillStateStatus, verdictForSkill, verdictStatus } from "./skill-status.tsx";
 import type { SkillsProps, SkillsStatusFilter } from "./view-types.ts";
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 registerSkillsBrowserEnglish();
 registerSkillLibraryEnglish();
@@ -120,12 +120,10 @@ export function Skills(props: SkillsProps) {
       props.state.skillsStatusFilter === "all"
         ? items
         : items.filter((skill) => skillStatus(skill) === props.state.skillsStatusFilter);
-    const filter = normalizeLowercaseStringOrEmpty(props.state.skillsFilter).normalize("NFC");
+    const filter = foldSearchText(props.state.skillsFilter);
     return filter
       ? afterStatus.filter((skill) =>
-          normalizeLowercaseStringOrEmpty([skill.name, skill.description, skill.source].join(" "))
-            .normalize("NFC")
-            .includes(filter),
+          foldSearchText([skill.name, skill.description, skill.source].join(" ")).includes(filter),
         )
       : afterStatus;
   };

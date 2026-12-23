@@ -458,6 +458,57 @@ mod tests {
         ]);
     }
 
+    /// QA17-C 1: text after a quoted value, other quotation marks, objects, `--` and `;` before a comment.
+    #[test]
+    fn a_setting_with_text_around_its_value_gives_no_title() {
+        for name in ["salt", "sess", "csrf", "nonce", "dsn", "license", "lisans", "oturum", "auth", "key", "token", "pass"] {
+            gives_none([
+                format!("{name}: \"swordfish\" does not work"),
+                format!("{name}: 'swordfish' is rejected, why?"),
+                format!("{name}: \"sword fish\" does not work"),
+                format!("{name}: “swordfish” does not work"),
+                format!("app.{name}: \"swordfish\" fails on start"),
+                format!("curl -d \"{{\\\"{name}\\\":\\\"swordfish\\\"}}\" h.invalid fails"),
+                format!("\"{{\\\"{name}\\\": \\\"swordfish\\\"}}\""),
+                format!("«{name}»: swordfish"),
+                format!("“{name}”: swordfish is what I use"),
+                format!("‘{name}’: swordfish is what I use"),
+                format!("&quot;{name}&quot;: &quot;swordfish&quot;"),
+                format!("{name}: {{ value: swordfish }}"),
+                format!("{name}: {{ value: \"swordfish\" }}"),
+                format!("{name}: {{\"id\": \"swordfish\"}}"),
+                format!("{name}: {{ rounds: 10, value: \"swordfish\" }} fails"),
+                format!("{name}:\n  value: swordfish"),
+                format!("{name}:\n  rounds: 10\n  value: swordfish\nport: 80"),
+                format!("{name}: swordfish -- prod"),
+                format!("{name}: swordfish ;prod"),
+            ]);
+        }
+        gives_none(["Session: \"swordfish\" does not work", "Lisans: \"kedibalık\" çalışmıyor", "Session: { id: swordfish }"]);
+    }
+
+    /// QA17-C, notes: the general parts.
+    #[test]
+    fn a_setting_beside_an_arrow_in_a_call_an_option_or_a_tag_gives_no_title() {
+        for name in ["salt", "sess", "csrf", "nonce", "dsn", "license", "lisans", "oturum", "auth", "key", "token", "pass"] {
+            gives_none([
+                format!("{name} -> swordfish"),
+                format!("{name} → swordfish"),
+                format!("{name} <- \"swordfish\""),
+                format!("{name}<-\"swordfish\" fails"),
+                format!("{name} => swordfish"),
+                format!("config.set(\"{name}\", \"swordfish\")"),
+                format!("setItem('{name}','swordfish') fails"),
+                format!("(\"{name}\", \"swordfish\")"),
+                format!("run --{name} swordfish"),
+                format!("run --app-{name} swordfish now"),
+                format!("<{name}>swordfish</{name}>"),
+                format!("<app><{name}>\nsword fish\n</{name}></app>"),
+                format!("{name} ﹦ swordfish"),
+            ]);
+        }
+    }
+
     /// The forms with a sign from the notes of QA16-C.
     #[test]
     fn other_names_with_one_value_give_no_title() {
@@ -467,7 +518,7 @@ mod tests {
     #[test]
     fn a_long_line_of_signs_is_read_quickly() {
         let start = std::time::Instant::now();
-        for piece in ["a:b=", "a:b= ", "{ salt: ", "a.b[c]= ", "::=", "let x: y "] {
+        for piece in ["a:b=", "a:b= ", "{ salt: ", "a.b[c]= ", "::=", "let x: y ", "salt: { a: ", "salt: {a:1 ", "salt:\na: b c\n", "salt -> a b ", "(\"salt\", ", "</salt>", "a</salt>", "salt: \"", "\\\""] {
             read(&piece.repeat(MAX_READ_CHARS));
         }
         // far above what it needs, also on a slow machine
@@ -612,6 +663,167 @@ mod tests {
             "Agenda: intro, session: rust, end",
         ] {
             // a longer one is cut between words
+            let title = t(s);
+            assert!(title == s || title.strip_suffix('…').is_some_and(|head| s.starts_with(head)), "{s:?} -> {title:?}");
+        }
+    }
+
+    /// Sentences and code close to the rules of QA17-C.
+    #[test]
+    fn ordinary_messages_near_quotes_arrows_and_tags_keep_their_words() {
+        for s in [
+            "Session: rust -- the basics",
+            "Session: rust — the basics",
+            "Oturum: \"Rust ile oyun\" kimin?",
+            "Session:\nTopic: Rust",
+            "session -> what comes next in the flow?",
+            "state machine: idle -> auth -> ready",
+            "What does session->get() return?",
+            "Why <AuthProvider><App/></AuthProvider> renders twice?",
+            "<AuthContext.Provider>{children}</AuthContext.Provider> explain",
+            "what does --session do?",
+            "tmux new --session fails",
+            "npm init --license MIT",
+            "claude --no-session-persistence works?",
+            "What does session: { secure: true, maxAge: 60 } do?",
+            "str.replace(\"a\", \"b\") in JS",
+            "Map<String, Session> -> List<Session> in Java",
+            "He said “hello” to me",
+            "«Bonjour» means what?",
+        ] {
+            let (title, whole) = (t(s), s.replace('\n', " "));
+            assert!(title == whole || title.strip_suffix('…').is_some_and(|head| whole.starts_with(head)), "{s:?} -> {title:?}");
+        }
+    }
+
+    /// QA17-C: 120 ordinary messages of developers and of an office. The ten in the first list have no title today, mostly
+    /// because of the word "key"; one that gets a title moves to the second list.
+    #[test]
+    fn at_most_ten_of_120_ordinary_messages_have_no_title() {
+        gives_none([
+            "My nginx returns 502 for location /api, here is the block: proxy_pass http://127.0.0.1:3000;",
+            "const session = await getSession() returns null in Next.js, why?",
+            "Sort a dict by key in Python",
+            "How do I iterate over keys and values of a Map in Rust?",
+            "for (let i = 0; i < keys.length; i++) is this loop fine?",
+            "Sözlükte anahtar yoksa varsayılan değer nasıl dönerim?",
+            "=VLOOKUP(B2;Sheet2!A:C;3;FALSE) gives #N/A",
+            "Answer key for a 10 question history quiz",
+            "=DÜŞEYARA(B2;Sayfa2!A:C;3;YANLIŞ) hata veriyor",
+            "Sınav cevap anahtarı şablonu hazırla",
+        ]);
+        for s in [
+            "Why does `const x = arr.map(i => i * 2)` return undefined values?",
+            "TypeError: Cannot read properties of undefined (reading 'map')",
+            "What does the := operator do in Go?",
+            "src/components/Header.tsx: the menu flickers on resize",
+            "In Python, is `if x == None:` wrong?",
+            "error[E0382]: borrow of moved value: `config`",
+            "How do I set NODE_ENV=production in a Dockerfile?",
+            "Refactor crates/server/src/session.rs so the parser is separate",
+            "Fix the failing test in tests/auth.test.ts",
+            "interface Props { title: string; onClose: () => void } how do I make title optional?",
+            "SELECT * FROM orders WHERE status = 'open' is slow, which index helps?",
+            "What is the difference between let x: any and let x: unknown in TypeScript?",
+            "git push fails: remote rejected (pre-receive hook declined)",
+            "Where should I put the primary key in this table: orders(id, customer_id, total)?",
+            "npm ERR! code ELIFECYCLE when I run npm run build",
+            "Which environment variables does docker compose read by default?",
+            "Explain this regex: ^[a-z0-9_-]{3,16}$",
+            "app.config.timeout = 30 has no effect, what am I missing?",
+            "java.lang.NullPointerException at com.acme.Main.run(Main.java:42)",
+            "Add a dark mode toggle to settings.html: button in the top right",
+            "Write a GitHub Action that runs cargo test on push",
+            "What does export PATH=\"$HOME/bin:$PATH\" do?",
+            "How can I log out a user after 30 minutes of inactivity in Django?",
+            "width: 100% overflows its parent div, box-sizing: border-box did not help",
+            "TODO: split utils.py into smaller modules",
+            "Python'da `x = [i for i in range(10)]` ne yapar?",
+            "Hata: ModuleNotFoundError: No module named 'requests'",
+            "src/pages/index.tsx dosyasında: sayfa iki kez yükleniyor",
+            "Rust'ta let mut x = 5 ile let x = 5 farkı nedir?",
+            "docker-compose.yml içinde ports: \"8080:80\" ne demek?",
+            "NullReferenceException: Object reference not set, nasıl çözerim?",
+            "SELECT count(*) FROM siparis WHERE durum = 1 neden yavaş?",
+            "React useEffect içinde fetch neden iki kez çalışıyor?",
+            "Kullanıcı tablosuna yeni sütun ekleyen bir migration yaz",
+            "Oturum yönetimi için hangi kütüphaneyi önerirsin?",
+            "git merge sonrası çakışma: src/app.js içinde iki sürüm var",
+            "config.json dosyasında debug: true yaptım ama log gelmiyor",
+            "Bu fonksiyonu açıkla: def topla(a, b=2): return a + b",
+            "CSS'te display: flex ile ortalama nasıl yapılır?",
+            "JAVA_HOME değişkenini macOS'ta nasıl ayarlarım?",
+            "Lisans: MIT mi Apache mi seçmeliyim?",
+            "Flutter'da setState() ile Provider farkı nedir?",
+            "npm run dev çalışmıyor: port 3000 is already in use",
+            "if (a = b) yazmak neden hata vermiyor?",
+            "Kodumu gözden geçir: for i in range(len(liste)): print(liste[i])",
+            "API yanıtı 404 dönüyor: /api/v1/urunler",
+            "Typescript type Durum = 'acik' | 'kapali' nasıl genişletilir?",
+            "Excel makrosu: A sütunundaki boş satırları sil",
+            "Pandas df[df[\"yas\"] > 30] ifadesi ne döndürür?",
+            "Giriş ekranı için basit bir HTML formu yaz",
+            ".env dosyası git'e neden eklenmemeli?",
+            "tsconfig.json: strict true olunca 200 hata çıktı",
+            "Linux'ta chmod 755 ile 644 arasındaki fark ne?",
+            "İki tarihi karşılaştıran bir SQL sorgusu yaz: baslangic <= bitis",
+            "Shopping list: milk, eggs, bread, olive oil, 2 lemons",
+            "Meeting notes 12 May: budget approved, Anna hires two people, next call Friday",
+            "Agenda: 1) hiring 2) office move 3) Q3 goals",
+            "Subject: Invoice for March, please make this email more polite",
+            "To do: call the plumber, book the dentist, pay rent",
+            "Make a table from this: Berlin = 12, Paris = 9, Rome = 15",
+            "Write a job ad for an account manager in Leeds",
+            "Session 3: summary of the workshop on teamwork",
+            "Key points of this text: sales grew 8% and costs fell",
+            "Is =SUM(A1:A10) the right formula for a total?",
+            "Turn these notes into minutes: Tom late, new printer, party on 18 June",
+            "Recipe for 4: rice, chicken, saffron, what is missing?",
+            "Rewrite: we regret to inform you that the event is cancelled",
+            "Compare hotel A: 90 per night, hotel B: 110 with breakfast",
+            "Draft a reply to the landlord about the broken heating",
+            "Name: Maria, role: designer. Write a short bio",
+            "Ticket prices for the museum: adults 12, children 6. Make a sign",
+            "Training plan: Mon run, Wed swim, Fri rest",
+            "Goal: walk 10000 steps a day, how do I start?",
+            "Q: What is inflation? Answer in two sentences",
+            "Parents evening 17:30 to 19:00, write the invitation",
+            "Translate to German: the delivery arrives on Tuesday",
+            "Pros and cons of a four day week: list five each",
+            "Author: unknown, title: The Old Mill. How do I cite this?",
+            "Our passenger lift is out of order, write a notice",
+            "Budget 2027: travel 4000, software 2500, training 1500, show shares",
+            "Reminder: hand in the holiday form by 15 July",
+            "License plate frames as a gift, any ideas?",
+            "Alışveriş listesi: süt, yumurta, ekmek, 2 kilo domates",
+            "Toplantı notları: bütçe onaylandı, Ayşe sunumu hazırlayacak, cuma tekrar görüşme",
+            "Gündem: 1) işe alım 2) taşınma 3) yıl sonu hedefleri",
+            "Konu: Mart faturası, bu e-postayı daha nazik yaz",
+            "Yapılacaklar: tesisatçıyı ara, dişçi randevusu al, kirayı öde",
+            "Bunu tabloya çevir: İzmir = 12, Bursa = 9, Konya = 15",
+            "Müşteri ziyareti raporu: Ankara, 3 firma, 2 teklif",
+            "2. oturum: ekip çalışması atölyesinin özeti",
+            "=TOPLA(A1:A10) formülü neden sıfır veriyor?",
+            "Anahtar kelimeler: turizm, sahil, aile. Kısa bir tanıtım yaz",
+            "Kapıcı için ilan: tam gün, lojman var",
+            "Not: yarın saat 14:00 toplantı ertelendi, ekibe haber metni yaz",
+            "Tarif: 4 kişilik mercimek çorbası",
+            "Yıllık izin dilekçesi yaz, 5 iş günü",
+            "Bütçe: kira 15000, mutfak 8000, ulaşım 2500, yüzdelerini göster",
+            "Okul gezisi için veli izin yazısı: 18 Mayıs, Eskişehir",
+            "Kargo kodu ile gönderi nasıl takip edilir?",
+            "Hesap makinesi ile yüzde nasıl alınır?",
+            "Doğum günü davetiyesi: 7 Haziran, saat 15:00, bahçede",
+            "Şu cümleyi düzelt: toplantıya gelemiyecem",
+            "Karşılaştır: A oteli 2500, B oteli 3100 kahvaltı dahil",
+            "Eğitim planı: pazartesi Excel, çarşamba sunum, cuma sınav",
+            "Ad: Mehmet, meslek: mimar. Kısa bir özgeçmiş yaz",
+            "Hedef: günde 20 sayfa kitap okumak",
+            "Soru: enflasyon nedir? İki cümleyle anlat",
+            "Tapu devri için hangi belgeler gerekir?",
+            "Kimlik yenileme randevusu nasıl alınır?",
+            "Personel listesi: Ali satış, Veli depo, Ece muhasebe. Alfabetik sırala",
+        ] {
             let title = t(s);
             assert!(title == s || title.strip_suffix('…').is_some_and(|head| s.starts_with(head)), "{s:?} -> {title:?}");
         }

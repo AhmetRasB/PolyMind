@@ -48,6 +48,23 @@ const PROVIDERS: &[&str] = &[
     "elevenlabs", "deepl", "tavily", "pinecone", "github", "gitlab", "stripe", "twilio", "sendgrid", "slack", "discord", "telegram", "aws", "azure", "cloudflare", "supabase", "sentry",
 ];
 
+/// Settings whose name starts a heading too ("Session: rust -- the basics"), see [`is_heading`].
+const HEADINGS: &[&str] = &["session", "sessions", "license", "licence", "oturum", "lisans"];
+
+/// Words after an option that is talked about ("what does --session do?").
+const ABOUT_OPTIONS: &[&str] = &[
+    "do", "does", "mean", "means", "option", "options", "flag", "flags", "argument", "switch", "is", "in", "and", "or", "for", "not", "fails", "works", "ne", "nedir", "secenegi", "parametresi", "ve", "ile", "icin",
+];
+
+/// Names of public licenses (`npm init --license MIT`).
+const PUBLIC_LICENSES: &[&str] = &["mit", "apache", "bsd", "gpl", "lgpl", "agpl", "mpl", "isc", "unlicense", "cc"];
+
+/// Quotation marks written as in a page.
+const QUOTE_ENTITIES: &[(&str, &str)] = &[
+    ("&quot;", "\""), ("&#34;", "\""), ("&#x22;", "\""), ("&ldquo;", "\""), ("&rdquo;", "\""), ("&laquo;", "\""), ("&raquo;", "\""), ("&apos;", "'"), ("&#39;", "'"), ("&#x27;", "'"), ("&lsquo;", "'"),
+    ("&rsquo;", "'"),
+];
+
 /// Ends of the names of files and computers ("auth.rs: fix it", "auth.example.com: is it down?").
 const FILE_AND_HOST_ENDS: &[&str] = &[
     "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "py", "go", "java", "kt", "swift", "rb", "php", "cs", "cpp", "cc", "c", "h", "hpp", "css", "html", "vue", "svelte", "sql", "sh", "ps1", "json", "yaml",
@@ -104,7 +121,7 @@ pub(super) fn any(lines: &[String]) -> bool {
     {
         return true;
     }
-    if card_number(&text) || account_number(&lower) || sql_login(&lower) {
+    if card_number(&text) || account_number(&lower) || sql_login(&lower) || pair_in_call(&text) || value_in_tags(&text) {
         return true;
     }
     let mut words = Vec::new();
@@ -118,14 +135,17 @@ pub(super) fn any(lines: &[String]) -> bool {
     }
     (0..words.len()).any(|i| {
         let w = &words[i];
-        looks_secret(&w.raw) || looks_typed_in(&w.raw) || login_in(&words, i) || option(&words, i) || address_and_word(&words, i) || identity_number(&words, i) || names_secret(&words, i) || sets_value(&words, i)
+        looks_secret(&w.raw) || looks_typed_in(&w.raw) || login_in(&words, i) || option(&words, i) || address_and_word(&words, i) || identity_number(&words, i) || names_secret(&words, i) || sets_value(&words, i) || arrow(&words, i)
     })
 }
 
 /// The letters of `text` without what makes one word look different: marks on Turkish letters however they were typed,
-/// all four Turkish i, wide letters and digits, long dashes. Upper and lower case stay (they part "clientSecret").
+/// all four Turkish i, wide letters and digits, long dashes, every kind of quotation mark (also `\"` and `&quot;`), arrows.
+/// Upper and lower case stay (they part "clientSecret").
 fn plain_letters(text: &str) -> String {
-    text.chars()
+    let text = QUOTE_ENTITIES.iter().fold(text.replace('→', "->").replace('←', "<-").replace('⇒', "=>"), |t, (entity, quote)| t.replace(entity, quote));
+    let plain = text
+        .chars()
         .filter(|c| !matches!(c, '\u{300}'..='\u{36F}'))
         .map(|c| match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
@@ -149,10 +169,21 @@ fn plain_letters(text: &str) -> String {
             'Ñ' => 'N',
             'ł' => 'l',
             '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
-            '’' | '‘' | '`' | '´' => '\'',
+            '’' | '‘' | '`' | '´' | '‹' | '›' | '‚' | '‛' => '\'',
+            '“' | '”' | '„' | '‟' | '«' | '»' | '″' => '"',
+            '﹦' => '=',
+            '﹕' => ':',
             c => c,
-        })
-        .collect()
+        });
+    let mut out = String::with_capacity(text.len());
+    for c in plain {
+        if matches!(c, '"' | '\'') {
+            // `\"` and `\\\"`: a quote inside a quoted text
+            out.truncate(out.trim_end_matches('\\').len());
+        }
+        out.push(c);
+    }
+    out
 }
 
 impl Word {
@@ -201,7 +232,7 @@ fn after(words: &[Word], i: usize) -> &str {
 
 /// Whether ":" or "=" follows the word.
 fn has_sign(words: &[Word], i: usize) -> bool {
-    let quotes = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '”' | '»' | '*');
+    let quotes = |c: char| matches!(c, '"' | '\'' | ')' | ']' | '*');
     words[i].raw.trim_end_matches(quotes).ends_with([':', '=']) || words.get(i + 1).is_some_and(|n| n.raw.starts_with([':', '=']))
 }
 
@@ -340,27 +371,30 @@ fn sets_value(words: &[Word], i: usize) -> bool {
             ':' => head.trim_end_matches(['?', '!']),
             _ => head,
         };
-        let marks = |c: char| matches!(c, '"' | '\'' | ']' | ')' | '*' | '”');
+        let marks = |c: char| matches!(c, '"' | '\'' | ']' | ')' | '*');
         // with a blank before the sign the name is in the word before
         let apart = own.trim_end_matches(marks).is_empty();
         let name_at = if apart { words[..i].iter().rposition(|w| !w.squash.is_empty()) } else { Some(i) };
         let Some(name_at) = name_at else { return false };
         let written = if apart { words[name_at].raw.as_str() } else { own };
-        let quoted = written.ends_with(['"', '\'', '”']);
+        let quoted = written.ends_with(['"', '\'']);
         let written = if apart { written.trim_end_matches(|c: char| !c.is_alphanumeric()) } else { written.trim_end_matches(marks) };
         let full = written.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default();
+
+        let heading = !quoted && is_heading(written);
+        let ends = || value_ends(words, i, heading) || quoted_value(words, i, heading) || object_value(words, i, tail, heading);
 
         let glued = tail.contains(char::is_alphanumeric);
         if is_setting(full) {
             let joined = parts(full).len() > 1 && (!full.contains('-') || full.to_lowercase().starts_with("x-"));
-            if glued || value_after(words, i, sign == '=' || quoted || joined) || value_ends(words, i) || in_braces(words, i, head) {
+            if glued || value_after(words, i, sign == '=' || quoted || joined) || ends() || in_braces(words, i, head) {
                 return true;
             }
         }
         if sets && (glued || value_after(words, i, true)) && (is_setting(&path(written)) || typed_name(words, i, own)) {
             return true;
         }
-        if sign == ':' && !in_link && !is_file_or_host(written, tail) && is_setting(&path(written)) && (glued || value_after(words, i, false) || value_ends(words, i)) {
+        if sign == ':' && !in_link && !is_file_or_host(written, tail) && is_setting(&path(written)) && (glued || value_after(words, i, false) || ends()) {
             return true;
         }
         let name = parts(full);
@@ -462,11 +496,126 @@ fn value_after(words: &[Word], i: usize, any_length: bool) -> bool {
     any_length || words.get(at + 1).is_none_or(|w| w.starts_line)
 }
 
-/// Whether what follows the sign in the word at `i` is one value of a mapping: a word or a quoted text, and then the
-/// end, a comment, a closing bracket or the next name (`salt: "x", n: 10`, `salt: x # prod`).
-fn value_ends(words: &[Word], i: usize) -> bool {
+/// "Session", "Lisans": one everyday word written like the start of a heading. `session`, `SESSION` and `app.session` are
+/// settings.
+fn is_heading(name: &str) -> bool {
+    HEADINGS.contains(&name.to_lowercase().as_str()) && name.starts_with(char::is_uppercase) && !name.chars().skip(1).any(char::is_uppercase)
+}
+
+/// Whether a quoted text follows the sign in the word at `i`, whatever comes after it (`salt: "x" does not work`). After
+/// a heading only one word in quotes counts ("Session: "Rust for beginners" by Anna").
+fn quoted_value(words: &[Word], i: usize, heading: bool) -> bool {
     let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
-    let quotes = ['"', '\'', '“', '”'];
+    let quotes = ['"', '\''];
+    let Some(quote) = words[i + 1..=at].iter().map(|w| w.raw.trim_start_matches(['(', '['])).find(|w| w.starts_with(quotes)) else { return false };
+    !heading || quote[1..].contains(quotes)
+}
+
+/// Whether the value after the sign in the word at `i` is an object or a mapping that holds a value: `salt: { value: x }`,
+/// `salt: {"id": "x"}`, or `value: x` in the lines below. `tail`: what the word has after the sign.
+fn object_value(words: &[Word], i: usize, tail: &str, heading: bool) -> bool {
+    let holds = |value: &str| value.contains(char::is_alphanumeric) && !is_switch(value);
+    let next = words.get(i + 1);
+    let first = if tail.is_empty() { next.map_or("", |w| w.raw.as_str()) } else { tail };
+    if first.trim_start_matches('[').starts_with('{') {
+        let text = [tail].into_iter().chain(words[i + 1..].iter().map(|w| w.raw.as_str())).collect::<Vec<_>>().join(" ");
+        let mut depth = 0usize;
+        for (at, c) in text.char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' if depth <= 1 => return false,
+                '}' => depth -= 1,
+                ':' | '=' => {
+                    let value = text[at + 1..].trim_start_matches([' ', '"', '\'', '[', '>', '=']);
+                    if holds(value.split([' ', ',', ';', '"', '\'', '{', '}', ']']).next().unwrap_or_default()) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        return false;
+    }
+    if heading || !tail.is_empty() || !next.is_some_and(|w| w.starts_line) {
+        return false;
+    }
+    // the lines below, as long as each is a name and a value
+    let mut at = i + 1;
+    while at < words.len() {
+        let name = if words[at].squash.is_empty() { at + 1 } else { at };
+        let end = (at + 1..words.len()).find(|j| words[*j].starts_line).unwrap_or(words.len());
+        if name + 1 >= end || !words[name].raw.ends_with(':') {
+            return false;
+        }
+        if holds(&words[name + 1].raw) && (value_after(words, name, false) || value_ends(words, name, false) || quoted_value(words, name, false)) {
+            return true;
+        }
+        at = end;
+    }
+    false
+}
+
+/// `salt -> x`, `salt <- "x"`: an arrow between the name of a setting and one value. A chain ("login -> session -> home")
+/// is a way, and `session->id` a part of an object.
+fn arrow(words: &[Word], i: usize) -> bool {
+    let raw = words[i].raw.as_str();
+    let is_arrow = |w: Option<&Word>| w.is_some_and(|w| matches!(w.raw.as_str(), "->" | "<-" | "=>"));
+    ["->", "<-"].iter().any(|sign| {
+        raw.match_indices(sign).any(|(at, _)| {
+            let (head, tail) = (&raw[..at], &raw[at + 2..]);
+            let name_at = if head.is_empty() { i.checked_sub(1) } else { Some(i) };
+            let Some(name_at) = name_at else { return false };
+            let name = if head.is_empty() { words[name_at].raw.as_str() } else { head };
+            // "(key: Key) -> Value" is a function
+            let name = name.trim_end_matches(['"', '\'', ']', '*']);
+            if !is_setting(&path(name)) || is_arrow(name_at.checked_sub(1).and_then(|b| words.get(b))) {
+                return false;
+            }
+            if !tail.is_empty() {
+                return tail.starts_with(['"', '\'']) && tail.contains(char::is_alphanumeric);
+            }
+            !is_arrow(words.get(i + 2)) && (value_after(words, i, false) || value_ends(words, i, false) || quoted_value(words, i, false))
+        })
+    })
+}
+
+/// `config.set("salt", "x")`, `("salt", "x")`: the name of a setting in quotes and then a value in quotes, first in a
+/// bracket.
+fn pair_in_call(text: &str) -> bool {
+    let quoted = |text: &str| -> Option<(String, usize)> {
+        let start = text.len() - text.trim_start().len();
+        let quote = text[start..].chars().next().filter(|c| matches!(c, '"' | '\''))?;
+        let length = text[start + 1..].find(quote)?;
+        Some((text[start + 1..start + 1 + length].to_string(), start + length + 2))
+    };
+    text.match_indices('(').any(|(at, _)| {
+        let rest = &text[at + 1..];
+        let Some((name, end)) = quoted(rest) else { return false };
+        let Some(rest) = rest[end..].trim_start().strip_prefix(',') else { return false };
+        !name.contains(' ') && is_setting(&name) && quoted(rest).is_some_and(|(value, _)| value.contains(char::is_alphanumeric))
+    })
+}
+
+/// `<salt>x</salt>`: a text right before the closing tag of a setting. `<AuthProvider><App/></AuthProvider>` and
+/// `<Auth>{children}</Auth>` hold no text.
+fn value_in_tags(text: &str) -> bool {
+    text.match_indices("</").any(|(at, _)| {
+        let Some(name) = text[at + 2..].split('>').next().filter(|n| n.len() < 80 && !n.contains(char::is_whitespace)) else { return false };
+        if !is_setting(name) {
+            return false;
+        }
+        let Some(open) = text[..at].rfind('>') else { return false };
+        let value = text[open + 1..at].trim();
+        value.contains(char::is_alphanumeric) && !value.starts_with('{')
+    })
+}
+
+/// Whether what follows the sign in the word at `i` is one value of a mapping: a word or a quoted text, and then the
+/// end, a comment, a closing bracket or the next name (`salt: "x", n: 10`, `salt: x # prod`, `salt: x -- prod`). After a
+/// `heading` two dashes are a part of the sentence.
+fn value_ends(words: &[Word], i: usize, heading: bool) -> bool {
+    let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
+    let quotes = ['"', '\''];
     let closing = |c: char| matches!(c, ',' | ';' | '}' | ')' | ']');
     let mut last = at;
     if words[at].raw.starts_with(quotes) {
@@ -476,7 +625,7 @@ fn value_ends(words: &[Word], i: usize) -> bool {
     }
     let is_key = |w: &Word| w.raw.contains([':', '=']) && !w.raw.contains("://");
     let next = words.get(last + 1);
-    next.is_none_or(|w| w.starts_line || w.raw.chars().all(closing) || w.raw.starts_with(['#', '}']) || w.raw.starts_with("//") || w.raw.starts_with("/*"))
+    next.is_none_or(|w| w.starts_line || w.raw.chars().all(closing) || w.raw.starts_with(['#', '}', ';']) || w.raw.starts_with("//") || (!heading && w.raw.starts_with("--")) || w.raw.starts_with("/*"))
         || words[last].raw.ends_with('}')
         || (words[last].raw.ends_with([',', ';']) && (next.is_some_and(is_key) || words.get(last + 2).is_some_and(|w| w.raw.starts_with([':', '=']))))
 }
@@ -553,7 +702,7 @@ fn address_and_word(words: &[Word], i: usize) -> bool {
 /// `IDENTIFIED BY 'x'`, `IDENTIFIED WITH plugin BY 'x'`, `ENCRYPTED 'x'`.
 fn sql_login(lower: &str) -> bool {
     let words: Vec<&str> = lower.split_whitespace().collect();
-    let quoted = |i: usize| words.get(i).is_some_and(|w| w.starts_with(['\'', '"', '“']));
+    let quoted = |i: usize| words.get(i).is_some_and(|w| w.starts_with(['\'', '"']));
     let changes_a_user = words.iter().any(|w| ["create", "alter", "grant"].contains(w));
     words.iter().enumerate().any(|(i, w)| match *w {
         "identified" => match words.get(i + 1) {
@@ -613,7 +762,12 @@ fn option(words: &[Word], i: usize) -> bool {
         return !words[..i].iter().any(|w| ["msbuild", "dotnet"].contains(&program(w).as_str()));
     }
     if raw.starts_with("--") {
-        return w.parts.iter().take(3).any(|p| ["user", "login", "auth", "p", "u"].contains(&p.as_str()));
+        // `--salt x`; `--no-session` switches something off
+        let name = raw.trim_start_matches('-');
+        let no_secret = |n: &Word| ABOUT_OPTIONS.contains(&n.squash.as_str()) || (name.starts_with("licen") && n.parts.first().is_some_and(|p| PUBLIC_LICENSES.contains(&p.as_str())));
+        let takes_value = || words.get(i + 1).is_some_and(|n| !n.starts_line && !n.raw.starts_with('-') && !n.squash.is_empty() && !no_secret(n));
+        let sets = !name.starts_with("no-") && !name.contains(['=', '?', ',', ')']) && is_setting(name) && takes_value();
+        return sets || w.parts.iter().take(3).any(|p| ["user", "login", "auth", "p", "u"].contains(&p.as_str()));
     }
     let uses = |name: &str| words[..i].iter().any(|w| program(w).starts_with(name));
     let Some(rest) = raw.strip_prefix('-') else { return false };

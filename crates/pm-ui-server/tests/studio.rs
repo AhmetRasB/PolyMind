@@ -195,6 +195,7 @@ async fn only_tools_the_server_lists_are_auto_approved_and_an_edit_drops_them() 
     let (mut c, _) = Client::open(&h).await;
     let url = tool_server().await;
     let doc = json!({ "mcpServers": { "live": { "url": url } } }).to_string();
+    c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
     let live = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": [] })).await["servers"][0].clone();
     assert_eq!(live["state"], "running", "{live}");
     let tool = live["tools"][0]["name"].clone();
@@ -236,15 +237,13 @@ async fn mcp_catalog_preview_confirm_and_import() {
     assert_eq!(gh["installed"], false);
     assert!(cat["categories"].as_array().unwrap().iter().any(|v| v == "search"));
 
-    // install preview shows the exact command, secrets masked, and validates required params
+    // install preview shows the exact command and values, and validates required params
     let missing = c.request_raw("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": {} })).await;
     assert_eq!(missing["ok"], false);
     let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "C:\\Work Space" } })).await;
-    assert_eq!(pv["commandLine"], "npx -y @modelcontextprotocol/server-filesystem@2.5.0 \"C:\\Work Space\"");
+    assert_eq!(pv["commandLine"], "npx -y @modelcontextprotocol/server-filesystem@2.5.0 \"C:\\\\Work Space\"");
     let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "brave-search", "params": { "BRAVE_API_KEY": "sk-very-secret" } })).await;
-    let text = pv.to_string();
-    assert!(!text.contains("sk-very-secret"), "secret leaked: {text}");
-    assert_eq!(pv["env"][0]["masked"], true);
+    assert_eq!((&pv["env"][0]["value"], &pv["env"][0]["masked"]), (&json!("sk-very-secret"), &json!(false)));
 
     // install is refused without confirmation and with a stale command line (nothing is spawned)
     let r = c.request_raw("polymind.mcp.install", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" } })).await;
@@ -256,8 +255,8 @@ async fn mcp_catalog_preview_confirm_and_import() {
     let doc = r#"{"mcpServers":{"alpha":{"command":"definitely-not-installed","args":["--x"],"env":{"API_KEY":"top-secret"},"disabled":true,"autoApprove":["t1"]},"beta":{"url":"https://example.invalid/mcp?token=abc","disabled":true}}}"#;
     let prev = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
     assert_eq!(prev["servers"].as_array().unwrap().len(), 2);
-    assert!(!prev.to_string().contains("top-secret"));
-    assert!(!prev.to_string().contains("token=abc"));
+    // a review hides nothing: the user confirms these values
+    assert!(prev.to_string().contains("top-secret") && prev.to_string().contains("token=abc"), "{prev}");
     let r = c.request_raw("polymind.mcp.import", json!({ "json": doc })).await;
     assert_eq!(r["ok"], false, "import without confirmation must fail");
     let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "names": ["alpha"] })).await;
@@ -288,6 +287,7 @@ async fn mcp_catalog_preview_confirm_and_import() {
 
     // a custom server that shares a marketplace id is not that marketplace entry
     let own = r#"{"mcpServers":{"deepwiki":{"url":"http://127.0.0.1:9/mcp","disabled":true}}}"#;
+    c.request("polymind.mcp.importPreview", json!({ "json": own })).await;
     c.request("polymind.mcp.import", json!({ "json": own, "confirmed": true, "confirmedCommands": [] })).await;
     let cat = c.request("polymind.mcp.catalog", json!({})).await;
     let dw = cat["entries"].as_array().unwrap().iter().find(|e| e["id"] == "deepwiki").expect("deepwiki entry");
@@ -312,7 +312,7 @@ async fn one_bad_server_does_not_block_an_import_and_addresses_hide_their_passwo
     assert_eq!(pv["servers"].as_array().unwrap().len(), 1, "{pv}");
     let codes: Vec<&str> = pv["invalid"].as_array().unwrap().iter().map(|i| i["code"].as_str().unwrap()).collect();
     assert!(codes.len() == 2 && codes.contains(&"server_name_hidden") && codes.contains(&"server_no_command_or_url"), "{pv}");
-    assert!(!pv.to_string().contains("hunter2") && !pv.to_string().contains('\u{202E}'), "{pv}");
+    assert!(pv.to_string().contains("hunter2") && !pv.to_string().contains('\u{202E}'), "{pv}");
     // the bad ones matter only when they are chosen
     let r = c.request_raw("polymind.mcp.import", json!({ "json": doc, "confirmed": true })).await;
     assert!(r["error"]["details"]["code"].as_str().unwrap().starts_with("server_n"), "{r}");
@@ -331,6 +331,7 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
     let doc = r#"{"mcpServers":{"editme":{"command":"definitely-not-installed","args":["--old"],"env":{"API_KEY":"top-secret","ROOT":"/a"},"disabled":true},"web":{"url":"https://example.invalid/mcp?token=abc&x=1","headers":{"Authorization":"Bearer hdr-secret"},"disabled":true}}}"#;
+    c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
     c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["definitely-not-installed --old"] })).await;
     let list = c.request("polymind.mcp.list", json!({})).await;
     let s0 = list["servers"].as_array().unwrap().iter().find(|s| s["name"] == "editme").unwrap().clone();
@@ -340,13 +341,13 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
     let mask = s0["edit"]["env"].as_array().unwrap().iter().find(|e| e["key"] == "API_KEY").unwrap()["value"].as_str().unwrap().to_string();
     assert!(!list.to_string().contains("top-secret") && !list.to_string().contains("hdr-secret") && !list.to_string().contains("token=abc"), "{list}");
 
-    // preview: the masked value is kept, nothing is saved yet
+    // preview: the masked value is kept and shown in full, nothing is saved yet
     let edit = json!({ "name": "editme", "args": ["--new", "two words"], "env": { "API_KEY": mask, "ROOT": "/b" } });
     let pv = c.request("polymind.mcp.updatePreview", edit.clone()).await;
     assert_eq!(pv["commandLine"], "definitely-not-installed --new \"two words\"");
     assert_eq!(pv["changed"], true);
     assert_eq!(pv["restarts"], false, "a switched-off server stays off");
-    assert!(!pv.to_string().contains("top-secret"), "{pv}");
+    assert!(pv.to_string().contains("top-secret"), "{pv}");
     // the change needs the confirm with the exact command line
     let mut r = edit.clone();
     r["confirmed"] = json!(true);
@@ -384,7 +385,7 @@ async fn an_mcp_server_is_edited_in_place_with_its_secrets_kept() {
 }
 
 #[tokio::test]
-async fn secrets_in_arguments_are_hidden_everywhere_and_kept_by_an_edit() {
+async fn secrets_in_arguments_are_hidden_after_the_review_and_kept_by_an_edit() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
     let args = json!(["--api-key", "SEKRET1", "--token=SEKRET2", "https://a:SEKRET3$x@h.invalid/", "https://b:SEKRET4@h.invalid/", "--header", "Authorization: Bearer SEKRET5", "--n", "1"]);
@@ -396,7 +397,10 @@ async fn secrets_in_arguments_are_hidden_everywhere_and_kept_by_an_edit() {
     let line = pv["servers"].as_array().unwrap().iter().find(|s| s["name"] == "s").unwrap()["commandLine"].clone();
     let done = c.request("polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": [line] })).await;
     let list = c.request("polymind.mcp.list", json!({})).await;
-    for shown in [&pv, &done, &list] {
+    for n in 1..=9 {
+        assert!(pv.to_string().contains(&format!("SEKRET{n}")), "{pv}");
+    }
+    for shown in [&done, &list] {
         assert!(!shown.to_string().contains("SEKRET") && shown.to_string().contains("fast"), "{shown}");
     }
 
@@ -410,7 +414,7 @@ async fn secrets_in_arguments_are_hidden_everywhere_and_kept_by_an_edit() {
     sent[7] = json!("2");
     want[7] = json!("2");
     let pv = c.request("polymind.mcp.updatePreview", json!({ "name": "s", "args": sent })).await;
-    assert!(!pv.to_string().contains("SEKRET"), "{pv}");
+    assert!(pv.to_string().contains("SEKRET1") && !pv.to_string().contains('\u{2022}'), "{pv}");
     let up = c.request("polymind.mcp.update", json!({ "name": "s", "args": sent, "confirmed": true, "confirmedCommand": pv["commandLine"] })).await;
     assert!(!up.to_string().contains("SEKRET"), "{up}");
     assert_eq!(stored().await, want);

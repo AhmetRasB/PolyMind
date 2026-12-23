@@ -1065,6 +1065,8 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let name = p_str(p, "name").ok_or_else(|| RpcError::invalid("name required"))?.to_string();
     let r = roots(ctx, None);
     let n2 = name.clone();
+    // (as in `polymind_studio`: held from reading the servers to saving them, so no change of another window is lost)
+    let guard = ctx.config_lock.lock().await;
     let servers = mcp_configs(ctx).await;
     let (source, mut left) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), RpcError> {
         let dir = sk::installed_plugin_dirs(&r).into_iter().find(|d| d.file_name().and_then(|n| n.to_str()) == Some(&n2) || sk::read_plugin(d).is_ok_and(|i| i.name == n2));
@@ -1093,6 +1095,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         left = kept;
     }
+    drop(guard);
     if !left.is_empty() {
         let link = json!({ "source": source, "names": left });
         if let Err(e) = ctx.deps.store.kv_set(&format!("{KV_MCP_LINK}{name}"), &link).await {
@@ -1229,10 +1232,10 @@ async fn marketplace_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 // ------------------------------------------------------------------ plugin MCP servers
 
-/// `(kind, command line or address, env / header names)` as `polymind.mcp.importPreview` shows them: secrets masked,
-/// hidden and bidi characters escaped, so the review can never look different from what runs.
+/// `(kind, command line or address, env / header names)` as `polymind.mcp.importPreview` shows them: everything as it will
+/// be used, with hidden and bidi characters written out, so the review can never look different from what runs.
 fn transport_line(t: &McpTransport) -> (&'static str, String, Vec<String>) {
-    let (kind, line, _, env, headers) = super::polymind_studio::transport_view(t);
+    let (kind, line, _, env, headers) = super::polymind_studio::review_view(t);
     (kind, line, env.iter().chain(&headers).map(|k| pm_mcp::escape_hidden(k)).collect())
 }
 
@@ -1316,7 +1319,6 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("select the servers to import (`names`)"));
     }
     let (dir, entries) = plugin_mcp(ctx, name).await?;
-    let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
     let overwrite = p_bool(p, "overwrite") == Some(true);
     // The page sends back the command lines the user saw: the plugin's file may have changed since.
     let mut will_run: Vec<String> =
@@ -1336,9 +1338,11 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid(STALE_COMMANDS));
     }
     let tr = crate::translate::prefers_turkish(ctx);
-    let mut servers = vec![];
     let mut errors = vec![];
     let mut imported = vec![];
+    // Held from reading the servers to saving them (a change of another window is not lost), not while they start.
+    let guard = ctx.config_lock.lock().await;
+    let existing: HashSet<String> = mcp_configs(ctx).await.into_iter().map(|s| s.name).collect();
     for (n, c) in entries.into_iter().filter(|(n, _)| names.contains(n)) {
         let mut c = match c {
             Ok(c) => c,
@@ -1360,27 +1364,34 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if super::polymind_studio::demo_no_spawn() {
             c.enabled = false;
         }
-        match ctx.deps.mcp.save(c).await {
-            Ok(st) => {
-                imported.push(n.clone());
-                servers.push(json!({ "name": n, "state": serde_json::to_value(st.state).unwrap_or(Value::Null), "error": st.error, "toolCount": st.tools.len() }));
-            }
+        match ctx.deps.mcp.save_now(c).await {
+            Ok(saved) => imported.push((n, saved)),
             Err(e) => errors.push(json!({ "name": n, "message": e.to_string() })),
         }
     }
     if !imported.is_empty() {
-        let d = dir.clone();
+        let names: Vec<String> = imported.iter().map(|(n, _)| n.clone()).collect();
         let _ = tokio::task::spawn_blocking(move || {
-            let mut m = sk::read_install_meta(&d).unwrap_or_default();
-            for n in imported {
+            let mut m = sk::read_install_meta(&dir).unwrap_or_default();
+            for n in names {
                 if !m.mcp_imported.contains(&n) {
                     m.mcp_imported.push(n);
                 }
             }
-            let _ = sk::write_install_meta(&d, &m);
+            let _ = sk::write_install_meta(&dir, &m);
         })
         .await;
         changed(ctx);
+    }
+    drop(guard);
+    let mcp = &ctx.deps.mcp;
+    let settled = futures::future::join_all(imported.into_iter().map(|(n, saved)| async move { (n, mcp.settled(&saved).await) })).await;
+    let mut servers = vec![];
+    for (n, r) in settled {
+        match r {
+            Ok(st) => servers.push(json!({ "name": n, "state": serde_json::to_value(st.state).unwrap_or(Value::Null), "error": st.error, "toolCount": st.tools.len() })),
+            Err(e) => errors.push(json!({ "name": n, "message": e.to_string() })),
+        }
     }
     Ok(json!({ "servers": servers, "errors": errors }))
 }
@@ -1388,6 +1399,47 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn write(path: &Path, text: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    /// Another window saves a server while a plugin's servers are imported or removed: its change is not lost.
+    #[tokio::test]
+    async fn plugin_servers_wait_for_the_change_that_is_being_saved() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let home = tempfile::tempdir().unwrap();
+        ctx.deps.engine.set_home_dir(Some(home.path().to_path_buf()));
+        for (plugin, server) in [("adds", "new"), ("goes", "old")] {
+            let dir = home.path().join(".polymind/plugins").join(plugin);
+            write(&dir.join(".claude-plugin/plugin.json"), &json!({ "name": plugin }).to_string());
+            write(&dir.join(".mcp.json"), &json!({ "mcpServers": { server: { "command": "definitely-not-installed", "disabled": true } } }).to_string());
+        }
+        let import = |plugin: &str, server: &str| json!({ "plugin": plugin, "names": [server], "confirmed": true, "confirmedCommands": ["definitely-not-installed"] });
+        for plugin in ["adds", "goes"] {
+            mcp_preview(&ctx, &json!({ "plugin": plugin })).await.unwrap();
+        }
+        assert_eq!(mcp_import(&ctx, &import("goes", "old")).await.unwrap()["servers"][0]["name"], "old");
+
+        let guard = ctx.config_lock.lock().await;
+        let (p, q) = (import("adds", "new"), json!({ "name": "goes", "removeServers": true }));
+        let mut both = std::pin::pin!(futures::future::join(mcp_import(&ctx, &p), uninstall(&ctx, &q)));
+        // (they never end while the lock is held, however long this waits)
+        assert!(tokio::time::timeout(std::time::Duration::from_millis(300), both.as_mut()).await.is_err());
+        // the other window: servers of the user's own under both names
+        for name in ["new", "old"] {
+            let transport = McpTransport::Stdio { command: "mine".into(), args: vec![], env: Default::default() };
+            ctx.deps.mcp.save(McpServerConfig { name: name.into(), transport, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: Some("mine".into()) }).await.unwrap();
+        }
+        drop(guard);
+        let (imported, removed) = both.await;
+        assert_eq!(imported.unwrap()["errors"][0]["code"], "exists");
+        assert_eq!(removed.unwrap()["mcpServersRemoved"], json!([]));
+        let mut left: Vec<_> = mcp_configs(&ctx).await.into_iter().map(|c| (c.name, c.catalog_id)).collect();
+        left.sort();
+        assert_eq!(left, [("new".to_string(), Some("mine".to_string())), ("old".to_string(), Some("mine".to_string()))]);
+    }
 
     #[test]
     fn git_urls_are_restricted() {

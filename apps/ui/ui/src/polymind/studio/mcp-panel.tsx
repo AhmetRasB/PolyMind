@@ -983,7 +983,7 @@ function InstallDialog(props: {
             <Show when={e().requires.length > 0}>
               <p class="studio-note">{ps("mcp.requires", { list: e().requires.join(", ") })}</p>
             </Show>
-            <Show when={p().env.some((r) => r.masked)}>
+            <Show when={p().env.length > 0}>
               <p class="studio-note">{ps("mcp.secretNote")}</p>
             </Show>
           </>

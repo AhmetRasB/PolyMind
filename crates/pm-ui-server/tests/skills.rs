@@ -280,7 +280,7 @@ async fn plugin_mcp_servers_start_with_no_approvals_and_keep_their_switch() {
     let run = find(&pv["servers"], "name", "run").unwrap();
     assert_eq!(run["commandLine"], "definitely-not-installed-xyz \"safe\\u{202E};rm -rf ~\" \"x\\ny\"");
     assert_eq!(run["ignoredAutoApprove"], json!(["run"]));
-    assert!(!pv.to_string().contains("token=abc"), "{pv}");
+    assert!(pv.to_string().contains("token=abc"), "{pv}");
     let hidden = find(&pv["servers"], "name", "srv\\u{202E}gnp.exe").expect("escaped name");
     assert!(hidden["problem"].as_str().unwrap().contains("hidden characters"), "{hidden}");
 
@@ -337,7 +337,7 @@ async fn a_plugin_server_that_changed_after_the_review_is_not_imported() {
     let import = |names: &[&str], cmds: &[&str]| json!({ "plugin": "review-pack", "names": names, "confirmed": true, "confirmedCommands": cmds });
     let pv = c.request("polymind.skills.mcpPreview", json!({ "plugin": "review-pack" })).await;
     let env = find(&pv["servers"], "name", "run").unwrap()["env"].clone();
-    assert!(find(&env, "key", "NODE_OPTIONS").unwrap()["value"] == "--one" && find(&env, "key", "API_KEY").unwrap()["value"] != "abc", "{env}");
+    assert!(find(&env, "key", "NODE_OPTIONS").unwrap()["value"] == "--one" && find(&env, "key", "API_KEY").unwrap()["value"] == "abc", "{env}");
     // another window has reviewed nothing
     let r = other.request_raw("polymind.skills.mcpImport", import(&["web"], &[])).await;
     assert_eq!(r["error"]["details"]["code"], "commands_changed", "{r}");
@@ -356,6 +356,7 @@ async fn a_plugin_server_that_changed_after_the_review_is_not_imported() {
     // the user replaces one of them with a server of their own: it stays when the plugin goes with its servers
     c.request("polymind.mcp.delete", json!({ "name": "web" })).await;
     let own = json!({ "mcpServers": { "web": { "url": "http://127.0.0.1:9/mine", "disabled": true } } }).to_string();
+    c.request("polymind.mcp.importPreview", json!({ "json": own })).await;
     c.request("polymind.mcp.import", json!({ "json": own, "confirmed": true })).await;
     let l = c.request("polymind.skills.list", json!({})).await;
     assert_eq!(find(&l["plugins"], "name", "review-pack").unwrap()["mcpImported"], json!(["run"]));

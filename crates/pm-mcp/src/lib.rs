@@ -20,8 +20,8 @@ use pm_types::{
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
-pub use config::{builtin_catalog_json, check_address, check_name, escape_hidden, is_hidden_char, parse_import, parse_import_each, BadServer, ADDRESS_MAX, MASK, SERVER_NAME_MAX};
-pub use mask::{has_mask, is_placeholder, is_secret_name, keep_args, mask_args, mask_command, mask_setting, mask_text, mask_url, mask_urls_in};
+pub use config::{builtin_catalog_json, check_address, check_name, escape_hidden, has_placeholder_argument, is_hidden_char, parse_import, parse_import_each, BadServer, ADDRESS_MAX, MASK, SERVER_NAME_MAX};
+pub use mask::{address_has_placeholder, args_have_placeholder, has_mask, is_placeholder, is_secret_name, keep_args, mask_args, mask_command, mask_setting, mask_text, mask_url, mask_urls_in};
 pub use naming::{sanitize_segment, tool_name};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};

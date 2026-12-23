@@ -1,7 +1,8 @@
 //! What of a server's settings is a secret, and how the rest is shown.
 //!
-//! A command line on a review screen must hide passwords and keys, and must never hide something that runs. Showing a
-//! secret is the smaller harm, so in doubt a text is shown:
+//! This is for what is only looked at: the list of servers, the settings document, events, logs, error texts. What the
+//! user confirms before it is saved or started is shown without any mask, because a mask could cover the part that runs.
+//! Here, too, showing a secret is the smaller harm, so in doubt a text is shown:
 //!
 //! * Plain data (the value of an option, a variable, an address) is hidden as a whole.
 //! * What a shell or an interpreter reads (`sh -c "..."`, `node -e "..."`, an argument that reads like commands) goes
@@ -136,7 +137,8 @@ fn is_header_option(option: &str) -> bool {
 }
 
 fn is_name_char(c: char) -> bool {
-    (c.is_alphanumeric() && !is_hidden_char(c)) || matches!(c, '_' | '-' | '.')
+    // (with the marks of a letter written as two characters)
+    ((c.is_alphanumeric() || ('\u{300}'..='\u{36F}').contains(&c)) && !is_hidden_char(c)) || matches!(c, '_' | '-' | '.')
 }
 
 /// `name` in `name<sep>value`, when `text` starts like that; `sep` is one of `seps`.
@@ -744,8 +746,10 @@ fn is_container(p: &str) -> bool {
 pub fn mask_args(command: &str, args: &[String]) -> Vec<String> {
     let code = code_arguments(command, args);
     let first = std::iter::once(command).chain(args.iter().map(String::as_str));
-    // `-u user:password`; for these it is a group, or no value at all
-    let groups = first.clone().any(|p| is_container(p) || reader(&program(p)).is_some());
+    // `-u user:password`: a user and a group for a container, and `-u` or `--login` alone for a shell or an interpreter
+    let container = first.clone().any(is_container);
+    let interpreter = first.clone().any(|p| reader(&program(p)).is_some());
+    let login = |o: &str| is_user_option(o) && !container && !(interpreter && (!o.starts_with("--") || o == "--login"));
     let mut launcher = None;
     let mut out = Vec::with_capacity(args.len());
     for (i, arg) in args.iter().enumerate() {
@@ -763,7 +767,7 @@ pub fn mask_args(command: &str, args: &[String]) -> Vec<String> {
             (None, _) if secret => mask_value(arg),
             (None, Some(o)) if names_command(o) => mask_code(arg, SH),
             (None, Some(o)) if is_header_option(o) => mask_header(arg),
-            (None, Some(o)) if is_user_option(o) && !groups => mask_login(arg),
+            (None, Some(o)) if login(o) => mask_login(arg),
             (None, o) => mask_arg(arg, o.is_some_and(is_variable_option), 0),
         });
     }
@@ -983,10 +987,31 @@ pub fn has_mask(text: &str) -> bool {
 }
 
 /// Whether the value of a variable or header only stands for a hidden one, in any of the ways Polymind and others write
-/// it (`***`, `[redacted]`, `Bearer ***`).
+/// it (`***`, `[redacted]`, `Bearer ***`). The saved list's own mark counts: it would take the secret stored under it.
 pub fn is_placeholder(value: &str) -> bool {
     let last = value.split_whitespace().last().unwrap_or_default();
-    has_mask(value) || (last.len() >= 3 && last.chars().all(|c| c == '*')) || ["[redacted]", "<redacted>"].iter().any(|r| last.eq_ignore_ascii_case(r))
+    has_mask(value) || value == crate::vault::SENTINEL || (last.len() >= 3 && last.chars().all(|c| c == '*')) || ["[redacted]", "<redacted>"].iter().any(|r| last.eq_ignore_ascii_case(r))
+}
+
+/// `name=***` or `name: ***` with a secret name.
+fn pair_has_placeholder(text: &str) -> bool {
+    let secret = |n: &str| if n.starts_with('-') { is_secret_option(n) } else { is_secret_name(n) };
+    ['=', ':'].iter().filter_map(|sep| text.split_once(*sep)).any(|(name, value)| secret(name.trim()) && is_placeholder(value))
+}
+
+/// Whether the password or a secret parameter of an address only stands for a hidden one (`?token=***`).
+pub fn address_has_placeholder(url: &str) -> bool {
+    let login = url.split_once("://").and_then(|(_, rest)| rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].rsplit_once('@'));
+    login.is_some_and(|(l, _)| is_placeholder(l.rsplit(':').next().unwrap_or(l))) || url.split(['?', '&', '#', ';']).skip(1).any(pair_has_placeholder)
+}
+
+/// Whether an argument only stands for a hidden value: `--token ***`, `--token=[redacted]`, an address with `?token=***`.
+/// `***` in another place is an ordinary text.
+pub fn args_have_placeholder(args: &[String]) -> bool {
+    args.iter().enumerate().any(|(i, a)| {
+        let behind = i.checked_sub(1).is_some_and(|p| takes_next(&args[p]) && is_secret_option(&args[p]));
+        (behind && is_placeholder(a)) || pair_has_placeholder(a) || address_has_placeholder(a)
+    })
 }
 
 /// Arguments as an edit form sends them back: each one that is masked (see [`mask_args`]) gets its stored text again.
@@ -1257,6 +1282,45 @@ mod tests {
         }
         // a very long or deep argument is no problem
         mask_args("x", &["a=".repeat(200_000), "--token a ".repeat(20_000), "[".repeat(100_000)]);
+    }
+
+    #[test]
+    fn a_login_of_a_program_run_by_an_interpreter_is_hidden() {
+        let m = MASK;
+        for command in ["node", "python3", "x"] {
+            assert_eq!(mask_args(command, &args(&["server.js", "--user", "a:s1"])), args(&["server.js", "--user", &format!("a:{m}")]), "{command}");
+        }
+        for (command, plain) in [("python", ["-u", "server:app"]), ("bash", ["--login", "a:b"]), ("docker", ["--user", "app:app"])] {
+            assert_eq!(mask_args(command, &args(&plain)), args(&plain));
+        }
+    }
+
+    #[test]
+    fn a_letter_written_with_a_separate_mark_is_the_same_letter() {
+        let m = MASK;
+        for name in ["s\u{327}ifre", "S\u{327}I\u{307}FRE"] {
+            assert_eq!(mask_args("x", &args(&[&format!("{name}=s1")])), args(&[&format!("{name}={m}")]));
+            assert_eq!(mask_text(&format!("{name}=s1")), format!("{name}={m}"));
+        }
+    }
+
+    #[test]
+    fn a_placeholder_is_found_where_a_secret_stands() {
+        for (given, found) in [
+            (vec!["--token", "***"], true),
+            (vec!["--token=[redacted]"], true),
+            (vec!["-e", "API_KEY=<redacted>"], true),
+            (vec!["--header", "Authorization: Bearer ***"], true),
+            (vec!["https://h.invalid/?a=1&token=***"], true),
+            (vec!["https://u:***@h.invalid/"], true),
+            (vec!["--token", "@keychain"], true),
+            (vec!["--glob", "***", "***"], false),
+            (vec!["--token", "--verbose", "***"], false),
+            (vec!["--mode=***", "https://h.invalid/***?q=***"], false),
+        ] {
+            assert_eq!(args_have_placeholder(&args(&given)), found, "{given:?}");
+        }
+        assert!(is_placeholder("@keychain") && !is_placeholder("me@keychain"));
     }
 
     #[test]

@@ -8,7 +8,7 @@ pub use pm_remote_proto::names::is_hidden_char;
 use pm_types::{McpCatalogEntry, McpServerConfig, McpTransport, PmError, PmResult};
 use serde_json::Value;
 
-use crate::mask::{has_mask, is_placeholder};
+use crate::mask::{address_has_placeholder, args_have_placeholder, has_mask, is_placeholder};
 
 const CATALOG_JSON: &str = include_str!("../../../catalog/mcp.json");
 
@@ -259,8 +259,15 @@ fn holds_placeholder(t: &McpTransport) -> bool {
         McpTransport::Stdio { env, .. } => env,
         McpTransport::StreamableHttp { headers, .. } | McpTransport::Sse { headers, .. } => headers,
     };
-    // (the saved list's own mark would take the stored secret of the server that is replaced)
-    holds_mask(t) || values.values().any(|v| is_placeholder(v) || v == crate::vault::SENTINEL)
+    holds_mask(t) || values.values().any(|v| is_placeholder(v)) || has_placeholder_argument(t)
+}
+
+/// Whether an argument or a part of the address stands for a hidden value (`--token ***`, `?token=[redacted]`).
+pub fn has_placeholder_argument(t: &McpTransport) -> bool {
+    match t {
+        McpTransport::Stdio { args, .. } => args_have_placeholder(args),
+        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => address_has_placeholder(url),
+    }
 }
 
 /// `http(s)://` with a host (and a port that exists), and no space or hidden character.

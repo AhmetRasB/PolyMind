@@ -157,7 +157,7 @@ pub async fn save_session(history_dir: &Path, project_name: &str, project_path: 
     let json_path = md_path.with_extension("json");
     let report = render_report(project_name, project_path, turns, lang, &now.format("%Y-%m-%d %H:%M:%S").to_string());
     let title = turns.first().map(|t| task_title(&t.user_prompt)).unwrap_or_default();
-    let plan = turns.last().map(|t| crate::engine::plan_from_responses(&t.responses)).unwrap_or_default();
+    let plan = turns.last().map(|t| crate::engine::plan_from_responses(&t.responses, lang)).unwrap_or_default();
     let json = serde_json::json!({
         "project": project_name,
         "projectPath": project_path,

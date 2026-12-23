@@ -14,6 +14,17 @@ pub fn fold(s: &str) -> String {
     out
 }
 
+/// `s` without characters nobody can see or that redraw the text around them: controls (line breaks and tabs stay),
+/// bidi overrides and isolates, zero-width spaces. Joiners and direction marks stay: emoji and Persian or Arabic
+/// text need them.
+pub fn strip_unreadable(s: &str) -> String {
+    s.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .chars()
+        .filter(|c| matches!(c, '\n' | '\t') || !(c.is_control() || matches!(c, '\u{200B}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}')))
+        .collect()
+}
+
 const STOP: &[&str] = &[
     "the", "and", "for", "with", "that", "this", "from", "are", "was", "what", "how", "you", "not", "can", "does",
     "have", "has", "who", "why", "when", "where", "which", "about", "into", "ve", "bir", "bu", "icin", "ile", "mi",
@@ -259,6 +270,16 @@ pub fn estimate_tokens(chars: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unreadable_characters_are_stripped() {
+        assert_eq!(strip_unreadable("a\u{0}b\u{202E}c\u{200B}d\u{2066}e\u{FEFF}\u{7}"), "abcde");
+        assert_eq!(strip_unreadable("one\r\ntwo\rthree\tx"), "one\ntwo\nthree\tx");
+        // emoji sequences and joiners stay whole
+        for ok in ["👨\u{200D}👩\u{200D}👧 ağaç İş", "می\u{200C}خواهم"] {
+            assert_eq!(strip_unreadable(ok), ok);
+        }
+    }
 
     #[test]
     fn fold_turkish() {

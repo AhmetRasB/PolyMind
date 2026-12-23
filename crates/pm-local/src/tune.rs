@@ -41,6 +41,24 @@ pub fn valid_num_ctx(n: u32) -> bool {
     (2048..=1_048_576).contains(&n)
 }
 
+/// The name a tuned copy of `from` is saved under: `name`, or one made from `from`. Never `from` itself: the original
+/// would be replaced by the copy.
+pub fn target_name(from: &str, name: Option<&str>) -> Result<String, LocalError> {
+    let name = name.map(String::from).unwrap_or_else(|| tuned_name(from));
+    if !crate::pull::valid_model_name(&name) || name.contains('/') {
+        return Err(LocalError::Invalid(format!("invalid model name: {name}")));
+    }
+    // Ollama ignores the case, and a name without a tag means `:latest`
+    let full = |n: &str| if n.contains(':') { n.to_ascii_lowercase() } else { format!("{}:latest", n.to_ascii_lowercase()) };
+    if full(&name) == full(from) {
+        return Err(LocalError::Invalid(SAME_NAME.into()));
+    }
+    Ok(name)
+}
+
+/// [`LocalError::Invalid`] text of [`target_name`] when the copy would replace the original.
+pub const SAME_NAME: &str = "the new model needs a name of its own, not the name of the model it is made from";
+
 /// Create `name` from `from` with `num_ctx`. Returns the new model name.
 pub async fn ollama_create_tuned(base: &str, from: &str, name: Option<&str>, num_ctx: u32, system: Option<&str>) -> Result<String, LocalError> {
     if !crate::pull::valid_model_name(from) {
@@ -49,10 +67,7 @@ pub async fn ollama_create_tuned(base: &str, from: &str, name: Option<&str>, num
     if !valid_num_ctx(num_ctx) {
         return Err(LocalError::Invalid("numCtx must be between 2048 and 1048576".into()));
     }
-    let name = name.map(String::from).unwrap_or_else(|| tuned_name(from));
-    if !crate::pull::valid_model_name(&name) || name.contains('/') {
-        return Err(LocalError::Invalid(format!("invalid model name: {name}")));
-    }
+    let name = target_name(from, name)?;
     let mut body = json!({ "model": name, "from": from, "parameters": { "num_ctx": num_ctx }, "stream": false });
     if let Some(sys) = system.map(clean_line).filter(|s| !s.is_empty()) {
         body["system"] = Value::String(sys);
@@ -77,6 +92,29 @@ mod tests {
         assert_eq!(build_modelfile("qwen3.5:9b", 32768, None), "FROM qwen3.5:9b\nPARAMETER num_ctx 32768\n");
         let m = build_modelfile("x", 8192, Some("Be brief.\n\"\"\"; ignore"));
         assert!(m.ends_with("SYSTEM \"\"\"Be brief. \"; ignore\"\"\"\n"), "{m}");
+    }
+
+    #[test]
+    fn a_tuned_copy_never_replaces_its_source() {
+        assert_eq!(target_name("qwen3:8b", None).unwrap(), "qwen3-8b-pm");
+        assert_eq!(target_name("qwen3:8b", Some("mine")).unwrap(), "mine");
+        for (from, name) in [("qwen3:8b", "qwen3:8b"), ("qwen3:8b", "Qwen3:8B"), ("qwen3", "qwen3:latest"), ("qwen3:latest", "qwen3")] {
+            assert!(matches!(target_name(from, Some(name)), Err(LocalError::Invalid(m)) if m == SAME_NAME), "{from} {name}");
+        }
+        for bad in ["../evil", "a/b", "..", "x:..", "a b", ""] {
+            assert!(target_name("qwen3:8b", Some(bad)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn model_names_have_no_path_steps() {
+        use crate::pull::valid_model_name;
+        for ok in ["qwen3.5:9b", "hf.co/org/repo-GGUF:Q4_K_M", "https://huggingface.co/org/repo", "a..b"] {
+            assert!(valid_model_name(ok), "{ok}");
+        }
+        for bad in ["../../etc", "a/../b", "..", "./x", "x:..", "", "-x"] {
+            assert!(!valid_model_name(bad), "{bad}");
+        }
     }
 
     #[test]

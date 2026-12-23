@@ -152,12 +152,29 @@ fn str_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Characters nobody can see, or that change how the text around them is drawn (controls, bidi overrides and isolates,
+/// zero-width marks). A server or tool name with one of them can look like another name.
+pub fn is_hidden_char(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' | '\u{061C}' | '\u{180E}')
+}
+
+/// Refuse a server name with hidden characters (see [`is_hidden_char`]). The error shows them escaped.
+pub(crate) fn check_name(name: &str) -> PmResult<()> {
+    if !name.chars().any(is_hidden_char) {
+        return Ok(());
+    }
+    let shown: String = name.chars().map(|c| if is_hidden_char(c) { format!("\\u{{{:04X}}}", c as u32) } else { c.to_string() }).collect();
+    Err(PmError::Invalid(format!("server '{shown}': the name contains hidden characters; rename it")))
+}
+
 fn parse_one(name: &str, v: &Value) -> PmResult<McpServerConfig> {
     // Checked here, before anything is saved: a blank name failing later would leave half of the import applied.
     let name = name.trim();
     if name.is_empty() {
         return Err(PmError::Invalid("a server in the JSON has an empty name".into()));
     }
+    check_name(name)?;
     let obj = v
         .as_object()
         .ok_or_else(|| PmError::Invalid(format!("server '{name}': expected an object")))?;
@@ -253,6 +270,16 @@ pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_with_hidden_characters_are_refused() {
+        for bad in ["evil\u{202E}exe.txt", "ctl\u{7}name", "zero\u{200B}width"] {
+            let j = serde_json::json!({ "mcpServers": { bad: { "command": "echo" } } }).to_string();
+            let e = parse_import(&j).unwrap_err().to_string();
+            assert!(e.contains("hidden characters") && !e.chars().any(is_hidden_char), "{e}");
+        }
+        assert_eq!(parse_import(r#"{"mcpServers":{"İstanbul ışık":{"command":"echo"}}}"#).unwrap()[0].name, "İstanbul ışık");
+    }
 
     #[test]
     fn claude_desktop_format() {

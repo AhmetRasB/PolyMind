@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 
 use crate::embed::{dot_blob, normalize, to_blob, Embedder};
 use crate::extract::{classify, extract_file};
-use crate::text::{chunk_text, fold, fts_query, neutralize_tags, truncate_chars, RawChunk};
+use crate::text::{chunk_text, fold, fts_query, neutralize_tags, strip_unreadable, truncate_chars, RawChunk};
 use crate::types::*;
 
 pub(crate) fn dberr<E: std::fmt::Display>(e: E) -> PmError {
@@ -142,7 +142,7 @@ impl KnowledgeStore {
     /// Save a memory (`project_id = None` => personal/global). Identical content in the
     /// same scope is deduplicated (its timestamp is refreshed).
     pub async fn remember(&self, project_id: Option<&str>, content: &str, tags: &[String]) -> PmResult<Memory> {
-        let content = content.trim().to_string();
+        let content = strip_unreadable(content).trim().to_string();
         if content.is_empty() {
             return Err(PmError::Invalid("memory content is empty".into()));
         }
@@ -152,7 +152,7 @@ impl KnowledgeStore {
         // tags come from the model too: keep them few and short
         let mut clean: Vec<String> = Vec::new();
         for t in tags {
-            let t: String = t.trim().replace(',', " ").chars().take(40).collect();
+            let t: String = strip_unreadable(t).trim().replace([',', '\n', '\t'], " ").chars().take(40).collect();
             let t = t.trim().to_string();
             if !t.is_empty() && !clean.contains(&t) && clean.len() < 12 {
                 clean.push(t);
@@ -202,7 +202,7 @@ impl KnowledgeStore {
     /// Edit the text of an existing memory (id or unique id prefix). Refused with `DUPLICATE_MEMORY` when another
     /// memory of the same scope already has this text.
     pub async fn update_memory(&self, id: &str, content: &str) -> PmResult<Memory> {
-        let content = content.trim().to_string();
+        let content = strip_unreadable(content).trim().to_string();
         if content.is_empty() || content.chars().count() > 2000 {
             return Err(PmError::Invalid("memory content must be 1-2000 characters".into()));
         }
@@ -444,11 +444,11 @@ impl KnowledgeStore {
     // ───────────────────────── collections ─────────────────────────
 
     pub async fn create_collection(&self, name: &str, description: &str) -> PmResult<Collection> {
-        let name = name.trim().to_string();
+        let name = strip_unreadable(name).replace(['\n', '\t'], " ").trim().to_string();
         if name.is_empty() || name.chars().count() > 80 {
             return Err(PmError::Invalid("collection name must be 1-80 characters".into()));
         }
-        let desc = description.trim().to_string();
+        let desc = strip_unreadable(description).trim().to_string();
         self.with_db(move |c| {
             let id = new_id();
             let n = c

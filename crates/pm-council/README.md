@@ -25,7 +25,7 @@ Council::new(Arc<CouncilEnv>)
 // execution
 PlanExecutor::new(Arc<CouncilEnv>, Arc<dyn ExecutionGate>, RoleConfig)
   .execute_plan(project_name, project_path, plan_content, user_prompt, Option<&RoleConfig>, Lang, &CouncilEvents, &CancellationToken) -> ExecutionOutcome
-plan_from_responses(&[AgentResponse]) -> String          // main.py "Execute Plan" plan text
+plan_from_responses(&[AgentResponse], Lang) -> String    // main.py "Execute Plan" plan text
 CoderPool, get_git_diff_summary, detect_test_command, detect_ui_build_command, detect_deploy_command
 
 // registry / setup UI

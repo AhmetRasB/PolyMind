@@ -44,6 +44,10 @@ pub struct MediaHub {
     providers: RwLock<Vec<Arc<dyn MediaProvider>>>,
     sems: Mutex<HashMap<String, Arc<Semaphore>>>,
     cancels: Mutex<HashMap<String, CancellationToken>>,
+    /// Woken each time a job ends (after its last state was saved).
+    ended: tokio::sync::Notify,
+    /// One deletion at a time: two windows deleting the same job must not both report it deleted.
+    deleting: tokio::sync::Mutex<()>,
     tuning: Tuning,
 }
 
@@ -140,6 +144,11 @@ impl From<InvalidRequest> for PmError {
 /// Longest prompt accepted, in characters.
 pub const MAX_PROMPT_CHARS: usize = 20_000;
 
+/// Longest picture side accepted, in pixels (no listed model makes more).
+const MAX_SIDE: u32 = 8192;
+/// How long [`MediaHub::discard_jobs`] waits for a cancelled job to end.
+const DISCARD_WAIT: Duration = Duration::from_secs(10);
+
 /// File types a transcription accepts (audio, or video with a sound track), by extension.
 const TRANSCRIBE_EXTS: &[&str] = &[
     "mp3", "mpga", "mpeg", "m4a", "mp4", "m4v", "aac", "wav", "wave", "ogg", "oga", "opus", "flac", "webm", "weba",
@@ -171,6 +180,24 @@ pub fn normalize_request(req: &mut MediaRequest) {
     }
 }
 
+/// Whether the first bytes of a file are a picture (the formats image-to-video and image-edit models take).
+fn looks_like_image(head: &[u8]) -> bool {
+    if util::sniff(head).is_some_and(|(_, mime)| mime.starts_with("image/")) {
+        return true;
+    }
+    // HEIC / AVIF share the MP4 container and are told apart by their brand
+    let brand = head.get(4..12).filter(|b| b.starts_with(b"ftyp")).map(|b| &b[4..]);
+    matches!(brand, Some(b"heic" | b"heix" | b"heif" | b"mif1" | b"avif")) || head.starts_with(b"BM") || head.starts_with(b"II*\0") || head.starts_with(b"MM\0*")
+}
+
+/// The first bytes of a file (fewer when it is shorter), or `None` when it cannot be read.
+fn file_head(path: &Path) -> Option<Vec<u8>> {
+    use std::io::Read as _;
+    let mut head = Vec::with_capacity(64);
+    std::fs::File::open(path).ok()?.take(64).read_to_end(&mut head).ok()?;
+    Some(head)
+}
+
 fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> {
     let path = Path::new(p);
     if path.is_dir() {
@@ -188,6 +215,9 @@ fn check_input_file(p: &str, transcription: bool) -> Result<(), InvalidRequest> 
         if matches!(ext.as_str(), "wav" | "wave") && silence::wav_is_silent(path) == Some(true) {
             return Err(InvalidRequest::new("no_speech", "no speech was found: the recording is silent"));
         }
+    } else if !file_head(path).is_some_and(|h| looks_like_image(&h)) {
+        // Every other kind sends the file to the provider as a picture: nothing else may leave this computer.
+        return Err(InvalidRequest::new("input_not_image", format!("not an image file: {p}")));
     }
     Ok(())
 }
@@ -234,8 +264,8 @@ pub fn check_request(req: &MediaRequest) -> Result<MediaKind, InvalidRequest> {
         }
     }
     if let Some(s) = req.size.as_deref() {
-        if util::parse_size(s).is_none() {
-            return Err(InvalidRequest::new("bad_size", format!("invalid size '{s}', expected WIDTHxHEIGHT")));
+        if util::parse_size(s).is_none_or(|(w, h)| w > MAX_SIDE || h > MAX_SIDE) {
+            return Err(InvalidRequest::new("bad_size", format!("invalid size '{s}', expected WIDTHxHEIGHT (at most {MAX_SIDE} each)")));
         }
     }
     Ok(kind)
@@ -262,6 +292,8 @@ impl MediaHub {
             providers: RwLock::new(vec![]),
             sems: Mutex::new(HashMap::new()),
             cancels: Mutex::new(HashMap::new()),
+            ended: tokio::sync::Notify::new(),
+            deleting: tokio::sync::Mutex::new(()),
             tuning,
         });
         for p in providers::builtin(secrets) {
@@ -405,6 +437,7 @@ impl MediaHub {
         if self.cancels.lock().unwrap_or_else(|e| e.into_inner()).contains_key(job_id) {
             return Err(PmError::Invalid("the job is still running: cancel it first".into()));
         }
+        let _one = self.deleting.lock().await;
         let key = format!("{JOB_PREFIX}{job_id}");
         let Some(v) = self.store.kv_get(&key).await? else {
             return Ok(false);
@@ -433,6 +466,43 @@ impl MediaHub {
         }
         self.events.emit(AgentEvent::Status { topic: "media_job".into(), payload: ev });
         Ok(true)
+    }
+
+    /// Cancel these jobs if they still run, then delete them with their files. For a caller whose own record of the
+    /// work is gone or was refused (a deleted meeting, a second transcription started by a double click).
+    pub async fn discard_jobs(&self, job_ids: &[String]) {
+        for id in job_ids {
+            self.cancel(id);
+        }
+        for id in job_ids {
+            if tokio::time::timeout(DISCARD_WAIT, self.wait_ended(id)).await.is_err() {
+                tracing::warn!("media job {id} did not stop in time and was kept");
+                continue;
+            }
+            if let Err(e) = self.delete_job(id).await {
+                tracing::warn!("cannot delete media job {id}: {e}");
+            }
+        }
+    }
+
+    /// Discard every transcription whose input file lies in `dir` (see [`MediaHub::discard_jobs`]).
+    pub async fn discard_transcriptions_in(&self, dir: &Path) {
+        let jobs = self.list_jobs(usize::MAX).await;
+        let ids: Vec<String> = jobs.into_iter().filter(|j| j.kind == MediaKind::Transcription && Path::new(&j.prompt).starts_with(dir)).map(|j| j.id).collect();
+        self.discard_jobs(&ids).await;
+    }
+
+    async fn wait_ended(&self, job_id: &str) {
+        loop {
+            let ended = self.ended.notified();
+            tokio::pin!(ended);
+            // Registered before the check, so an end in between is not missed.
+            ended.as_mut().enable();
+            if !self.cancels.lock().unwrap_or_else(|e| e.into_inner()).contains_key(job_id) {
+                return;
+            }
+            ended.await;
+        }
     }
 
     // ----------------------------------------------------------------- internals
@@ -501,6 +571,7 @@ impl MediaHub {
         // shows its stored (running) state instead of reporting it as interrupted.
         self.publish(&job).await;
         self.cancels.lock().unwrap_or_else(|e| e.into_inner()).remove(&job.id);
+        self.ended.notify_waiters();
     }
 
     async fn run_job_inner(&self, job: &mut MediaJob, req: &MediaRequest, provider: Arc<dyn MediaProvider>, day_dir: &Path, scratch: &Path, cancel: &CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {

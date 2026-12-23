@@ -886,3 +886,69 @@ async fn delete_job_removes_record_and_files_but_not_running_jobs() {
     assert!(hub.delete_job(&running[0].id).await.is_err());
     hub.cancel(&running[0].id);
 }
+
+// ------------------------------------------------------------------ input pictures, discarding jobs
+
+#[test]
+fn only_a_picture_is_taken_as_the_input_of_a_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let put = |name: &str, bytes: &[u8]| {
+        let p = dir.path().join(name);
+        std::fs::write(&p, bytes).unwrap();
+        p.to_string_lossy().into_owned()
+    };
+    for kind in [MediaKind::Image, MediaKind::Video, MediaKind::Music] {
+        let mut r = req(&["a/m1"]);
+        r.kind = Some(kind);
+        for (name, bytes) in [("a.png", &b"\x89PNG\r\n\x1a\n"[..]), ("b.jpg", b"\xFF\xD8\xFF\xE0"), ("c.heic", b"\0\0\0\x18ftypheic\0\0"), ("d.bmp", b"BM\0\0")] {
+            r.input_path = Some(put(name, bytes));
+            assert!(check_request(&r).is_ok(), "{kind:?} {name}");
+        }
+        // the name does not decide: a key file renamed to .png, an empty file and a film are refused
+        for (name, bytes) in [("passwd", &b"root:x:0:0:root:/root:/bin/sh\n"[..]), ("key.png", b"-----BEGIN PRIVATE KEY-----"), ("empty.png", b""), ("film.mp4", b"\0\0\0\x18ftypisom\0\0")] {
+            r.input_path = Some(put(name, bytes));
+            assert_eq!(check_request(&r).unwrap_err().code, "input_not_image", "{kind:?} {name}");
+        }
+    }
+}
+
+#[test]
+fn absurd_picture_sizes_are_refused() {
+    let mut r = req(&["a/m1"]);
+    r.size = Some("4096x4096".into());
+    assert!(check_request(&r).is_ok());
+    r.size = Some("99999x99999".into());
+    assert_eq!(check_request(&r).unwrap_err().code, "bad_size");
+}
+
+#[tokio::test]
+async fn two_windows_deleting_one_job_get_one_yes_and_one_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, seen) = hub_with(Fake::new("a", Mode::Ok), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    let id = jobs[0].id.clone();
+    hub.wait_ended(&id).await;
+    let before = seen.lock().unwrap().len();
+    let (x, y) = tokio::join!(hub.delete_job(&id), hub.delete_job(&id));
+    assert_eq!([x.unwrap(), y.unwrap()].iter().filter(|d| **d).count(), 1);
+    assert_eq!(seen.lock().unwrap().len(), before + 1, "one delete event");
+}
+
+#[tokio::test]
+async fn discarded_jobs_are_stopped_and_deleted_with_their_files() {
+    let dir = tempfile::tempdir().unwrap();
+    let (hub, _) = hub_with(Fake::new("a", Mode::Ok), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    let done = wait_done(&hub, 1).await;
+    let file = PathBuf::from(&done[0].assets[0].path);
+    assert!(file.is_file());
+    hub.discard_jobs(&[jobs[0].id.clone(), "unknown".into()]).await;
+    assert!(!file.exists());
+    assert!(hub.list_jobs(10).await.is_empty());
+
+    // a running one is cancelled first
+    let (hub, _) = hub_with(Fake::new("a", Mode::Hang), dir.path(), None);
+    let jobs = hub.generate(req(&["a/m1"])).await.unwrap();
+    hub.discard_jobs(&[jobs[0].id.clone()]).await;
+    assert!(hub.list_jobs(10).await.is_empty());
+}

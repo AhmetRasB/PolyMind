@@ -372,8 +372,14 @@ async fn execute_plan_denied_gate_never_runs_shell_and_failed_deploy_is_reported
 #[tokio::test]
 async fn plan_from_responses_format() {
     let ok = |n: &str, c: &str, s: bool| AgentResponse { agent_id: n.into(), name: n.into(), role: "R".into(), success: s, content: c.into(), execution_time_secs: 0.0, error: None, is_limited: false, cancelled: false, denied: false };
-    let plan = plan_from_responses(&[ok("A", "one", true), ok("B", "two", false), ok("C", "three", true)]);
+    let plan = plan_from_responses(&[ok("A", "one", true), ok("B", "two", false), ok("C", "three", true)], Lang::En);
     assert_eq!(plan, "### A (R):\none\n\n### C (R):\nthree");
+    // the role titles follow the reader's language, whichever language the round was held in
+    let mut coder = ok("A", "one", true);
+    coder.role = "coder".into();
+    assert_eq!(plan_from_responses(&[coder.clone()], Lang::Tr), "### A (Geliştirici & Kodlama Uzmanı):\none");
+    coder.role = "Geliştirici & Kodlama Uzmanı".into();
+    assert_eq!(plan_from_responses(&[coder], Lang::En), "### A (Lead Developer & Coder):\none");
 }
 
 #[tokio::test]

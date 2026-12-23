@@ -19,7 +19,7 @@ use pm_types::{
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
-pub use config::{builtin_catalog_json, parse_import};
+pub use config::{builtin_catalog_json, is_hidden_char, parse_import};
 pub use naming::{sanitize_segment, tool_name};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
@@ -27,6 +27,8 @@ pub use tool::{McpTool, ToolMeta};
 const KV_KEY: &str = "mcp/servers";
 /// server -> tool -> fingerprint of the tool as the user approved it (rug-pull protection).
 const KV_APPROVED: &str = "mcp/approved-tools";
+/// `PmError::Invalid` text of [`McpManager::set_auto_approve`] for a tool the server does not list.
+pub const UNKNOWN_TOOL: &str = "the server does not list this tool, so it cannot be auto-approved";
 const MAX_RESTARTS: u32 = 3;
 const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long `start_all` waits for every server to finish starting (a first `npx -y` run can download for a while).
@@ -394,6 +396,48 @@ impl McpManager {
         self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
     }
 
+    /// Choose which tools of a server run without asking. Only a tool the server lists right now can be added, so the
+    /// user has seen what is approved: its fingerprint is recorded at once. A name that is approved already may stay
+    /// (the server may be switched off). Refused with [`UNKNOWN_TOOL`] otherwise. The server keeps running.
+    pub async fn set_auto_approve(self: &Arc<Self>, name: &str, tools: &[String]) -> PmResult<McpServerStatus> {
+        {
+            let mut g = self.lock();
+            let e = g.iter_mut().find(|e| e.cfg.name == name).ok_or_else(|| PmError::NotFound(format!("MCP server '{name}'")))?;
+            let mut next: Vec<String> = Vec::new();
+            let mut added: Vec<(String, String)> = Vec::new();
+            for t in tools {
+                let readable = !t.trim().is_empty() && !t.chars().any(is_hidden_char);
+                if e.cfg.auto_approve.contains(t) {
+                    // an unreadable name saved by an older version is dropped
+                    if readable {
+                        next.push(t.clone());
+                    }
+                    continue;
+                }
+                match e.tools.iter().find(|m| &m.name == t).filter(|_| readable) {
+                    Some(meta) => {
+                        added.push((t.clone(), fingerprint(meta)));
+                        next.push(t.clone());
+                    }
+                    None => return Err(PmError::Invalid(UNKNOWN_TOOL.into())),
+                }
+            }
+            next.sort();
+            next.dedup();
+            let mut ap = self.approved.lock().unwrap_or_else(|p| p.into_inner());
+            let rec = ap.entry(name.to_string()).or_default();
+            rec.retain(|t, _| next.contains(t));
+            e.changed.retain(|t| next.contains(t));
+            rec.extend(added);
+            e.cfg.auto_approve = next;
+        }
+        self.persist_approved().await?;
+        self.persist().await?;
+        self.rebuild_tools();
+        self.emit(name);
+        self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
+    }
+
     async fn persist_approved(&self) -> PmResult<()> {
         let _gate = self.approved_gate.lock().await;
         let snapshot = self.approved.lock().unwrap_or_else(|p| p.into_inner()).clone();
@@ -501,6 +545,8 @@ impl McpManager {
         {
             let mut g = self.lock();
             match g.iter_mut().find(|e| e.cfg.name == name) {
+                // (a server saved with such a name by an older version can still be edited and removed)
+                None if name.chars().any(is_hidden_char) => return config::check_name(&name).map(|()| name),
                 Some(e) => {
                     e.stop();
                     replaced = Some(std::mem::replace(&mut e.cfg, cfg.clone()));
@@ -1102,6 +1148,38 @@ mod tests {
         assert!(results.iter().all(|r| r.is_ok()));
         let reloaded = McpManager::new(store, EventSink::noop()).await;
         assert_eq!(reloaded.list().await.len(), names.len());
+    }
+
+    #[tokio::test]
+    async fn only_listed_tools_can_be_auto_approved() {
+        let store = Arc::new(MemStore::default());
+        let m = McpManager::new(store.clone(), EventSink::noop()).await;
+        m.save(stdio("srv", false, &["kept", "bad\u{202E}"])).await.unwrap();
+        m.lock()[0].tools = vec![meta("reads a file"), ToolMeta { name: "\u{202E}x".into(), ..meta("bidi") }];
+        for bad in ["delete_everything", "", " ", "\u{202E}", "\u{202E}x"] {
+            let e = m.set_auto_approve("srv", &["read".into(), bad.into()]).await.unwrap_err();
+            assert!(e.to_string().contains(UNKNOWN_TOOL), "{bad:?}: {e}");
+        }
+        assert_eq!(m.list().await[0].config.auto_approve, vec!["kept".to_string(), "bad\u{202E}".into()], "a refusal changes nothing");
+        // a listed tool is added with its fingerprint, an approved one stays though it is not listed, an unreadable one goes
+        let st = m.set_auto_approve("srv", &["read".into(), "kept".into(), "bad\u{202E}".into(), "read".into()]).await.unwrap();
+        assert_eq!(st.config.auto_approve, vec!["kept".to_string(), "read".into()]);
+        // what was approved is what the user saw: a change before the next start suspends it
+        m.lock()[0].tools = vec![meta("something else")];
+        m.reconcile("srv").await;
+        assert_eq!(m.list().await[0].changed_tools, vec!["read".to_string()]);
+        // saved, and removable without the server listing anything
+        let m2 = McpManager::new(store, EventSink::noop()).await;
+        assert_eq!(m2.list().await[0].config.auto_approve, vec!["kept".to_string(), "read".into()]);
+        assert!(m2.set_auto_approve("srv", &[]).await.unwrap().config.auto_approve.is_empty());
+        assert!(matches!(m2.set_auto_approve("nope", &[]).await, Err(PmError::NotFound(_))));
+    }
+
+    #[tokio::test]
+    async fn a_new_server_with_a_hidden_character_in_its_name_is_refused() {
+        let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
+        assert!(m.save(stdio("a\u{202E}b", false, &[])).await.is_err());
+        assert!(m.list().await.is_empty());
     }
 
     #[tokio::test]

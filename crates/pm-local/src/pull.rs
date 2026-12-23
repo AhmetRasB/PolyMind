@@ -117,9 +117,10 @@ impl OllamaPullTracker {
     }
 }
 
-/// Model names are passed to the runtime as data (JSON body / one argv entry); still keep them boring.
+/// Model names are passed to the runtime as data (JSON body / one argv entry); still keep them boring. The runtime
+/// stores a model under its name, so no part of it may be `.` or `..`.
 pub fn valid_model_name(m: &str) -> bool {
-    !m.is_empty() && m.len() <= 200 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '+'))
+    !m.split(['/', ':']).any(|part| part == "." || part == "..") && !m.is_empty() && m.len() <= 200 && !m.starts_with('-') && m.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '/' | '@' | '+'))
 }
 
 fn feed_ndjson_line(tracker: &mut OllamaPullTracker, line: &[u8], now_ms: u64, saw_success: &mut bool, on: &mut impl FnMut(PullProgress)) -> Result<(), LocalError> {

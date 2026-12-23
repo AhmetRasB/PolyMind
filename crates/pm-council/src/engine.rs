@@ -26,6 +26,12 @@ use crate::roles::RoleConfig;
 #[async_trait]
 pub trait ExecutionGate: Send + Sync {
     async fn confirm(&self, action: &str, detail: &str) -> bool;
+
+    /// Whether the last refusal came from nobody: the question timed out or no window was open to answer it. The run's
+    /// closing message then does not claim that the user said no.
+    fn unanswered(&self) -> bool {
+        false
+    }
 }
 
 /// Approves everything (tests / headless use only).
@@ -241,9 +247,10 @@ pub fn detect_deploy_command(project_path: &Path) -> Option<String> {
     None
 }
 
-/// Plan text handed to the executor (`main.py`): successful responses as `### name (role):\ncontent`.
-pub fn plan_from_responses(responses: &[AgentResponse]) -> String {
-    responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, crate::roles::localized_role(&r.role, Lang::En), r.content)).collect::<Vec<_>>().join("\n\n")
+/// Plan text handed to the executor (`main.py`): successful responses as `### name (role):\ncontent`, with the role
+/// titles in `lang`.
+pub fn plan_from_responses(responses: &[AgentResponse], lang: Lang) -> String {
+    responses.iter().filter(|r| r.success && !r.content.is_empty()).map(|r| format!("### {} ({}):\n{}", r.name, crate::roles::localized_role(&r.role, lang), r.content)).collect::<Vec<_>>().join("\n\n")
 }
 
 /// Bullet list of what each verification stage really did (used by the closing messages).
@@ -636,11 +643,20 @@ impl PlanExecutor {
                 }
                 if self.write_denied_for(&coder, path) {
                     // One refusal ends the run: asking again for every retry or developer swap only produces more cards.
-                    let msg = |l: Lang| t(
-                        l,
-                        "Write access was not allowed, so nothing was changed. The run stopped here.",
-                        "Yazma izni verilmedi, bu yüzden hiçbir şey değiştirilmedi. Çalıştırma burada durdu.",
-                    );
+                    let unanswered = self.gate.unanswered();
+                    let msg = |l: Lang| if unanswered {
+                        t(
+                            l,
+                            "Nobody answered the request for write access in time, so nothing was changed. The run stopped here.",
+                            "Yazma izni isteği süresi içinde yanıtlanmadı, bu yüzden hiçbir şey değiştirilmedi. Çalıştırma burada durdu.",
+                        )
+                    } else {
+                        t(
+                            l,
+                            "Write access was not allowed, so nothing was changed. The run stopped here.",
+                            "Yazma izni verilmedi, bu yüzden hiçbir şey değiştirilmedi. Çalıştırma burada durdu.",
+                        )
+                    };
                     events.message_in("warn", lang, msg);
                     out.write_denied = true;
                     out.success = false;

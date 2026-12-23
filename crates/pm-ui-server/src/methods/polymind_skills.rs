@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use pm_engine::skills::{self as sk, MarketPlugin, Marketplace, PluginInfo, PluginSource, Roots, SkillRecord, SkillSource};
 use pm_types::*;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 
 use crate::ctx::UiCtx;
 use crate::wire::*;
@@ -1083,8 +1083,17 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // The MCP servers imported from the plugin are the user's: they go only when asked, and the answer names those
     // that stay (they may still be switched on). A server of the user's own with the same name is neither.
     let mut removed = vec![];
+    let mut cleared = vec![];
     if p_bool(p, "removeServers") == Some(true) {
         let mut kept = vec![];
+        // (when this fails the servers stay, as one that cannot be removed)
+        match super::polymind_coding::forget_tool_approvals(ctx, &left).await {
+            Ok(names) => cleared = names,
+            Err(e) => {
+                tracing::warn!("uninstall: the tool approvals of the plugin's servers could not be removed: {}", e.message);
+                kept = std::mem::take(&mut left);
+            }
+        }
         for n in left {
             match ctx.deps.mcp.delete(&n).await {
                 Ok(()) => removed.push(n),
@@ -1104,7 +1113,9 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
     }
     changed(ctx);
-    Ok(json!({ "ok": true, "name": name, "mcpServersLeft": left, "mcpServersRemoved": removed }))
+    let mut out = json!({ "ok": true, "name": name, "mcpServersLeft": left, "mcpServersRemoved": removed });
+    super::polymind_studio::say_cleared(ctx, &mut out, &cleared);
+    Ok(out)
 }
 
 /// kv prefix: MCP servers that stayed when a plugin was uninstalled, `{source, names}` by plugin name.
@@ -1247,15 +1258,22 @@ fn mcp_entries(text: &str) -> Result<Vec<McpEntry>, RpcError> {
     Ok(mcp_servers_of(text)?.into_iter().map(|s| (s.name, s.config)).collect())
 }
 
-/// The lists of a plugin's `.mcp.json` that are not read. (Without one of the two lists below, the whole file is one.)
+/// The list with servers in it that a plugin's `.mcp.json` has, by the rule of the JSON import. `mcp` alone is none here:
+/// the whole file may be the list, with a server of that name.
+fn plugin_list(v: &Value) -> Option<Map<String, Value>> {
+    pm_mcp::server_list(v).filter(|(place, _)| *place != "mcp").map(|(_, list)| list)
+}
+
+/// The lists of a plugin's `.mcp.json` that are not read. (Without a list in it, the whole file is one.)
 fn mcp_lists_ignored(text: &str) -> Vec<pm_mcp::BadServer> {
     let v: Value = serde_json::from_str(text).unwrap_or_default();
-    if ["mcpServers", "servers"].iter().any(|k| v.get(k).is_some_and(Value::is_object)) { pm_mcp::ignored_lists(&v) } else { vec![] }
+    if plugin_list(&v).is_some() { pm_mcp::ignored_lists(&v) } else { vec![] }
 }
 
 fn mcp_servers_of(text: &str) -> Result<Vec<pm_mcp::ImportedServer>, RpcError> {
     let v: Value = serde_json::from_str(text).map_err(|e| RpcError::invalid(format!("invalid .mcp.json: {e}")))?;
-    let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
+    let empty = || ["mcpServers", "servers"].iter().find_map(|k| v.get(k)?.as_object());
+    let servers = plugin_list(&v).or_else(|| empty().or_else(|| v.as_object()).cloned()).ok_or_else(|| RpcError::invalid("no servers in .mcp.json"))?;
     // wrapped, so that a server with a name like "mcp" is not taken for the list
     Ok(pm_mcp::parse_import_full(&json!({ "mcpServers": servers }).to_string())?)
 }
@@ -1326,7 +1344,7 @@ async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 let url = super::polymind_studio::review_view(&c.transport).2;
                 let current = servers.iter().find(|s| s.name == c.name);
                 let imported = recorded.contains(n) && current.is_some_and(|s| is_plugins_server(s, name, &entries));
-                json!({ "name": n, "transport": kind, "commandLine": line, "url": url, "runsProgram": super::polymind_studio::runs_program(&c.transport), "commandAvailable": super::polymind_studio::command_available(&c.transport), "keys": keys, "env": super::polymind_studio::env_review(&c.transport), "exists": current.is_some(), "imported": imported, "enabled": c.enabled, "timeoutSecs": c.timeout_secs, "problem": Value::Null, "ignoredSettings": ignored, "ignoredAutoApprove": c.auto_approve })
+                json!({ "name": n, "transport": kind, "commandLine": line, "url": url, "runsProgram": super::polymind_studio::runs_program(&c.transport), "commandAvailable": super::polymind_studio::command_available(&c.transport), "keys": keys, "env": super::polymind_studio::env_review(&c.transport), "exists": current.is_some(), "imported": imported, "enabled": c.enabled && !super::polymind_studio::demo_no_spawn(), "timeoutSecs": c.timeout_secs, "problem": Value::Null, "ignoredSettings": ignored, "ignoredAutoApprove": c.auto_approve })
             }
             // (it cannot be imported, so its name is only ever shown)
             Err(why) => json!({ "name": pm_mcp::escape_hidden(n), "transport": "", "commandLine": "", "keys": [], "env": [], "exists": false, "imported": false, "enabled": false, "problem": super::polymind_studio::bad_server_text(why, tr), "problemCode": why.code() }),
@@ -1374,6 +1392,9 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut errors = vec![];
     let mut imported = vec![];
     let existing: HashSet<String> = saved.into_iter().map(|s| s.name).collect();
+    let comes = |c: &&McpServerConfig| overwrite || !existing.contains(&c.name);
+    let new: Vec<String> = entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(comes).map(|c| c.name.clone()).collect();
+    let cleared = super::polymind_coding::forget_tool_approvals(ctx, &new).await?;
     for (n, c) in entries.into_iter().filter(|(n, _)| names.contains(n)) {
         let mut c = match c {
             Ok(c) => c,
@@ -1424,7 +1445,9 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Err(e) => errors.push(json!({ "name": n, "message": e.to_string() })),
         }
     }
-    Ok(json!({ "servers": servers, "errors": errors }))
+    let mut out = json!({ "servers": servers, "errors": errors });
+    super::polymind_studio::say_cleared(ctx, &mut out, &cleared);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1522,6 +1545,46 @@ mod tests {
         write(&dir.join(".mcp.json"), &json!({ "mcpServers": { "s": { "command": "x" } }, "servers": { "t": { "command": "y" } } }).to_string());
         let rows = mcp_preview(&ctx, &preview).await.unwrap()["servers"].clone();
         assert_eq!((rows.as_array().unwrap().len(), &rows[1]["name"], &rows[1]["problemCode"]), (2, &json!("servers"), &json!("server_list_ignored")));
+        // the list with something in it is read; a server called "mcp" in a file without a list is a server
+        let t = json!({ "t": { "command": "y" } });
+        for (file, name) in [(json!({ "mcpServers": {}, "servers": t }), "t"), (json!({ "mcp": { "servers": t } }), "t"), (json!({ "mcp": { "command": "y" } }), "mcp"), (t.clone(), "t")] {
+            let read = mcp_entries(&file.to_string()).unwrap();
+            assert!(read.len() == 1 && read[0].0 == name && read[0].1.is_ok(), "{file}: {read:?}");
+            assert!(mcp_lists_ignored(&file.to_string()).is_empty());
+        }
+    }
+
+    /// What the user allowed in a chat for the tools of a server goes when a plugin brings another one of that name, and
+    /// when the plugin's servers are removed with it.
+    #[tokio::test]
+    async fn approvals_outside_a_server_go_with_a_plugin_import_and_uninstall() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let home = tempfile::tempdir().unwrap();
+        ctx.deps.engine.set_home_dir(Some(home.path().to_path_buf()));
+        let dir = home.path().join(".polymind/plugins/pack");
+        write(&dir.join(".claude-plugin/plugin.json"), &json!({ "name": "pack" }).to_string());
+        write(&dir.join(".mcp.json"), &json!({ "mcpServers": { "s": { "command": "definitely-not-installed", "disabled": true } } }).to_string());
+        let transport = McpTransport::Stdio { command: "mine".into(), args: vec![], env: Default::default() };
+        ctx.deps.mcp.save(McpServerConfig { name: "s".into(), transport, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: None }).await.unwrap();
+        let allow = || {
+            let mut cfg = ctx.deps.engine.config();
+            cfg.auto_approve.mcp_tool_allowlist = vec!["mcp__s__a".into(), "mcp__t__a".into()];
+            ctx.deps.engine.update_config(cfg);
+        };
+        let list = || ctx.deps.engine.config().auto_approve.mcp_tool_allowlist;
+        let import = |overwrite: bool| json!({ "plugin": "pack", "names": ["s"], "confirmed": true, "confirmedCommands": ["definitely-not-installed"], "overwrite": overwrite });
+        allow();
+        mcp_preview(&ctx, &json!({ "plugin": "pack" })).await.unwrap();
+        // nothing is replaced: the server keeps what it has
+        assert_eq!(mcp_import(&ctx, &import(false)).await.unwrap()["errors"][0]["code"], "exists");
+        assert_eq!(list().len(), 2);
+        let r = mcp_import(&ctx, &import(true)).await.unwrap();
+        assert_eq!((&r["servers"][0]["name"], &r["notices"][0]["code"]), (&json!("s"), &json!("MCP_APPROVALS_CLEARED")), "{r}");
+        assert_eq!(list(), ["mcp__t__a"]);
+        allow();
+        let r = uninstall(&ctx, &json!({ "name": "pack", "removeServers": true })).await.unwrap();
+        assert_eq!((&r["mcpServersRemoved"], &r["notices"][0]["servers"]), (&json!(["s"]), &json!(["s"])), "{r}");
+        assert_eq!(list(), ["mcp__t__a"]);
     }
 
     #[test]

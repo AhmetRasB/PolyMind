@@ -39,6 +39,8 @@ impl ProviderFactory for NoFactory {
 struct Harness {
     server: UiServer,
     mcp: Arc<pm_mcp::McpManager>,
+    engine: Arc<Engine>,
+    store: Arc<SqliteStore>,
     port: u16,
 }
 
@@ -51,10 +53,10 @@ async fn harness() -> Harness {
     let cfg = EngineConfig { checkpoints_enabled: false, aliases: Router::default_aliases(), ..Default::default() };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
     let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-    let deps = UiDeps { engine, router, store, mcp: mcp.clone(), gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let deps = UiDeps { engine: engine.clone(), router, store: store.clone(), mcp: mcp.clone(), gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let port = server.start().await.unwrap().port();
-    Harness { server, mcp, port }
+    Harness { server, mcp, engine, store, port }
 }
 
 struct Client {
@@ -267,6 +269,73 @@ async fn a_server_with_approvals_can_be_renamed_and_put_back() {
     h.mcp.save(cfg).await.unwrap();
     assert_eq!(c.servers(json!({ "off": { "autoApprove": ["a", "a"] } })).await["ok"], true);
     assert_eq!(h.mcp.list().await[0].config.auto_approve, ["a"]);
+    h.server.stop().await;
+}
+
+/// What the user allowed for the tools of a server outside its entry ("Always allow" in a chat, the global list) goes when
+/// the server runs something else, gets another name or is deleted, and only then.
+#[tokio::test]
+async fn approvals_outside_the_entry_follow_the_server() {
+    let h = harness().await;
+    let mut c = Client::open(&h, "en").await;
+    let program = json!({ "command": "definitely-not-installed", "enabled": false });
+    assert_eq!(c.servers(json!({ "run": program, "off": program, "sec": program, "keep": program })).await["ok"], true);
+    let chat = h.engine.create_session(Default::default()).await.unwrap().id;
+    let names: Vec<String> = ["run", "off", "sec", "keep", "left"].iter().map(|s| format!("mcp__{s}__a")).collect();
+    for tool in &names {
+        h.store.put_session_grant(&SessionGrant { session_id: chat.clone(), grant_key: format!("{tool}|Mcp|"), tool: tool.clone(), approval_id: None, created_at: 1 }).await.unwrap();
+    }
+    let mut cfg = h.engine.config();
+    cfg.auto_approve.mcp_tool_allowlist = names;
+    h.engine.update_config(cfg);
+
+    let mut left = vec!["run", "off", "sec", "keep", "left"];
+    for (patch, gone) in [
+        // the same program: nothing goes
+        (json!({ "run": { "timeoutSecs": 9 }, "keep": { "enabled": false } }), None),
+        (json!({ "run": { "args": ["other"] } }), Some("run")),
+        (json!({ "off": null, "off2": program }), Some("off")),
+        (json!({ "sec": null }), Some("sec")),
+        // a new server does not get what was left for one that had its name before
+        (json!({ "left": program }), Some("left")),
+    ] {
+        let r = c.servers(patch.clone()).await;
+        assert_eq!(r["ok"], true, "{r}");
+        match gone {
+            Some(name) => {
+                left.retain(|n| *n != name);
+                let n = &r["payload"]["notices"];
+                assert_eq!((&n[0]["code"], &n[0]["servers"], n.as_array().unwrap().len()), (&json!("MCP_APPROVALS_CLEARED"), &json!([name]), 1), "{patch}: {r}");
+            }
+            None => assert!(r["payload"]["notices"].is_null(), "{r}"),
+        }
+        let want: Vec<String> = left.iter().map(|s| format!("mcp__{s}__a")).collect();
+        assert_eq!(h.engine.config().auto_approve.mcp_tool_allowlist, want, "{patch}");
+        assert_eq!(json!(want), r["payload"]["config"]["polymind"]["autoApprove"]["mcpToolAllowlist"]);
+        let mut grants: Vec<String> = h.store.list_session_grants().await.unwrap().into_iter().map(|g| g.tool).collect();
+        grants.sort_by_key(|g| want.iter().position(|w| w == g));
+        assert_eq!(grants, want, "{patch}");
+    }
+    h.server.stop().await;
+}
+
+/// The global list of tools that never ask takes no tool that no saved server lists, whichever way it is written.
+#[tokio::test]
+async fn the_global_list_takes_no_tool_nobody_has_seen() {
+    let h = harness().await;
+    let mut en = Client::open(&h, "en").await;
+    let mut tr = Client::open(&h, "tr").await;
+    assert_eq!(en.servers(json!({ "run": { "command": "definitely-not-installed", "enabled": false } })).await["ok"], true);
+    let list = json!({ "mcpToolAllowlist": ["mcp__run__a", "mcp__ghost__nobody_saw"] });
+    let mut texts = vec![];
+    for c in [&mut en, &mut tr] {
+        let doc = c.patch(json!({ "polymind": { "autoApprove": list } })).await;
+        let page = c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": list })).await;
+        assert_eq!((code(&doc), code(&page)), ("MCP_UNKNOWN_TOOL", "MCP_UNKNOWN_TOOL"), "{doc} {page}");
+        texts.push(doc["error"]["message"].clone());
+    }
+    assert_ne!(texts[0], texts[1], "both languages");
+    assert!(h.engine.config().auto_approve.mcp_tool_allowlist.is_empty());
     h.server.stop().await;
 }
 

@@ -52,7 +52,8 @@ import {
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { serverDetailCode } from "../common/server-errors.ts";
-import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, unsupportedGitSource } from "./logic.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, reviewButton, savedSwitchedOff, transportBadge, unsupportedGitSource } from "./logic.ts";
+import { ps } from "../studio/i18n.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
 
@@ -394,6 +395,7 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
     }
     setPicked(next);
   };
+  const button = createMemo(() => reviewButton(servers() ?? [], picked()));
   let inFlight = false;
   const run = async () => {
     if (inFlight) {
@@ -439,7 +441,8 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                 <label class="pm-skills-check">
                   <Checkbox checked={picked().has(s().name)} disabled={s().exists || s().problem !== null || busy()} onChange={(e) => toggle(s().name, e.currentTarget.checked)} />
                   <span>
-                    <strong class="pm-skills-isolate">{visibleText(s().name)}</strong> <span class="pm-skills-badge">{s().transport}</span>
+                    <strong class="pm-skills-isolate">{visibleText(s().name)}</strong>
+                    <Show when={transportBadge(s())}>{(kind) => <>{" "}<span class="pm-skills-badge">{kind()}</span></>}</Show>
                     <Show when={s().exists}>
                       <span class="pm-skills-hint"> · {s().imported ? tl("mcpImported") : tl("mcpExists")}</span>
                     </Show>
@@ -480,6 +483,9 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                           {tl("mcpAutoIgnored", { tools: (s().ignoredAutoApprove ?? []).map(visibleText).join(", ") })}
                         </span>
                       </Show>
+                      <Show when={savedSwitchedOff(s())}>
+                        <span class="pm-skills-hint pm-skills-block">{ps("mcp.importOff")}</span>
+                      </Show>
                     </Show>
                   </span>
                 </label>
@@ -487,7 +493,7 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
             </For>
             <div class="pm-skills-actions">
               <button type="button" class="btn primary" disabled={busy() || picked().size === 0} onClick={() => void run()}>
-                {tl("mcpRun", { n: picked().size })}
+                {ps(button().key, button().params)}
               </button>
               <button type="button" class="btn btn--ghost" onClick={props.onClose}>
                 {tl("close")}

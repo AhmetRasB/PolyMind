@@ -1,6 +1,7 @@
 // POLYMIND: pure helpers for the Skills & plugins page (no Solid, no i18n: easy to test).
 
 import { foldSearchText } from "../../lib/search-fold.ts";
+import { importTexts, type ImportText } from "../studio/mcp-logic.ts";
 
 export type InstallFactsInput = {
   displayName: string;
@@ -149,4 +150,30 @@ export function githubShorthandUrl(v: string): string | null {
     return null;
   }
   return `https://github.com/${t.replace(/\.git$/i, "")}`;
+}
+
+// ------------------------------------------------------------ tool servers of a plugin
+
+type ReviewedServer = {
+  name: string;
+  transport: string;
+  runsProgram?: boolean;
+  enabled: boolean;
+  exists: boolean;
+  problem: string | null;
+};
+
+/** Whether the review says that this server is saved switched off. Not for one that cannot be imported anyway. */
+export function savedSwitchedOff(s: ReviewedServer): boolean {
+  return s.problem === null && !s.exists && !s.enabled;
+}
+
+/** The button of the review, worded as in the JSON import: only servers that start a program at once count as running. */
+export function reviewButton(servers: readonly ReviewedServer[], picked: ReadonlySet<string>): ImportText {
+  return importTexts(servers.filter((s) => picked.has(s.name))).button;
+}
+
+/** The type shown next to the name; `null` (no badge) for an entry that has neither a command nor an address. */
+export function transportBadge(s: { transport: string }): string | null {
+  return s.transport.trim() || null;
 }

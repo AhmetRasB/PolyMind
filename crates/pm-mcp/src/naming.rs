@@ -38,9 +38,34 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     format!("{}{}", &full[..keep], suffix)
 }
 
+/// Whether `registry_name` is a name a tool of `server` can have: also a cut one, and one with a number at its end. Two
+/// servers whose names become the same (`my server` and `my_server`), or where one name goes on where the other ends (`a`
+/// and `a__b`), cannot be told apart by it: the answer is yes for both.
+pub fn is_tool_of(server: &str, registry_name: &str) -> bool {
+    let start = format!("mcp__{}__", sanitize_segment(server));
+    // `tool_name` cuts a long name here and puts a hash behind it
+    let kept = MAX_TOOL_NAME_LEN - 9;
+    registry_name.starts_with(&start) || (start.len() > kept && registry_name.len() == MAX_TOOL_NAME_LEN && registry_name.starts_with(&start[..kept]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_tool_name_is_known_as_one_of_its_server() {
+        for server in ["fs", "my server", "a", "a__b", "ağ", &"s".repeat(50), &"s".repeat(56), &"s".repeat(80)] {
+            for tool in ["t", "read-file", &"x".repeat(70)] {
+                let name = tool_name(server, tool);
+                assert!(is_tool_of(server, &name), "{server} {name}");
+                assert!(!is_tool_of("other", &name) && !is_tool_of(&format!("x{server}"), &name), "{server} {name}");
+            }
+        }
+        assert!(is_tool_of("fs", "mcp__fs__read_2"));
+        for other in ["mcp__fs2__read", "mcp__fs_read", "read", "mcp__", ""] {
+            assert!(!is_tool_of("fs", other), "{other}");
+        }
+    }
 
     #[test]
     fn sanitizes_chars() {

@@ -993,8 +993,8 @@ fn is_mask_sign(c: char) -> bool {
 }
 
 /// Whether the value of a variable or header only stands for a hidden one, in any of the ways Polymind and others write
-/// it (`***`, `"***"`, `[redacted]`, `***REDACTED***`, `Bearer ***`, `sk-***`, `<hidden>`), whatever the letter case and
-/// the spaces around it. The saved list's own mark counts: it would take the secret stored under it. `xxxx`, `...` and
+/// it (`***`, `"***"`, `[redacted]`, `***REDACTED***`, `Bearer ***`, `Token token=***`, `sk-***`, `< hidden >`, `(***)`,
+/// `****-****`), whatever the letter case and the spaces around it. The saved list's own mark counts: it would take the secret stored under it. `xxxx`, `...` and
 /// `**` do not: they may be real values.
 pub fn is_placeholder(value: &str) -> bool {
     let value = without_quotes(value);
@@ -1004,7 +1004,7 @@ pub fn is_placeholder(value: &str) -> bool {
     // `Bearer * * *`, `Bearer "***"`: what follows the scheme is the value
     let Some((_, rest)) = value.split_once(char::is_whitespace).filter(|(first, _)| is_scheme_word(first)) else { return false };
     let rest = without_quotes(rest);
-    stands_for_hidden(rest) || is_signs(&rest.split_whitespace().collect::<String>())
+    stands_for_hidden(rest) || is_signs(&rest.split_whitespace().collect::<String>()) || rest.split(',').any(pair_has_placeholder)
 }
 
 /// `value` without the spaces and the quotes around it.
@@ -1022,7 +1022,6 @@ fn is_signs(text: &str) -> bool {
 }
 
 fn stands_for_hidden(value: &str) -> bool {
-    const WORDS: [&str; 9] = ["[redacted]", "<redacted>", "[hidden]", "<hidden>", "[masked]", "<masked>", "<secret>", "[gizli]", "<gizli>"];
     let words: Vec<&str> = value.split_whitespace().collect();
     // (a capital dotted i is one letter with a separate dot in lower case)
     let last = words.last().map(|w| w.to_lowercase().replace('\u{307}', "")).unwrap_or_default();
@@ -1032,9 +1031,29 @@ fn stands_for_hidden(value: &str) -> bool {
         || value.eq_ignore_ascii_case(crate::vault::SENTINEL)
         || is_signs(&last)
         || (is_signs(&words.concat()) && !time_table)
-        || WORDS.contains(&last.as_str())
+        || ends_in_hidden_brackets(value)
+        || is_starred_groups(&last)
         || is_starred_word(&last)
         || is_starred_key(&last)
+}
+
+/// The words that stand for a hidden value (in lower case).
+const HIDDEN_WORDS: [&str; 5] = ["redacted", "hidden", "masked", "secret", "gizli"];
+
+/// `[redacted]`, `< hidden >`, `(***)`: the last thing in `value` is a pair of brackets with nothing in them but such a word
+/// or mask signs.
+fn ends_in_hidden_brackets(value: &str) -> bool {
+    [('[', ']'), ('<', '>'), ('(', ')')].into_iter().any(|(open, close)| {
+        let Some((before, inner)) = value.strip_suffix(close).and_then(|v| v.rsplit_once(open)) else { return false };
+        let apart = before.is_empty() || before.ends_with(char::is_whitespace);
+        let word = inner.trim().to_lowercase().replace('\u{307}', "");
+        apart && (HIDDEN_WORDS.contains(&word.as_str()) || is_signs(&word.split_whitespace().collect::<String>()))
+    })
+}
+
+/// `****-****`: groups of three or more mask signs, as a number with its digits hidden.
+fn is_starred_groups(text: &str) -> bool {
+    text.contains(['-', '_']) && text.split(['-', '_']).all(is_signs)
 }
 
 /// The word in front of the credential in an `Authorization` header.
@@ -1049,14 +1068,16 @@ fn is_starred_word(text: &str) -> bool {
     let word = text.trim_matches(is_mask_sign);
     let stars = |s: &str| s.chars().take_while(|c| is_mask_sign(*c)).count() >= 3;
     let ends = text.chars().rev().take_while(|c| is_mask_sign(*c)).count() >= 3;
-    stars(text) && ends && ["redacted", "hidden", "masked", "secret", "gizli"].contains(&word)
+    stars(text) && ends && HIDDEN_WORDS.contains(&word)
 }
 
 /// `sk-***`: the start of a key as services show it, a short word that ends in `-` or `_`, and then only stars. Without
-/// that sign (`a***`) it may be a pattern.
+/// that sign (`a***`) it may be a pattern. A longer start (`sk-ant-api03-***`) must look like one of a key, with a digit or
+/// `sk` in front: `a-long-folder-name-***` is a pattern.
 fn is_starred_key(text: &str) -> bool {
     let start = text.trim_end_matches(is_mask_sign);
-    let short = start.len() <= 12 && start.starts_with(|c: char| c.is_ascii_alphanumeric()) && start.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
+    let like_a_key = start.contains(|c: char| c.is_ascii_digit()) || ["sk", "pk", "rk"].iter().any(|k| start.strip_prefix(k).is_some_and(|rest| rest.starts_with(['-', '_'])));
+    let short = start.len() <= if like_a_key { 24 } else { 12 } && start.starts_with(|c: char| c.is_ascii_alphanumeric()) && start.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
     short && start.ends_with(['-', '_']) && text[start.len()..].chars().count() >= 3
 }
 
@@ -1397,6 +1418,19 @@ mod tests {
             "Bearer sk-***", "sk-\u{2022}\u{2022}\u{2022}\u{2022}", "__openclaw_redacted__", "Bearer __OpenClaw_Redacted__",
         ] {
             assert!(is_placeholder(v), "{v:?}");
+        }
+        for v in [
+            "sk-ant-api03-***", "Bearer sk-ant-api03-***", "\"sk-ant-api03-****\"", "sk-service-account-***", "key_2024_production_***", "[SECRET]", "[ redacted ]", "< hidden >", "Bearer [ Masked ]", "( gizli )", "(***)", "[***]",
+            "< * * * >", "****-****", "****-****-****-****", "Bearer ****_****", "Token token=***", "Token token=\"***\", id=\"a\"", "token api_key=[ hidden ]",
+        ] {
+            assert!(is_placeholder(v), "{v:?}");
+        }
+        assert!(args_have_placeholder(&args(&["--token", "sk-ant-api03-***"])) && args_have_placeholder(&args(&["--header", "Authorization: Token token=***"])) && address_has_placeholder("https://h.invalid/?token=sk-ant-api03-***"));
+        for v in [
+            "[]", "<>", "( )", "(**)", "[a]", "[secret", "secret]", "f(***)", "log[redacted]", "[not hidden]", "(secret|hidden)", "**-**", "***-", "-***", "***-abc", "a-much-too-long-start-of-a-key-1-***", "Token token=abc",
+            "Token user=***", "Token",
+        ] {
+            assert!(!is_placeholder(v), "{v:?}");
         }
         assert!(has_mask("https://h.invalid/?token=__openclaw_redacted__"));
         for v in [

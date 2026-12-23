@@ -19,7 +19,7 @@ import { getLocale } from "../../lib/reactive/i18n.ts";
 import { showToast } from "../../lib/toast.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
 import { categoryLabel, entryDescription, entryName, paramHint, paramLabel, replacesLabel, type Lang } from "./catalog-text.ts";
-import { ps, type StudioKey } from "./i18n.ts";
+import { installTexts, ps, type StudioKey } from "./i18n.ts";
 import {
   commandsToConfirm,
   firstCommandWord,
@@ -918,6 +918,8 @@ function InstallDialog(props: {
   const canReview = () => !working() && !missingRequired() && !anyPathProblem();
   let fields: HTMLFormElement | undefined;
   const setValue = (name: string, v: string) => setValues((prev) => ({ ...prev, [name]: v }));
+  // (without a preview the texts are not shown; the catalog entry stands in, so that nothing here reads a closed preview)
+  const texts = () => installTexts(preview() ?? e());
   const missingCommand = () => {
     const p = preview();
     return p && p.commandAvailable === false ? firstCommandWord(p.commandLine) : null;
@@ -928,9 +930,7 @@ function InstallDialog(props: {
       label={ps("mcp.installTitle", { name: entryName(e().name, uiLang()) })}
       description={
         preview()
-          ? runsProgram(preview()!)
-            ? ps("mcp.installLead")
-            : ps("mcp.installLeadRemote")
+          ? ps(texts().lead)
           : e().params.length
             ? ps("mcp.installFill")
             : undefined
@@ -968,7 +968,7 @@ function InstallDialog(props: {
               disabled={working()}
               onClick={() => void install()}
             >
-              {ps("mcp.confirmInstall")}
+              {ps(texts().button)}
             </button>
           </Show>
         </>

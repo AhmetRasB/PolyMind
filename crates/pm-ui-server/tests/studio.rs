@@ -221,6 +221,52 @@ async fn only_tools_the_server_lists_are_auto_approved_and_an_edit_drops_them() 
     r["confirmedCommand"] = pv["commandLine"].clone();
     let up = c.request("polymind.mcp.update", r).await;
     assert_eq!(up["server"]["autoApprove"], json!([]), "{up}");
+    assert_eq!(up["notices"][0]["code"], "MCP_APPROVALS_CLEARED", "{up}");
+    h.server.stop().await;
+}
+
+/// The list of tools that never ask takes a tool a server lists right now, and loses it (with the "Always allow" of a chat)
+/// when the server is edited, replaced by an import or deleted in the panel.
+#[tokio::test]
+async fn approvals_outside_a_server_go_with_every_change_in_the_panel() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let doc = |url: &str| json!({ "mcpServers": { "live": { "url": url } } }).to_string();
+    let chat = c.request("sessions.create", json!({})).await;
+    let chat = h.store.list_sessions(None, true).await.unwrap().pop().unwrap_or_else(|| panic!("{chat}")).id;
+    let mut tool = String::new();
+    for (round, change) in ["update", "import", "delete"].into_iter().enumerate() {
+        let url = tool_server().await;
+        c.request("polymind.mcp.importPreview", json!({ "json": doc(&url) })).await;
+        let r = c.request("polymind.mcp.import", json!({ "json": doc(&url), "confirmed": true, "confirmedCommands": [] })).await;
+        assert_eq!(r["servers"][0]["state"], "running", "{r}");
+        if round == 0 {
+            tool = pm_mcp::tool_name("live", r["servers"][0]["tools"][0]["name"].as_str().unwrap());
+            h.store.put_session_grant(&SessionGrant { session_id: chat.clone(), grant_key: format!("{tool}|Mcp|"), tool: tool.clone(), approval_id: None, created_at: 1 }).await.unwrap();
+        }
+        let set = c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "mcpToolAllowlist": [tool] } })).await;
+        assert_eq!(set["global"]["mcpToolAllowlist"], json!([tool]), "{set}");
+        let other = "http://127.0.0.1:9/other";
+        let done = match change {
+            "update" => {
+                let mut edit = json!({ "name": "live", "url": other });
+                let pv = c.request("polymind.mcp.updatePreview", edit.clone()).await;
+                assert_eq!(pv["clearsAutoApprove"], true, "{pv}");
+                (edit["confirmed"], edit["confirmedCommand"]) = (json!(true), pv["commandLine"].clone());
+                c.request("polymind.mcp.update", edit).await
+            }
+            "import" => {
+                c.request("polymind.mcp.importPreview", json!({ "json": doc(other) })).await;
+                c.request("polymind.mcp.import", json!({ "json": doc(other), "confirmed": true, "confirmedCommands": [] })).await
+            }
+            _ => c.request("polymind.mcp.delete", json!({ "name": "live" })).await,
+        };
+        assert_eq!((&done["notices"][0]["code"], &done["notices"][0]["servers"]), (&json!("MCP_APPROVALS_CLEARED"), &json!(["live"])), "{change}: {done}");
+        let now = c.request("polymind.autoApprove.get", json!({ "scope": "global" })).await;
+        assert_eq!(now["global"]["mcpToolAllowlist"], json!([]), "{change}: {now}");
+        assert_eq!(c.request("exec.approval.grants.list", json!({})).await["grants"], json!([]), "{change}");
+        assert!(h.store.list_session_grants().await.unwrap().is_empty());
+    }
     h.server.stop().await;
 }
 

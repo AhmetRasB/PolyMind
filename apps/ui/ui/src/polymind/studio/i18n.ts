@@ -2,6 +2,7 @@
 // translation-memory pipeline so the area works in both languages without touching shared catalogs.
 // Other locales fall back to English. `ps(key, params)` is reactive on the UI locale.
 import { getLocale } from "../../lib/reactive/i18n.ts";
+import { runsProgram } from "./mcp-logic.ts";
 
 const en = {
   "title": "Studio",
@@ -90,6 +91,7 @@ const en = {
   "mcp.willRun": "This command will run",
   "mcp.willConnect": "Polymind will connect to",
   "mcp.confirmInstall": "Install and start",
+  "mcp.confirmInstallRemote": "Install and connect",
   "mcp.back": "Back",
   "mcp.requires": "Needs {list} on this computer",
   "mcp.missingCommand": "“{cmd}” was not found on this computer. Install it first or the server will fail to start.",
@@ -122,8 +124,9 @@ const en = {
   "mcp.secretPlaceholder": "Paste the value",
   "mcp.show": "Show",
   "mcp.hide": "Hide",
-  "mcp.disabledImport": "Imported as disabled",
+  "mcp.disabledImport": "Will be imported switched off",
   "mcp.installLeadRemote": "Polymind will connect to this address. Nothing is started on your computer; make sure you trust the address.",
+  "mcp.installLeadOff": "Polymind will save this server switched off: nothing starts or connects until you switch it on. Check what is shown before you continue.",
   "mcp.serverOff": "This server is off. Turn the switch on to load its tools.",
   "mcp.enable": "Enable",
   "mcp.restarted": "{name} restarted.",
@@ -452,6 +455,7 @@ const tr: Record<Key, string> = {
   "mcp.willRun": "Şu komut çalışacak",
   "mcp.willConnect": "Polymind şuna bağlanacak",
   "mcp.confirmInstall": "Kur ve başlat",
+  "mcp.confirmInstallRemote": "Kur ve bağlan",
   "mcp.back": "Geri",
   "mcp.requires": "Bu bilgisayarda {list} gerekir",
   "mcp.missingCommand": "“{cmd}” bu bilgisayarda bulunamadı. Önce kurun, aksi halde sunucu başlamaz.",
@@ -484,8 +488,9 @@ const tr: Record<Key, string> = {
   "mcp.secretPlaceholder": "Değeri yapıştırın",
   "mcp.show": "Göster",
   "mcp.hide": "Gizle",
-  "mcp.disabledImport": "Kapalı olarak içe aktarıldı",
+  "mcp.disabledImport": "Kapalı olarak içe aktarılacak",
   "mcp.installLeadRemote": "Polymind bu adrese bağlanacak. Bilgisayarınızda bir program başlatılmaz; adrese güvendiğinizden emin olun.",
+  "mcp.installLeadOff": "Polymind bu sunucuyu kapalı olarak kaydedecek: siz açana kadar hiçbir şey başlamaz ve hiçbir yere bağlanılmaz. Devam etmeden önce gösterilenleri kontrol edin.",
   "mcp.serverOff": "Bu sunucu kapalı. Araçlarını görmek için anahtarı açın.",
   "mcp.enable": "Etkinleştir",
   "mcp.restarted": "{name} yeniden başlatıldı.",
@@ -736,4 +741,17 @@ export function ps(key: StudioKey, params?: Record<string, string | number>): st
     }
   }
   return s;
+}
+
+/**
+ * What the install review of a catalog server says, by what installing does: it starts a program here, connects to an
+ * address, or neither because the server is saved switched off. Older servers do not say `enabled`: they start it.
+ */
+export function installTexts(p: { transport: string; runsProgram?: boolean; enabled?: boolean }): { lead: StudioKey; button: StudioKey } {
+  if (p.enabled === false) {
+    return { lead: "mcp.installLeadOff", button: "mcp.install" };
+  }
+  return runsProgram(p)
+    ? { lead: "mcp.installLead", button: "mcp.confirmInstall" }
+    : { lead: "mcp.installLeadRemote", button: "mcp.confirmInstallRemote" };
 }

@@ -21,6 +21,7 @@ use base64::Engine as _;
 use pm_types::*;
 use serde_json::{json, Value};
 
+use super::polymind_coding::{forget_tool_approvals, has_tool_approvals};
 use crate::ctx::UiCtx;
 use crate::wire::{now, p_bool, p_str, p_str_list, p_u64, RpcError, RpcResult};
 
@@ -328,8 +329,19 @@ async fn mcp_restart(ctx: &UiCtx, p: &Value) -> RpcResult {
 async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let _g = ctx.config_lock.lock().await;
+    let mut out = json!({ "ok": true });
+    if saved_servers(ctx).await.iter().any(|c| c.name == name) {
+        say_cleared(ctx, &mut out, &forget_tool_approvals(ctx, &[name.to_string()]).await?);
+    }
     ctx.deps.mcp.delete(name).await?;
-    Ok(json!({ "ok": true }))
+    Ok(out)
+}
+
+/// Says in an answer (`notices`, as `config.patch` does) that the tool approvals of these servers are gone.
+pub(super) fn say_cleared(ctx: &UiCtx, out: &mut Value, names: &[String]) {
+    if !names.is_empty() {
+        out["notices"] = json!([super::config::cleared_notice(crate::translate::prefers_turkish(ctx), names)]);
+    }
 }
 
 async fn mcp_approve_changed(ctx: &UiCtx, p: &Value) -> RpcResult {
@@ -609,13 +621,17 @@ fn confirmed_install(ctx: &UiCtx, p: &Value, saved: &[McpServerConfig]) -> Resul
 }
 
 async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let name = {
+    let (name, cleared) = {
         let _g = ctx.config_lock.lock().await;
         let cfg = confirmed_install(ctx, p, &saved_servers(ctx).await)?;
-        ctx.deps.mcp.save_now(cfg).await?
+        // (a server of this name that is replaced loses its approvals)
+        let cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
+        (ctx.deps.mcp.save_now(cfg).await?, cleared)
     };
     let st = ctx.deps.mcp.settled(&name).await?;
-    Ok(json!({ "server": server_json(&st) }))
+    let mut out = json!({ "server": server_json(&st) });
+    say_cleared(ctx, &mut out, &cleared);
+    Ok(out)
 }
 
 /// Names of settings that have no effect, for a review.
@@ -859,7 +875,8 @@ fn plan_update(ctx: &UiCtx, st: &McpServerStatus, p: &Value) -> Result<McpServer
     Ok(cfg)
 }
 
-fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig) -> Value {
+/// `approved`: something outside the server lets its tools run without asking ([`has_tool_approvals`]).
+fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig, approved: bool) -> Value {
     let (kind, line, url, _, _) = review_view(&cfg.transport);
     json!({
         "name": cfg.name,
@@ -873,7 +890,7 @@ fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig) -> Value {
         "commandAvailable": command_available(&cfg.transport),
         "changed": cfg.transport != st.config.transport,
         // approvals were given to the old program or address: the edited server starts without them
-        "clearsAutoApprove": cfg.transport != st.config.transport && !st.config.auto_approve.is_empty(),
+        "clearsAutoApprove": cfg.transport != st.config.transport && (approved || !st.config.auto_approve.is_empty()),
         // the server starts again with the new settings only when it is switched on
         "restarts": cfg.enabled && !demo_no_spawn(),
     })
@@ -886,7 +903,7 @@ async fn mcp_update_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     drop_review(ctx, &edit_review(name));
     let st = status_of(ctx, name).await?;
     let cfg = plan_update(ctx, &st, p)?;
-    let preview = update_preview_value(&st, &cfg);
+    let preview = update_preview_value(&st, &cfg, has_tool_approvals(ctx, name).await?);
     keep_review(ctx, &edit_review(name), vec![Reviewed { cfg, replaced: Some(st.config) }]);
     Ok(preview)
 }
@@ -909,6 +926,10 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
         return Ok(json!({ "server": server_json(&st), "changed": false }));
     }
     // see `update_preview_value`: another program may offer a tool with the same name
+    let mut cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
+    if cleared.is_empty() && !cfg.auto_approve.is_empty() {
+        cleared.push(cfg.name.clone());
+    }
     cfg.auto_approve.clear();
     // Demo servers never start programs or connect anywhere: the edit is saved switched off (as `mcp.import`).
     if demo_no_spawn() {
@@ -917,7 +938,9 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = ctx.deps.mcp.save_now(cfg).await?;
     drop(guard);
     let st = ctx.deps.mcp.settled(&name).await?;
-    Ok(json!({ "server": server_json(&st), "changed": true }))
+    let mut out = json!({ "server": server_json(&st), "changed": true });
+    say_cleared(ctx, &mut out, &cleared);
+    Ok(out)
 }
 
 /// `PM_UI_DEMO_NO_SPAWN=1` (set by the demo server): imported command servers are stored but not started.
@@ -963,6 +986,7 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
             c.enabled = false;
         }
     }
+    let cleared = forget_tool_approvals(ctx, &cfgs.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).await?;
     let mcp = &ctx.deps.mcp;
     let mut saved = vec![];
     for c in cfgs {
@@ -986,7 +1010,9 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
             Err(e) => errors.push(json!({ "name": name, "message": e.to_string() })),
         }
     }
-    Ok(json!({ "servers": servers, "errors": errors }))
+    let mut out = json!({ "servers": servers, "errors": errors });
+    say_cleared(ctx, &mut out, &cleared);
+    Ok(out)
 }
 
 // ================================================================== media

@@ -304,6 +304,10 @@ const CODE_TEXT: Record<string, Text> = {
     "Use at most 80 characters, without line breaks or invisible characters.",
     "En çok 80 karakter kullanın; satır sonu ya da görünmeyen karakter olmasın.",
   ],
+  approvals_not_removed: [
+    "The earlier approvals for this server's tools could not be removed, so nothing was changed. Try again.",
+    "Bu sunucunun araçları için önceki onaylar kaldırılamadı, bu yüzden hiçbir şey değiştirilmedi. Yeniden deneyin.",
+  ],
   folder_not_found: [
     "This folder does not exist right now. Check the path, or a drive or link that is not there.",
     "Bu klasör şu anda yok. Yolu ya da yerinde olmayan bir sürücüyü veya bağlantıyı denetleyin.",

@@ -111,7 +111,6 @@ const S = {
   mcpSettingsIgnored: ["These settings are not used: {names}.", "Şu ayarlar kullanılmaz: {names}."],
   mcpAutoIgnored: ["Not taken over: automatic approval for {tools}. You approve tools yourself.", "Alınmadı: {tools} için otomatik onay. Araçları siz onaylarsınız."],
   mcpChanged: ["The plugin's file changed since you opened this list. Review the servers again.", "Bu listeyi açtığınızdan beri eklentinin dosyası değişti. Sunucuları yeniden inceleyin."],
-  mcpRun: ["Run {n} selected", "Seçilen {n} sunucuyu çalıştır"],
   mcpResultOne: ["1 server added.", "1 sunucu eklendi."],
   mcpResult: ["{n} servers added.", "{n} sunucu eklendi."],
   // catalog

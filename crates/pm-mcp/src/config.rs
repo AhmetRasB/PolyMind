@@ -448,19 +448,52 @@ fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
 }
 
 /// Parse the common `{"mcpServers": {...}}` / `{"servers": {...}}` formats
-/// (also `{"mcp": {...}}` and a bare name -> config map). One server that cannot be used fails the whole import.
+/// (also `{"mcp": {...}}`, `{"mcp": {"servers": {...}}}` and a bare name -> config map). One server that cannot be used fails the whole import.
 pub fn parse_import(json: &str) -> PmResult<Vec<McpServerConfig>> {
     Ok(parse_import_each(json)?.into_iter().map(|(_, r)| r).collect::<Result<Vec<_>, _>>()?)
 }
 
-/// Where the servers of an import are; the first of these that is there is read.
-const LISTS: [&str; 4] = ["mcpServers", "servers", "mcp_servers", "mcp"];
+type Servers = serde_json::Map<String, Value>;
+
+/// Where the servers of an import may be, in the order in which they count.
+const LISTS: [&str; 6] = ["mcpServers", "servers", "mcp_servers", "mcp.servers", "mcp.mcpServers", "mcp"];
+
+/// Whether a server is described here, and not a list of servers: it says what to run or where to connect to.
+fn describes_server(o: &Servers) -> bool {
+    ["command", "url", "serverUrl", "httpUrl"].iter().any(|k| o.get(*k).is_some_and(|v| v.is_string() || v.is_array()))
+}
+
+/// The list at `place` (one of [`LISTS`]), as far as it is one.
+fn list_at(root: &Value, place: &str) -> Option<Servers> {
+    let nested = |k: &str| root.get("mcp")?.get(k)?.as_object().filter(|o| !describes_server(o));
+    if let Some(k) = place.strip_prefix("mcp.") {
+        return nested(k).cloned();
+    }
+    let mut list = root.get(place)?.as_object()?.clone();
+    let inner: Vec<&str> = ["servers", "mcpServers"].into_iter().filter(|k| place == "mcp" && nested(k).is_some()).collect();
+    if !inner.is_empty() {
+        // beside a list of its own, `mcp` holds other settings; only what describes a server is one
+        list.retain(|k, v| !inner.contains(&k.as_str()) && v.as_object().is_some_and(describes_server));
+    }
+    Some(list)
+}
+
+/// Every list with something in it, the one that is read first.
+fn filled_lists(root: &Value) -> impl Iterator<Item = (&'static str, Servers)> + '_ {
+    LISTS.into_iter().filter_map(|k| list_at(root, k).filter(|l| !l.is_empty()).map(|l| (k, l)))
+}
+
+/// The list of servers an import reads, and where it is: the first one that has something in it. `None`: there is none, or
+/// the whole JSON is the list.
+pub fn server_list(root: &Value) -> Option<(&'static str, Servers)> {
+    filled_lists(root).next()
+}
 
 /// The lists of servers that an import does not read, because another one counts first.
 pub fn ignored_lists(root: &Value) -> Vec<BadServer> {
-    let mut there = LISTS.into_iter().filter_map(|k| root.get(k).map(|v| (k, v)));
-    let Some((read, Value::Object(_))) = there.next() else { return vec![] };
-    there.filter(|(_, v)| v.as_object().is_some_and(|o| !o.is_empty())).map(|(ignored, _)| BadServer::IgnoredList { ignored, read }).collect()
+    let mut there = filled_lists(root).map(|(k, _)| k);
+    let Some(read) = there.next() else { return vec![] };
+    there.map(|ignored| BadServer::IgnoredList { ignored, read }).collect()
 }
 
 /// One server of an import.
@@ -485,10 +518,13 @@ pub fn parse_import_full(json: &str) -> PmResult<Vec<ImportedServer>> {
     let obj = root
         .as_object()
         .ok_or_else(|| PmError::Invalid("expected a JSON object".into()))?;
-    let servers: &serde_json::Map<String, Value> = if let Some(Value::Object(m)) = LISTS.iter().find_map(|k| obj.get(*k)) {
-        m
+    let servers: Servers = if let Some((_, list)) = server_list(&root) {
+        list
+    } else if LISTS.iter().any(|k| list_at(&root, k).is_some()) {
+        // (they are all empty)
+        Servers::new()
     } else if obj.values().all(|v| v.is_object()) && !obj.is_empty() {
-        obj
+        obj.clone()
     } else {
         return Err(PmError::Invalid("no `mcpServers` / `servers` object found".into()));
     };
@@ -742,6 +778,40 @@ mod tests {
         for fine in [serde_json::json!({ "mcpServers": one, "servers": {}, "other": one }), one.clone(), serde_json::json!({ "mcpServers": 5, "servers": one }), serde_json::json!([])] {
             assert_eq!(of(fine.clone()), [], "{fine}");
         }
+    }
+
+    #[test]
+    fn the_list_with_servers_in_it_is_read() {
+        let one = serde_json::json!({ "s": { "command": "x" } });
+        let names = |v: &Value| parse_import(&v.to_string()).map(|l| l.into_iter().map(|c| c.name).collect::<Vec<_>>().join(","));
+        for doc in [
+            serde_json::json!({ "mcpServers": {}, "servers": one }),
+            serde_json::json!({ "mcpServers": null, "servers": one }),
+            serde_json::json!({ "mcpServers": [], "servers": one }),
+            serde_json::json!({ "mcpServers": "x", "servers": {}, "mcp": one }),
+            serde_json::json!({ "mcp": { "servers": one } }),
+            serde_json::json!({ "mcp": { "inputs": [], "servers": one, "extra": {} } }),
+            serde_json::json!({ "mcp": { "mcpServers": one }, "mcpServers": {} }),
+            serde_json::json!({ "mcp": one }),
+        ] {
+            assert_eq!(names(&doc).unwrap(), "s", "{doc}");
+            assert_eq!(ignored_lists(&doc), [], "{doc}");
+        }
+        // a server may be called like a list
+        assert_eq!(names(&serde_json::json!({ "mcp": { "servers": { "command": "x" }, "t": { "url": "https://h.invalid/" } } })).unwrap(), "servers,t");
+        assert_eq!(names(&serde_json::json!({ "mcp": { "servers": { "command": { "command": "x" } } } })).unwrap(), "command");
+        // two filled lists: the one that is not read is named
+        for (doc, ignored, read) in [
+            (serde_json::json!({ "mcp": { "servers": one }, "servers": one }), "mcp.servers", "servers"),
+            (serde_json::json!({ "mcp": { "servers": one, "t": { "command": "y" } } }), "mcp", "mcp.servers"),
+        ] {
+            assert_eq!(names(&doc).unwrap(), "s");
+            assert_eq!(ignored_lists(&doc), [BadServer::IgnoredList { ignored, read }]);
+        }
+        for empty in [serde_json::json!({ "mcpServers": {}, "servers": {} }), serde_json::json!({ "mcp": { "servers": {} } })] {
+            assert!(names(&empty).unwrap_err().to_string().contains("no servers found"), "{empty}");
+        }
+        assert!(names(&serde_json::json!({ "mcpServers": [], "servers": 5 })).is_err());
     }
 
     #[test]

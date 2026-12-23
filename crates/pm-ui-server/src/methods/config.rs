@@ -632,13 +632,13 @@ fn kept_off_notice(tr: bool, names: &[String]) -> Value {
     json!({ "code": "MCP_SAVED_OFF", "servers": names, "message": text })
 }
 
-/// Tells the reader that the approvals of these servers were not saved.
-fn cleared_notice(tr: bool, names: &[String]) -> Value {
+/// Tells the reader that the approvals of these servers were not saved or are gone, also those outside the server.
+pub(super) fn cleared_notice(tr: bool, names: &[String]) -> Value {
     let list = names.iter().map(|n| brief(n)).collect::<Vec<_>>().join(", ");
     let text = say(
         tr,
-        format!("Tool approvals were not kept, because the server is new, renamed or changed: {list}. Approve its tools again in the tool servers panel."),
-        format!("Sunucu yeni, yeniden adlandırılmış ya da değiştirilmiş olduğu için araç onayları korunmadı: {list}. Araçlarını araç sunucuları panelinde yeniden onaylayın."),
+        format!("Tool approvals were not kept, because the server is new, renamed, changed or deleted: {list}. This includes \"Always allow\" in chats and the list of tools that never ask. Approve its tools again in the tool servers panel."),
+        format!("Sunucu yeni, yeniden adlandırılmış, değiştirilmiş ya da silinmiş olduğu için araç onayları korunmadı: {list}. Buna sohbetlerdeki \"Her zaman izin ver\" onayları ve hiç sorulmadan çalışan araçların listesi de dahildir. Araçlarını araç sunucuları panelinde yeniden onaylayın."),
     );
     json!({ "code": "MCP_APPROVALS_CLEARED", "servers": names, "message": text })
 }
@@ -719,7 +719,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         }
         if let Some(v) = field("autoApprove") {
             // the same rules as the Approvals page
-            super::polymind_coding::check_allowlist(v.get("mcpToolAllowlist").unwrap_or(&json!([])))?;
+            use super::polymind_coding::{check_allowlist, listed_tools};
+            check_allowlist(v.get("mcpToolAllowlist").unwrap_or(&json!([])), &cfg.auto_approve.mcp_tool_allowlist, &listed_tools(ctx), tr)?;
             cfg.auto_approve = serde_json::from_value(v).map_err(|e| issue(tr, "polymind.autoApprove", say(tr, e.to_string(), "geçersiz bir değer var")))?;
         }
         if differs("/polymind/aliases") {
@@ -758,6 +759,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     let mut approvals: Vec<(String, Vec<String>)> = Vec::new();
     let mut kept_off: Vec<String> = Vec::new();
     let mut cleared: Vec<String> = Vec::new();
+    // servers that are not what they were: what the user allowed for their tools elsewhere does not count any more
+    let mut others: Vec<String> = Vec::new();
     for (name, entry) in new_servers {
         if old_servers.get(name) == Some(entry) {
             continue;
@@ -781,6 +784,9 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
             let dot = if field.is_empty() { "" } else { "." };
             issue(tr, &format!("mcp.servers.{shown}{dot}{field}"), m)
         })?;
+        if prev.is_none_or(|p| p.transport != cfg_new.transport) {
+            others.push(name.trim().to_string());
+        }
         let change = server_change(tr, cfg_new, prev, status.map(|s| s.tools.as_slice()).unwrap_or_default())?;
         if change.kept_off {
             kept_off.push(name.trim().to_string());
@@ -844,6 +850,13 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     }
     ctx.deps.store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
 
+    // (before a new program can start, and after the new global list is stored: it may name these tools as well)
+    others.extend(removed.iter().cloned());
+    for name in super::polymind_coding::forget_tool_approvals(ctx, &others).await? {
+        if !cleared.contains(&name) {
+            cleared.push(name);
+        }
+    }
     for name in removed {
         ctx.deps.mcp.delete(&name).await?;
     }

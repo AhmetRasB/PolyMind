@@ -24,7 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
-use super::sessions::{folder_param, forget_chat, inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom};
+use super::sessions::{folder_param, forget_chat, inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom, KV_RULES_FROM};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -417,8 +417,15 @@ async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 const MAX_ALLOWLIST: usize = 2000;
 const MAX_ALLOWLIST_NAME: usize = 256;
 
-/// The MCP allowlist decides what runs without asking: a bounded list of plain names, nothing hidden in them.
-pub(crate) fn check_allowlist(v: &Value) -> Result<(), RpcError> {
+/// The names of the tools the saved tool servers list right now, as a run knows them (`mcp__<server>__<tool>`).
+pub(crate) fn listed_tools(ctx: &UiCtx) -> Vec<String> {
+    ToolRegistry::list(&*ctx.deps.mcp).iter().map(|t| t.spec().name).collect()
+}
+
+/// The MCP allowlist decides what runs without asking: a bounded list of plain names, nothing hidden in them. As with the
+/// approvals of one server (`McpManager::set_auto_approve`), only a tool a server lists right now (`listed`) can be added,
+/// so that somebody has seen it; a name that is in the list already (`had`) may stay.
+pub(crate) fn check_allowlist(v: &Value, had: &[String], listed: &[String], tr: bool) -> Result<(), RpcError> {
     let bad = |m: String| RpcError::invalid(m).with_detail_code("bad_allowlist");
     let names: Option<Vec<&str>> = v.as_array().and_then(|a| a.iter().map(Value::as_str).collect());
     let names = names.ok_or_else(|| bad("mcpToolAllowlist must be a list of strings".into()))?;
@@ -428,11 +435,152 @@ pub(crate) fn check_allowlist(v: &Value) -> Result<(), RpcError> {
     if names.iter().any(|n| n.chars().count() > MAX_ALLOWLIST_NAME || pm_remote_proto::names::valid_name(n, MAX_ALLOWLIST_NAME).is_none()) {
         return Err(bad(format!("a tool name in mcpToolAllowlist has nothing visible, is longer than {MAX_ALLOWLIST_NAME} characters or has invisible characters")));
     }
+    if names.iter().any(|n| !had.iter().chain(listed).any(|k| k == n)) {
+        return Err(super::polymind_studio::unknown_tool(tr));
+    }
     Ok(())
 }
 
-/// Overlay the recognised keys of `patch` on `base`. Booleans only (plus the MCP allowlist).
-fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcError> {
+/// `access/roles`: the roles the user made (`feat_access::roles`), each with rules that may name tools.
+const KV_ROLES: &str = "access/roles";
+/// `access/role-assign`: who has which role, and the global rules from before a role.
+const KV_ROLE_ASSIGN: &str = "access/role-assign";
+
+/// Takes the names that `gone` picks out of every `mcpToolAllowlist` inside `v`. Returns them.
+fn strip_allowlists(v: &mut Value, gone: &dyn Fn(&str) -> bool) -> Vec<String> {
+    let mut out = vec![];
+    match v {
+        Value::Object(m) => {
+            for (k, v) in m.iter_mut() {
+                match v {
+                    Value::Array(list) if k == "mcpToolAllowlist" => list.retain(|n| match n.as_str().filter(|n| gone(n)) {
+                        Some(n) => {
+                            out.push(n.to_string());
+                            false
+                        }
+                        None => true,
+                    }),
+                    v => out.extend(strip_allowlists(v, gone)),
+                }
+            }
+        }
+        Value::Array(a) => out.extend(a.iter_mut().flat_map(|v| strip_allowlists(v, gone))),
+        _ => {}
+    }
+    out
+}
+
+/// Whether anything outside the server itself lets a tool of `server` run without asking (see [`forget_tool_approvals`]).
+pub(crate) async fn has_tool_approvals(ctx: &UiCtx, server: &str) -> Result<bool, RpcError> {
+    let of = |n: &String| pm_mcp::is_tool_of(server, n);
+    Ok(ctx.deps.engine.config().auto_approve.mcp_tool_allowlist.iter().any(of)
+        || ctx.deps.engine.standing_grants().await.iter().any(|g| of(&g.tool))
+        || ctx.deps.store.list_sessions(None, true).await?.iter().filter_map(|s| s.auto_approve.as_ref()).any(|a| a.mcp_tool_allowlist.iter().any(of)))
+}
+
+/// These tool servers are new, renamed, deleted or run something else: nothing the user allowed for a tool of the server
+/// that had the name before counts any more. The server's own approvals are part of its entry; this takes the rest of what
+/// a run looks at before it asks (`authorize` in `pm_engine`): the "Always allow" grants of every chat, and the names in
+/// the lists of the global rules, of every chat and of every role that could put them back.
+///
+/// Every way to change a tool server calls this, before the new program can start. Call with `config_lock` held. Returns
+/// those of `servers` that lost something. An error means that something may be left: the change must not go on.
+pub(crate) async fn forget_tool_approvals(ctx: &UiCtx, servers: &[String]) -> Result<Vec<String>, RpcError> {
+    let gone = |name: &str| servers.iter().any(|s| pm_mcp::is_tool_of(s, name));
+    let (engine, store) = (&ctx.deps.engine, &ctx.deps.store);
+    if servers.is_empty() {
+        return Ok(vec![]);
+    }
+    let mut lost: Vec<String> = vec![];
+
+    // the global rules
+    let mut cfg = engine.config();
+    let list = &mut cfg.auto_approve.mcp_tool_allowlist;
+    let before = list.len();
+    list.retain(|n| {
+        let gone = gone(n);
+        if gone {
+            lost.push(n.clone());
+        }
+        !gone
+    });
+    let global = list.len() != before;
+    if global {
+        let mut settings = match store.kv_get(KV_SETTINGS).await? {
+            Some(Value::Object(m)) => m,
+            _ => Map::new(),
+        };
+        settings.insert("autoApprove".into(), aa_value(&cfg.auto_approve));
+        store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
+        engine.update_config(cfg);
+    }
+    for k in [KV_ROLES, KV_ROLE_ASSIGN] {
+        if let Some(mut v) = store.kv_get(k).await? {
+            let names = strip_allowlists(&mut v, &gone);
+            if !names.is_empty() {
+                store.kv_set(k, &v).await?;
+                lost.extend(names);
+            }
+        }
+    }
+
+    // the rules of the chats, together with the note of what a role wrote there: a chat whose rules are not those of the
+    // note would count as changed by the user
+    let mut chats = vec![];
+    {
+        let _rules = rules_lock().lock().await;
+        for (k, mut v) in store.kv_list(KV_RULES_FROM).await? {
+            if !strip_allowlists(&mut v, &gone).is_empty() {
+                store.kv_set(&k, &v).await?;
+            }
+        }
+        for s in store.list_sessions(None, true).await? {
+            let names: Vec<String> = s.auto_approve.iter().flat_map(|a| &a.mcp_tool_allowlist).filter(|n| gone(n)).cloned().collect();
+            if names.is_empty() {
+                continue;
+            }
+            let change = |m: &mut SessionMeta| {
+                if let Some(a) = &mut m.auto_approve {
+                    a.mcp_tool_allowlist.retain(|n| !gone(n));
+                }
+            };
+            match engine.update_session(&s.id, change).await {
+                Ok((meta, ())) => chats.push(meta),
+                // deleted meanwhile
+                Err(PmError::NotFound(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            lost.extend(names);
+        }
+    }
+
+    // the grants, those of the running engine and any that are only in the store
+    let mut grants = engine.standing_grants().await;
+    grants.extend(store.list_session_grants().await?);
+    grants.retain(|g| gone(&g.tool));
+    for g in &grants {
+        engine.revoke_session_grant(&g.session_id, &g.grant_key).await;
+        lost.push(g.tool.clone());
+    }
+    // (a grant that stayed in the store would be back after a restart)
+    if store.list_session_grants().await?.iter().any(|g| gone(&g.tool)) {
+        return Err(RpcError::unavailable(say(ctx, "The tool approvals of this server could not be removed, so it was not changed.", "Bu sunucunun araç onayları kaldırılamadığı için sunucu değiştirilmedi.")).with_detail_code("approvals_not_removed"));
+    }
+
+    if global {
+        ctx.emit_event("config.changed", json!({ "reason": "autoApprove" }));
+    }
+    for meta in &chats {
+        ctx.emit_session_changed(meta, "patch").await;
+    }
+    if !grants.is_empty() {
+        ctx.emit_event(crate::changes::GRANTS_CHANGED, json!({ "reason": "mcp-server", "ts": now() }));
+    }
+    Ok(servers.iter().filter(|s| lost.iter().any(|n| pm_mcp::is_tool_of(s, n))).cloned().collect())
+}
+
+/// Overlay the recognised keys of `patch` on `base`. Booleans only (plus the MCP allowlist, see [`check_allowlist`]).
+fn apply_aa_patch(base: &AutoApprove, patch: &Value, listed: &[String], tr: bool) -> Result<AutoApprove, RpcError> {
     let obj = patch.as_object().ok_or_else(|| RpcError::invalid("patch must be an object"))?;
     let mut cur = match aa_value(base) {
         Value::Object(m) => m,
@@ -445,7 +593,7 @@ fn apply_aa_patch(base: &AutoApprove, patch: &Value) -> Result<AutoApprove, RpcE
             }
             cur.insert(k.clone(), v.clone());
         } else if k == "mcpToolAllowlist" {
-            check_allowlist(v)?;
+            check_allowlist(v, &base.mcp_tool_allowlist, listed, tr)?;
             cur.insert(k.clone(), v.clone());
         } else {
             return Err(RpcError::invalid(format!("unknown auto-approve setting: {k}")));
@@ -486,12 +634,14 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         );
         return Err(RpcError::invalid(msg).with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
     }
+    let (listed, tr) = (listed_tools(ctx), crate::translate::prefers_turkish(ctx));
     match scope {
         AaScope::Session => {
-            let id = session_of(ctx, p).await?.id;
+            let meta = session_of(ctx, p).await?;
+            let id = meta.id;
             let global = ctx.deps.engine.config().auto_approve;
             // checked before the note about who chose the rules is written: a refused patch changes nothing
-            apply_aa_patch(&global, &patch)?;
+            apply_aa_patch(meta.auto_approve.as_ref().unwrap_or(&global), &patch, &listed, tr)?;
             let no_change = !reset && patch.as_object().is_some_and(Map::is_empty);
             // A chat that gets rules of its own starts from the global ones, but never takes YOLO along: that is only
             // stored on a chat when it was asked for and acknowledged there.
@@ -509,7 +659,7 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     if no_change {
                         return Ok(());
                     }
-                    m.auto_approve = if reset { None } else { Some(apply_aa_patch(m.auto_approve.as_ref().unwrap_or(&start), &patch)?) };
+                    m.auto_approve = if reset { None } else { Some(apply_aa_patch(m.auto_approve.as_ref().unwrap_or(&start), &patch, &listed, tr)?) };
                     m.updated_at = now();
                     Ok::<(), RpcError>(())
                 })
@@ -522,7 +672,7 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         AaScope::Global => {
             let _g = ctx.config_lock.lock().await;
             let mut cfg = ctx.deps.engine.config();
-            cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch)? };
+            cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch, &listed, tr)? };
             // before the change: a global role must not take away what the user chooses here
             if reset || patch.as_object().is_some_and(|o| !o.is_empty()) {
                 super::feat_access::roles::note_global_choice(ctx).await?;
@@ -1052,18 +1202,76 @@ mod tests {
     #[test]
     fn aa_patch_rejects_unknown_and_wrong_types() {
         let base = safe_defaults();
-        assert!(apply_aa_patch(&base, &json!({ "readAll": true })).unwrap().read_all);
-        assert!(apply_aa_patch(&base, &json!({ "readAll": "yes" })).is_err());
-        assert!(apply_aa_patch(&base, &json!({ "nope": true })).is_err());
-        assert!(apply_aa_patch(&base, &json!({ "mcpToolAllowlist": [1] })).is_err());
-        assert!(apply_aa_patch(&base, &json!([])).is_err());
+        let known = ["srv__tool".to_string()];
+        let apply = |v: Value| apply_aa_patch(&base, &v, &known, false);
+        assert!(apply(json!({ "readAll": true })).unwrap().read_all);
+        assert!(apply(json!({ "readAll": "yes" })).is_err());
+        assert!(apply(json!({ "nope": true })).is_err());
+        assert!(apply(json!({ "mcpToolAllowlist": [1] })).is_err());
+        assert!(apply(json!([])).is_err());
         // the MCP allowlist decides what runs without asking: bounded, no hidden characters
-        let list = |v: Value| apply_aa_patch(&base, &json!({ "mcpToolAllowlist": v }));
+        let list = |v: Value| apply(json!({ "mcpToolAllowlist": v }));
         assert_eq!(list(json!(["srv__tool"])).unwrap().mcp_tool_allowlist, vec!["srv__tool".to_string()]);
         assert!(list(json!(vec!["t"; MAX_ALLOWLIST + 1])).is_err());
         assert!(list(json!(["x".repeat(MAX_ALLOWLIST_NAME + 1)])).is_err());
         for bad in ["", " ", "srv__\u{202E}loot", "a\nb", "\u{301}", " \u{301}\u{301} "] {
             assert!(list(json!([bad])).is_err(), "{bad:?}");
         }
+    }
+
+    /// Only a tool a server lists right now can be added to the list of tools that never ask; one that is in it may stay.
+    #[test]
+    fn a_tool_nobody_lists_is_not_put_on_the_allowlist() {
+        let names = |l: &[&str]| l.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+        let (had, listed) = (names(&["mcp__old__t"]), names(&["mcp__run__a"]));
+        for fine in [json!([]), json!(["mcp__run__a"]), json!(["mcp__old__t", "mcp__run__a"])] {
+            check_allowlist(&fine, &had, &listed, false).unwrap();
+        }
+        for bad in ["mcp__ghost__nobody_saw", "mcp__run__b", "mcp__run__", "a", "bash"] {
+            let e = |tr| check_allowlist(&json!(["mcp__run__a", bad]), &had, &listed, tr).unwrap_err();
+            assert_eq!(e(false).details.unwrap()["code"], "MCP_UNKNOWN_TOOL", "{bad}");
+            assert_ne!(e(false).message, e(true).message);
+        }
+    }
+
+    /// Everything outside a server's entry that lets its tools run unasked goes with the server; the rest stays.
+    #[tokio::test]
+    async fn tool_approvals_are_forgotten_in_every_place() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let (store, engine) = (&ctx.deps.store, &ctx.deps.engine);
+        let aa = |l: &[&str]| AutoApprove { edit_project: true, mcp_tool_allowlist: l.iter().map(|n| n.to_string()).collect(), ..AutoApprove::default() };
+        let (full, left) = (aa(&["mcp__my_run__a", "mcp__other__a"]), aa(&["mcp__other__a"]));
+        engine.update_config(pm_engine::EngineConfig { auto_approve: full.clone(), ..engine.config() });
+        for (id, rules, archived) in [("c1", Some(&full), false), ("c2", None, false), ("c3", Some(&full), true)] {
+            let mut meta: SessionMeta = engine.create_session(pm_engine::CreateSessionArgs::default()).await.unwrap();
+            (meta.id, meta.auto_approve, meta.archived) = (id.into(), rules.cloned(), archived);
+            store.upsert_session(&meta).await.unwrap();
+            for tool in ["mcp__my_run__a", "mcp__other__a", "bash"] {
+                store.put_session_grant(&SessionGrant { session_id: id.into(), grant_key: format!("{tool}|Mcp|"), tool: tool.into(), approval_id: None, created_at: 1 }).await.unwrap();
+            }
+        }
+        set_rules_from(&ctx, "c1", Some(&RulesFrom::Role(full.clone(), true))).await.unwrap();
+        store.kv_set(KV_ROLES, &json!({ "r": { "id": "r", "name": "R", "autoApprove": aa_value(&full), "tools": ["mcp__my_run__a"] } })).await.unwrap();
+        store.kv_set(KV_ROLE_ASSIGN, &json!({ "global": { "roleId": "r", "previous": aa_value(&full) } })).await.unwrap();
+
+        assert!(has_tool_approvals(&ctx, "my run").await.unwrap() && !has_tool_approvals(&ctx, "run").await.unwrap());
+        assert_eq!(forget_tool_approvals(&ctx, &["run".into()]).await.unwrap(), Vec::<String>::new());
+        assert_eq!(engine.standing_grants().await.len(), 9);
+        assert_eq!(forget_tool_approvals(&ctx, &["x".into(), "my run".into()]).await.unwrap(), ["my run"]);
+
+        assert!(!has_tool_approvals(&ctx, "my run").await.unwrap());
+        assert_eq!(engine.config().auto_approve, left);
+        assert_eq!(store.kv_get(KV_SETTINGS).await.unwrap().unwrap()["autoApprove"], aa_value(&left));
+        for (id, rules) in [("c1", Some(&left)), ("c2", None), ("c3", Some(&left))] {
+            assert_eq!(store.get_session(id).await.unwrap().unwrap().auto_approve.as_ref(), rules, "{id}");
+            assert_eq!(engine.session_grants(id).await, ["bash|Mcp|", "mcp__other__a|Mcp|"]);
+        }
+        assert_eq!(store.list_session_grants().await.unwrap().len(), 6);
+        // what a role wrote is still what the role wrote
+        let note = store.kv_get(&format!("{KV_RULES_FROM}c1")).await.unwrap().unwrap();
+        assert_eq!(super::super::sessions::parse_rules_from(&note), Some(RulesFrom::Role(left.clone(), true)));
+        let role = store.kv_get(KV_ROLES).await.unwrap().unwrap();
+        assert_eq!((&role["r"]["autoApprove"], &role["r"]["tools"]), (&aa_value(&left), &json!(["mcp__my_run__a"])));
+        assert_eq!(store.kv_get(KV_ROLE_ASSIGN).await.unwrap().unwrap()["global"]["previous"], aa_value(&left));
     }
 }

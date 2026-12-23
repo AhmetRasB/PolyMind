@@ -1,9 +1,10 @@
 import type { App } from "../../remote/app.ts";
-import { ChatModel, capabilities, linesFromHistory, type ChatLine } from "../../remote/chat-model.ts";
+import { ChatModel, capabilities, type ChatLine } from "../../remote/chat-model.ts";
 import { GatewayRequestError } from "../../remote/gateway-lite.ts";
 import { tr } from "../../remote/i18n.ts";
 import { failureNote, foldedText, isStopCommand, singleFlight, stopChat } from "../../remote/page-logic.ts";
 import { RelayError } from "../../remote/relay-client.ts";
+import { applyEvent, applyHistory, transcriptReplaced, type ChatHistory, type GatewayEvent } from "./chat-sync.ts";
 import { h, replace } from "./dom.ts";
 import { banner, describeClose, relayErrorText, spinnerRow, topBar, type Nav, type Page } from "./common.ts";
 
@@ -115,22 +116,50 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     apprLink.classList.toggle("primary", pendingApprovals > 0);
   };
 
+  // The wire id of the transcript on screen, own messages whose send has no answer yet, and the events of a load.
+  let loadedId: string | null = null;
+  const unanswered = new Set<string>();
+  let missed: GatewayEvent[] | null = null;
+  let loadAgain = false;
+  /** One load at a time; a request that comes meanwhile (a reconnect, a replaced transcript) loads once more after it. */
   const resync = async () => {
+    if (missed) {
+      loadAgain = true;
+      return;
+    }
+    try {
+      do {
+        loadAgain = false;
+        missed = [];
+        await loadChat();
+      } while (loadAgain && !disposed);
+    } finally {
+      missed = null;
+    }
+  };
+
+  const loadChat = async () => {
     // Resync after (re)connect: re-read what the screen shows. This is the documented set for any client of this tunnel:
     // chat.history of the open session, sessions.messages.subscribe (events), exec/plugin approval lists.
     const g = app.gateway;
     if (!g) return;
     try {
       const main = g.hello?.mainSessionKey;
-      if (main && main !== model.sessionKey) model = new ChatModel(main);
+      if (main && main !== model.sessionKey) {
+        model = new ChatModel(main);
+        loadedId = null;
+      }
       const key = model.sessionKey;
       await g.request("sessions.messages.subscribe", { key }).catch(() => {});
-      const hist = await g.request<{ messages?: Array<Record<string, unknown>> }>("chat.history", { sessionKey: key, limit: 60 });
+      const hist = await g.request<ChatHistory>("chat.history", { sessionKey: key, limit: 60 });
       if (disposed) return;
-      model.reset(linesFromHistory((Array.isArray(hist?.messages) ? hist.messages : []) as never));
+      applyHistory(model, hist, missed ?? [], unanswered);
+      missed = [];
+      loadedId = typeof hist?.sessionId === "string" ? hist.sessionId : null;
+      drawMsgs(true);
+      drawState();
       const [ex, pl] = await Promise.all([g.request<unknown[]>("exec.approval.list").catch(() => []), g.request<unknown[]>("plugin.approval.list").catch(() => [])]);
       pendingApprovals = (ex?.length ?? 0) + (pl?.length ?? 0);
-      drawMsgs(true);
       drawState();
     } catch (e) {
       // A dropped connection resyncs on the next ready; anything else would leave the loading spinner forever.
@@ -165,6 +194,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
     input.value = "";
     app.drafts.delete(computerId);
     fitInput();
+    unanswered.add(idem);
     model.addOptimistic(idem, text);
     drawMsgs(true);
     try {
@@ -182,6 +212,8 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
       else if (e instanceof GatewayRequestError && e.rateLimited) sendNote = tr("chat.err.rate", { s: e.retryAfterSecs });
       drawState();
       drawMsgs();
+    } finally {
+      unanswered.delete(idem);
     }
   });
   sendBtn.onclick = () => void send();
@@ -206,7 +238,10 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
       pendingApprovals = Math.max(0, pendingApprovals - 1);
       drawState();
     }
-    if (model.apply(event, payload)) {
+    missed?.push([event, payload]);
+    // Another window retried an older message, restored a checkpoint or cleared the chat: messages on screen are gone.
+    if (transcriptReplaced(model.sessionKey, loadedId, event, payload)) void resync();
+    if (applyEvent(model, event, payload)) {
       drawMsgs();
       drawState();
     }

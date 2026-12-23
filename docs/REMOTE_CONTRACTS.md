@@ -420,7 +420,8 @@ Types (all fields always present; `null` = none):
   `lastConnectedMs`: while `link` is `connected`, when this connection came up; otherwise when the link was last up (null = never).
 * `RemoteSettings {enabled, deviceName, relayUrl, closeToTray, keepAwake}`
 * `RemoteAuditEntry {id, tsMs, deviceId, deviceName, event, method, approvalId}`; `event` in: `connected`, `disconnected`, `method_denied`, `rate_limited`,
-  `approval_resolved_remote`, `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`,
+  `approval_resolved_remote`, `approval_dangerous_remote` (a phone with `approveDangerous` allowed a dangerous action at once),
+  `approval_needs_confirm`, `approval_confirmed`, `approval_declined`, `approval_confirm_expired`,
   `approval_confirm_closed` (the request ended without an answer to it: the chat was stopped, the approval was answered elsewhere, or the phone lost its access),
   `scope_changed`, `paired`, `revoked`. The gateway records all but the last three (through `record_audit`); D records `scope_changed`, `paired`, `revoked`.
 * `Confirmation {approvalId, kind:"exec"|"plugin", deviceId, deviceName, decision:"allow-once"|"allow-always", summary, detail, cwd, toolName, agentId, sessionKey,
@@ -444,8 +445,8 @@ Types (all fields always present; `null` = none):
 3. The desktop gets `polymind.remote.confirmation` (`pending`), lists it with `polymind.remote.pendingConfirmations`, and answers with `polymind.remote.confirmApproval`.
    Confirm applies the phone's decision to the engine; decline answers the engine with deny. **No answer within 2 minutes = deny** (`expired`). Whatever the outcome, the phone
    sees the normal `exec/plugin.approval.resolved` event. If the desktop answers the approval itself with `approval.resolve`, the confirmation closes (`closed`).
-4. With `approveDangerous` on the device the phone's allow applies at once; the audit row is `approval_resolved_remote` either way (the flag can only be set by `devices.setScope`
-   / `pairing.approve`, which are local only).
+4. With `approveDangerous` on the device the phone's allow applies at once; the audit row is `approval_dangerous_remote` (a deny is `approval_resolved_remote`).
+   The flag can only be set by `devices.setScope` / `pairing.approve`, which are local only.
    A phone that may no longer ask cannot be confirmed: sign-out, switching remote access off, deleting the account and lowering the phone's scope below `approve`
    decline its waiting requests, and `confirmApproval` checks the phone's access again before it applies an allow.
 5. `REMOTE_NEEDS_DESKTOP_CONFIRM` is not counted as a failed approval (the 10-failure session close does not apply to it).

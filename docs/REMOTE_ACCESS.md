@@ -357,7 +357,7 @@ choosing `full` does not switch it on.
 Abuse handling: account suspension by the operator (a CLI on the relay: `polymind-relay admin suspend <id>`), blocklist by device id. No content inspection is possible or wanted.
 
 ### Audit log visible in the Devices page
-- Desktop-local `remote_audit` table (in the existing SQLite store, the same one logs use): time, device id and name, event (`connected`, `disconnected`, `method_denied`, `approval_resolved_remote`, `scope_changed`, `paired`, `revoked`), method name for denials, approval id for approvals. No message text, no arguments, no secrets.
+- Desktop-local `remote_audit` table (in the existing SQLite store, the same one logs use): time, device id and name, event (`connected`, `disconnected`, `method_denied`, `approval_resolved_remote`, `approval_dangerous_remote`, `scope_changed`, `paired`, `revoked`; the full list is in [REMOTE_CONTRACTS.md](REMOTE_CONTRACTS.md), section 3.3), method name for denials, approval id for approvals. No message text, no arguments, no secrets.
 - Surfaced in a "Remote activity" list on the Devices page next to the existing connected-clients list (`crates/pm-ui-server/src/clients.rs` already lists UI clients and can kick one; remote phones appear there with a "via relay" badge and the same "remove" action).
 - The relay keeps its own account-level security events (90 days) shown on the account page.
 
@@ -444,7 +444,7 @@ must not be able to make the agent run dangerous commands on the computer.
 1. Default remote scope is `chat` (read and chat). A new phone cannot resolve any approval until the user raises it to `approve` or `full` on the desktop.
 2. `approval.resolve` from a remote principal on an approval whose `risk` is `Dangerous` (`translate.rs`, mapped to severity `critical`) never takes effect directly unless the device has the flag `approveDangerous`.
 3. Without the flag, the decision becomes a pending remote decision: the desktop shows a confirmation dialog ("Phone 'X' wants to allow: <command>"), with Confirm and Deny, and the engine's gate is only answered after the user confirms on the desktop. The phone sees "waiting for confirmation on your computer"; a timeout (the approval's own expiry) means deny. This second confirmation cannot be answered through any remote method (the confirm call is on the never-remote list).
-4. With the flag (set only on the desktop, per device, default off, shown in the device list with a warning badge), a phone decision applies immediately; each use is written to the audit log.
+4. With the flag (set only on the desktop, per device, default off, shown in the device list with a warning badge), a phone decision applies immediately; each dangerous allow is written to the audit log as `approval_dangerous_remote`.
 5. Non-dangerous approvals from an `approve` or `full` phone apply directly, as before.
 6. Tests: a `chat` phone cannot resolve any approval; an `approve` phone on a dangerous approval produces a pending desktop confirmation and no engine response; the engine is answered only after the desktop confirm; the flag cannot be set by a remote call.
 

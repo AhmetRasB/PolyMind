@@ -22,6 +22,8 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "provider_id_reserved",
     "url_has_password",
     "name_hidden_chars",
+    "url_hidden_chars",
+    "url_invalid",
     "MCP_UNKNOWN_TOOL",
     "APPROVAL_DECISION_NOT_OFFERED",
     "unknown_model",
@@ -52,12 +54,22 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "address_masked",
     "key_label_invalid",
     "MCP_VALUE_NEEDED",
+    "MCP_REVIEW_STALE",
+    "BAD_BRANCH",
+    "BAD_PATH",
+    "REMOTE_BAD_REQUEST",
     "MODEL_NAME_TAKEN",
     "NOT_AUDIO",
     "TRANSCRIPTION_CANCELLED",
     "installed_copy",
     "server_name_empty",
     "server_name_hidden",
+    "server_name_duplicate",
+    "server_name_too_long",
+    "server_not_saved",
+    "server_bad_address",
+    "demo_no_start",
+    "bad_number",
     "server_not_object",
     "server_no_command_or_url",
     "bad_fallback",
@@ -93,6 +105,17 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     const e = coded("invalid_config", "invalid config: ui.theme: unknown setting", { issues: [{ path: "ui.theme", message: "unknown setting" }] });
     expect(serverCodeText(e, "en")).toContain("ui.theme");
     expect(serverCodeText(e, "tr")).toMatch(/ui\.theme değeri geçerli değil/);
+  });
+
+  it("says which reason a code with several reasons has", () => {
+    const branch = coded("BAD_BRANCH", "'a..b $&' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.");
+    expect(serverCodeText(branch, "en")).toBe(branch.message);
+    expect(serverCodeText(branch, "tr")).toMatch(/^'a\.\.b \$&' geçerli bir dal adı değil\. Harf/);
+    expect(serverCodeText(coded("BAD_BRANCH", "'-f' is not a valid branch name."), "tr")).toBe("'-f' geçerli bir dal adı değil.");
+    expect((serverCodeText(coded("BAD_BRANCH", `'${"b".repeat(5000)}' is not a valid branch name.`), "tr") ?? "").length).toBeLessThan(200);
+    expect(serverCodeText(coded("BAD_PATH", "The worktree folder must not contain '..'."), "tr")).toContain("'..' olamaz");
+    expect(serverCodeText(coded("REMOTE_BAD_REQUEST", "the name must be 1 to 64 printable characters"), "tr")).toMatch(/^Ad 1-64/);
+    expect(serverCodeText(coded("REMOTE_BAD_REQUEST", "CODE_INVALID: wrong code"), "en")).toBe("The code is not correct.");
   });
 
   it("words the key codes the add forms meet", () => {

@@ -182,6 +182,14 @@ const CODE_TEXT: Record<string, Text> = {
     "Leave user names, passwords and keys out of the address. Put the key in the key field.",
     "Adrese kullanıcı adı, parola ya da anahtar yazmayın. Anahtarı anahtar alanına girin.",
   ],
+  url_hidden_chars: [
+    "The address contains invisible or text-direction characters. Type it again.",
+    "Adreste görünmeyen ya da yazı yönünü değiştiren karakterler var. Adresi yeniden yazın.",
+  ],
+  url_invalid: [
+    "The address must start with http:// or https:// and have no spaces.",
+    "Adres http:// ya da https:// ile başlamalı ve boşluk içermemeli.",
+  ],
   name_hidden_chars: [
     "The name contains invisible or text-direction characters. Type it again.",
     "Adda görünmeyen ya da yazı yönünü değiştiren karakterler var. Adı yeniden yazın.",
@@ -228,6 +236,10 @@ const CODE_TEXT: Record<string, Text> = {
     "Part of what you changed is hidden (••••••). Type the hidden values again.",
     "Değiştirdiğiniz yerin bir bölümü gizli (••••••). Gizli değerleri yeniden yazın.",
   ],
+  MCP_REVIEW_STALE: [
+    "What will run is not what you reviewed. Review it again.",
+    "Çalışacak olan, gözden geçirdiğinizle aynı değil. Yeniden gözden geçirin.",
+  ],
   MODEL_NAME_TAKEN: [
     "A model with that name is already installed. Pick another name.",
     "Bu adda bir model zaten kurulu. Başka bir ad seçin.",
@@ -243,6 +255,18 @@ const CODE_TEXT: Record<string, Text> = {
     "A server's name has invisible or text-direction characters. Rename it.",
     "Bir sunucunun adında görünmeyen ya da yazı yönünü değiştiren karakterler var. Adını değiştirin.",
   ],
+  server_name_duplicate: [
+    "There is already a tool server with that name. Spaces around a name do not count.",
+    "Bu adda bir araç sunucusu zaten var. Adın başındaki ve sonundaki boşluklar sayılmaz.",
+  ],
+  server_name_too_long: ["The name of the tool server is too long. Shorten it.", "Araç sunucusunun adı çok uzun. Kısaltın."],
+  server_bad_address: [
+    "A server's address must start with https:// or http:// and name a host.",
+    "Bir sunucunun adresi https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli.",
+  ],
+  server_not_saved: ["A tool server could not be saved. Try again.", "Bir araç sunucusu kaydedilemedi. Yeniden deneyin."],
+  demo_no_start: ["Demo mode does not start MCP servers.", "Demo kipinde MCP sunucuları başlatılmaz."],
+  bad_number: ["One of the numbers is not valid. Check the form.", "Sayılardan biri geçerli değil. Formu denetleyin."],
   server_not_object: ["A server in the JSON is not a server entry.", "JSON'daki bir kayıt, sunucu kaydı değil."],
   server_no_command_or_url: [
     "A server needs a \"command\" (the program to run) or a \"url\" (the address to connect to).",
@@ -318,6 +342,58 @@ const SERVER_SAYS_MORE: Record<string, readonly [en: RegExp, tr: RegExp]> = {
   bad_model_name: [/is not a model name$/u, /bir model adı değil$/u],
   collection_exists: [/already exists$/u, /zaten var\.?$/u],
   wrong_type: [/ must be /u, / olmalı$/u],
+  bad_number: [/ must be /u, / olmalı$/u],
+  server_name_duplicate: [/ already a tool server named /u, / adında bir araç sunucusu zaten var$/u],
+  server_name_too_long: AT_MOST,
+  server_not_saved: [/could not be saved: /u, /kaydedilemedi: /u],
+};
+
+/** A server text of a code, and what the user reads instead. `{1}` is the first group of the pattern. */
+type Reason = readonly [server: RegExp, text: Text];
+/**
+ * Codes that stand for several reasons, where only the server's English text says which. The first match wins; the
+ * last entry of a code matches every other text.
+ */
+const CODE_REASONS: Record<string, readonly Reason[]> = {
+  // feat_system.rs worktrees_create. The English text is the server's own: worktrees/logic.ts reads the name from it.
+  BAD_BRANCH: [
+    [
+      /^'(.+)' is not a valid branch name\. Use /su,
+      [
+        "'{1}' is not a valid branch name. Use letters, digits, '-', '_', '.' and '/', without spaces.",
+        "'{1}' geçerli bir dal adı değil. Harf, rakam, '-', '_', '.' ve '/' kullanın; boşluk olmasın.",
+      ],
+    ],
+    [/^'(.+)' is not a valid branch name/su, ["'{1}' is not a valid branch name.", "'{1}' geçerli bir dal adı değil."]],
+    [/^/u, ["The branch name is not valid.", "Dal adı geçerli değil."]],
+  ],
+  // feat_system.rs custom_worktree_path
+  BAD_PATH: [
+    [/must be an absolute path/u, ["The worktree folder must be a full path.", "Çalışma ağacı klasörü tam yol olarak yazılmalı."]],
+    [/must not contain '\.\.'/u, ["The worktree folder must not contain '..'.", "Çalışma ağacı klasörünün yolunda '..' olamaz."]],
+    [/disk that does not exist/u, ["The worktree folder is on a disk that does not exist.", "Çalışma ağacı klasörü var olmayan bir diskte."]],
+    [
+      /invisible characters/u,
+      [
+        "The worktree folder's name has line breaks or invisible characters.",
+        "Çalışma ağacı klasörünün adında satır sonu ya da görünmeyen karakter var.",
+      ],
+    ],
+    [/^/u, ["The folder path is not valid.", "Klasör yolu geçerli değil."]],
+  ],
+  // pm-remote control.rs, pairing.rs and core.rs (a relay's refusal starts with the relay's own code)
+  REMOTE_BAD_REQUEST: [
+    [/^the name must be/u, ["The name must have 1 to 64 visible characters.", "Ad 1-64 karakter olmalı; görünmeyen karakter olmamalı."]],
+    [/^enter a valid e-mail/u, ["Enter a valid e-mail address.", "Geçerli bir e-posta adresi yazın."]],
+    [/^CODE_INVALID\b/u, ["The code is not correct.", "Kod doğru değil."]],
+    [/^(?:enter the code|the code has)/u, ["Enter the whole code from the e-mail.", "E-postadaki kodun tamamını yazın."]],
+    [/^unknown sign-in request/u, ["This sign-in is no longer open. Start again.", "Bu giriş isteği artık açık değil. Yeniden başlayın."]],
+    [/^already signed in/u, ["You are already signed in. Sign out first.", "Zaten giriş yapılmış. Önce çıkış yapın."]],
+    [/^sign out before changing/u, ["Sign out before you change the relay address.", "Aktarıcı adresini değiştirmeden önce çıkış yapın."]],
+    [/^the relay address must use https/u, ["The relay address must start with https://.", "Aktarıcı adresi https:// ile başlamalı."]],
+    [/^this pairing /u, ["This pairing is no longer open. Start a new one.", "Bu eşleştirme artık açık değil. Yenisini başlatın."]],
+    [/^/u, ["Remote access refused this request: a value is missing or not valid.", "Uzaktan erişim bu isteği kabul etmedi: bir değer eksik ya da geçerli değil."]],
+  ],
 };
 
 const UNKNOWN_PROVIDER: Text = [
@@ -379,6 +455,12 @@ export function serverCodeText(error: unknown, lang: ErrorLang = getLocale() ===
   }
   const more = SERVER_SAYS_MORE[code];
   const message = (error as { message?: unknown }).message;
+  for (const [server, text] of CODE_REASONS[code] ?? []) {
+    const m = server.exec(typeof message === "string" ? message.trim() : "");
+    if (m) {
+      return pick(text, lang).replace("{1}", () => echo(m));
+    }
+  }
   if (more && typeof message === "string" && more[lang === "tr" ? 1 : 0].test(message.trim())) {
     return clip(message.trim(), MAX_TEXT);
   }

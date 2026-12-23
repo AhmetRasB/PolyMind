@@ -1778,6 +1778,7 @@ events are `EVENTS` in the same file. Remote access (`polymind.remote.*`) is in 
 
 | Method | Params | Result | Notes |
 |---|---|---|---|
+| `chat.send` | adds `retryMessageId`, `retryRemoves?` | `{runId, status}` | Answers a stored user message again in its place (see below the table). Without `retryMessageId` it is A.1.1. |
 | `polymind.window.setLanguage` | `{locale}` | `{locale}` | Changes the language of this connection only (`connect.locale` names the first one). Requests after it and events use the new language. No usable `locale`: code `locale_required`. Answered in `conn.rs`, so it is not in `METHODS`, but `hello-ok` lists it. |
 | `polymind.meetings.cancelSummary` | `{id}` | `{cancelled}` | `false` when no summary was being written. The waiting `polymind.meetings.summarize` call fails with `SUMMARY_CANCELLED`. A second `summarize` for the same meeting fails with `SUMMARY_RUNNING`. |
 | `polymind.meetings.transcribe` | adds `existingAudio: true`, `audioId?` | as before | Transcribes audio the meeting already keeps: the newest, or the recording named by `audioId`. Only the lines of that audio are replaced. An added file still replaces the whole transcript. |
@@ -1790,6 +1791,18 @@ events are `EVENTS` in the same file. Remote access (`polymind.remote.*`) is in 
 | `approval.resolve` | as in A.3.10 | | A decision the approval does not offer is refused with `APPROVAL_DECISION_NOT_OFFERED`; nothing changes. |
 | `device.pair.rename` | `{deviceId, label}` | `{deviceId, label}` | Names a connected screen. An empty string clears the label; more than 80 characters, line breaks or hidden characters: `DEVICE_LABEL_INVALID`. |
 
+Retry in place (`chat.send` with `retryMessageId`):
+
+* `sessionKey` and `idempotencyKey` are still required. `agentId` works as before; `message`, `attachments` and the
+  other options are ignored.
+* Everything after the message is removed and the message is answered again. It keeps its id, text and attachments. Project
+  files are not touched. Windows get `sessions.changed` with `reason: "rewind"` and load the chat again.
+* Use the `runId` of the result: it can differ from `idempotencyKey`.
+* When messages follow, the first call is refused with `retry_removes_messages` and their number in `details.removes`. Ask the
+  user, then repeat the call with `retryRemoves` set to that number. If the number changed in between, it is refused again.
+* Other refusals: `retry_message_gone` (no such user message in the chat), `retry_needs_new_message` (the text starts with `@` or
+  `/`, or it is a Compare chat: send it as a new message), `session_active` (a reply is running or a message is waiting).
+
 `device.pair.list`, `device.pair.remove` and `device.pair.rename` are advertised for the Devices page (connected screens). This
 replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 
@@ -1799,6 +1812,7 @@ replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 |---|---|---|
 | `device.pair.changed` | `{deviceId, reason: "renamed", ts}` | The label of a connected screen changed. |
 | `sessions.changed` | `{reason: "projects", ts}` or `{reason: "profile-identity", ts}` | A project, or the profile's name, changed. These carry no session: read the project list or the profile again. |
+| `polymind.automation.notice` | `{jobId, name, status: "ok"\|"error", text, ts}` | A run of an automation with app notification delivery ended. `ok`: `text` is the answer. `error`: `text` is why the run failed. Not sent for a stopped run, an empty answer or a silent one (`NO_REPLY`, when the automation allows it). It belongs to no chat. |
 | `polymind.meetings.event` | `{kind: "changed", meetingId, reason, updatedAt, ts}` | A meeting was created, edited, deleted, transcribed or summarized. |
 | | `{kind: "summary", meetingId, state, part, parts, ts}` | Progress of a summary (`state: "running"`, model call `part` of `parts`) or its end (`done`, `cancelled`, `failed`). |
 | | `{kind: "settings", ts}` | The recording settings changed. |
@@ -1811,4 +1825,6 @@ replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 | `polymind.worktrees.changed` | `{reason: "create"\|"remove"\|"prune", projectId, repoRoot, ts}` | A worktree changed. |
 
 A queued message that is dropped before it runs ends with a `chat` event `state: "aborted"` for its run id; one that cannot start
-ends with `state: "error"` and `errorMessage`. Neither had a `session.message` before, so a client marks its own bubble as not sent.
+ends with `state: "error"`, `errorMessage` (in the window's language) and `errorCode`: `session_not_found`, another code of the
+refusal, or `queued_send_failed` when it has none. Other `chat` error events carry no `errorCode`. Neither had a `session.message`
+before, so a client marks its own bubble as not sent.

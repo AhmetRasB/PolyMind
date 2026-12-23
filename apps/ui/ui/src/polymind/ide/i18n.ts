@@ -560,6 +560,8 @@ const SERVER_ERRORS: [RegExp, Key][] = [
   [/^git could not unstage this file$/i, "err.gitUnstage"],
   [/^file is not tracked by git$/i, "err.notTracked"],
   [/^this folder is not a git repository$/i, "err.notRepo"],
+  [/^could not restore: .*(no such file|os error [23]\b)/i, "err.trashGone"],
+  [/^could not (?!open a terminal|start the shell)[^:]+: .*(no such file|os error [23]\b)/i, "err.notFound"],
   [/file name too long|os error 63|os error 36/i, "err.nameTooLong"],
   [/^(not connected|gateway not connected)/i, "err.disconnected"],
   [/^the \.git folder cannot be changed here$/i, "err.dotGit"],

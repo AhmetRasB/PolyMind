@@ -1,4 +1,5 @@
 // POLYMIND: pure helpers of the Memory, Search and Import pages (no DOM, no gateway) so they can be unit tested.
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 export type MemoryEntry = {
   id: string;
@@ -104,9 +105,9 @@ export function offCount(entries: readonly MemoryEntry[]): number {
 
 export type TextPart = { text: string; hit: boolean };
 
-/** Lower case for matching. "İ" lowercases to "i" + a combining dot: the dot is dropped so "istanbul" finds "İstanbul". */
-function foldCase(text: string): string {
-  return text.toLowerCase().replace(/\u0307/g, "");
+/** Folded for matching like every other search box (İ, I, ı and i are one letter). White space is kept as it is. */
+function foldCase(ch: string): string {
+  return ch.trim() ? foldSearchText(ch) : ch;
 }
 
 /**

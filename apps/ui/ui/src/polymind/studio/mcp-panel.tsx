@@ -1,6 +1,7 @@
 // POLYMIND: Studio > Tools. Installed MCP servers, the marketplace, JSON import.
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
+import { visibleText } from "../common/visible-text.ts";
 import { CopyButton } from "../../components/solid/copy-button.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
 import {
@@ -38,6 +39,8 @@ import { Badge, Code, ErrorNote, Field, SearchField, StudioDialog } from "./ui.t
 type McpTool = { name: string; description: string; autoApprove: boolean };
 type McpServer = {
   name: string;
+  /** The name with hidden and right-to-left control characters shown escaped. */
+  label?: string;
   enabled: boolean;
   state: "running" | "starting" | "stopped" | "error" | "disabled";
   transport: string;
@@ -86,6 +89,8 @@ type InstallPreview = {
   env: { kind: string; key: string; value: string; masked: boolean }[];
   requires: string[];
   commandAvailable: boolean | null;
+  /** A server with this name exists and is replaced, with its settings and approvals. */
+  replaces?: boolean;
 };
 type ImportEntry = {
   name: string;
@@ -101,6 +106,9 @@ type ImportEntry = {
   envKeys: string[];
   headerKeys: string[];
 };
+
+/** The name to show for a server: hidden characters written out, so two look-alike names can be told apart. */
+const shownName = (s: { name: string; label?: string }): string => s.label ?? visibleText(s.name);
 
 const uiLang = (): Lang => (getLocale() === "tr" ? "tr" : "en");
 
@@ -224,7 +232,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   const restart = (s: McpServer) =>
     run(s.name, "restart", async () => {
       await gw.call("polymind.mcp.restart", { name: s.name });
-      showToast({ message: ps("mcp.restarted", { name: s.name }), severity: "success" });
+      showToast({ message: ps("mcp.restarted", { name: shownName(s) }), severity: "success" });
     });
   const approveChanged = (s: McpServer) =>
     run(s.name, "approve", () => gw.call("polymind.mcp.approveChanged", { name: s.name }));
@@ -232,8 +240,8 @@ export function McpPanel(props: { gateway: StudioGateway }) {
     // tools that delete, overwrite or run things never get a one-click auto-approve
     if (on && isDestructiveTool(tool)) {
       const ok = await showConfirmDialog({
-        title: ps("mcp.autoConfirmTitle", { tool }),
-        message: ps("mcp.autoConfirmMessage", { tool }),
+        title: ps("mcp.autoConfirmTitle", { tool: visibleText(tool) }),
+        message: ps("mcp.autoConfirmMessage", { tool: visibleText(tool) }),
         confirmLabel: ps("mcp.autoConfirmOk"),
         danger: true,
       });
@@ -253,7 +261,7 @@ export function McpPanel(props: { gateway: StudioGateway }) {
   };
   async function remove(s: McpServer) {
     const ok = await showConfirmDialog({
-      title: ps("mcp.removeTitle", { name: s.name }),
+      title: ps("mcp.removeTitle", { name: shownName(s) }),
       message: ps("mcp.removeMessage"),
       confirmLabel: ps("common.remove"),
       danger: true,
@@ -499,11 +507,11 @@ function ServerRow(props: {
           class="mcp-server-row__summary"
           aria-expanded={props.open ? "true" : "false"}
           aria-controls={detailId()}
-          aria-label={`${s().name}: ${props.open ? ps("common.collapse") : ps("common.expand")}`}
+          aria-label={`${shownName(s())}: ${props.open ? ps("common.collapse") : ps("common.expand")}`}
           title={props.open ? ps("common.collapse") : ps("common.expand")}
           onClick={() => props.onToggleOpen()}
         >
-          <span class="mcp-server-row__name">{s().name}</span>
+          <span class="mcp-server-row__name studio-isolate">{shownName(s())}</span>
           <span class="mcp-server-row__status">
             <SettingsStatus
               kind={STATE_KIND[s().state]}
@@ -514,13 +522,13 @@ function ServerRow(props: {
               }
             />
           </span>
-          <span class="mcp-server-row__target" title={s().commandLine}>
-            {s().commandLine}
+          <span class="mcp-server-row__target studio-isolate" title={visibleText(s().commandLine)}>
+            {visibleText(s().commandLine)}
           </span>
           <Icon name="chevronDown" class="mcp-server-row__chevron" />
         </button>
         <Switch
-          ariaLabel={s().name}
+          ariaLabel={shownName(s())}
           checked={s().enabled}
           saving={switchBlocked(props.busy, s())}
           onChange={(enabled) => {
@@ -926,6 +934,9 @@ function InstallDialog(props: {
                   )}
                 </For>
               </ul>
+            </Show>
+            <Show when={p().replaces}>
+              <p class="studio-note studio-warn-text">{ps("mcp.importReplaces")}</p>
             </Show>
             <Show when={missingCommand()}>
               {(cmd) => <ErrorNote message={ps("mcp.missingCommand", { cmd: cmd() })} />}

@@ -55,7 +55,7 @@ export function parseParticipants(text: string): string[] {
   const out: string[] = [];
   for (const part of text.split(/[,;\n]/u)) {
     const name = part.trim();
-    if (name && !out.some((o) => o.toLowerCase() === name.toLowerCase())) {
+    if (name && !out.some((o) => foldText(o) === foldText(name))) {
       out.push(name);
     }
   }
@@ -184,9 +184,18 @@ export function summaryIsStale(m: Pick<Meeting, "summary" | "transcriptUpdatedAt
   return !!s && typeof m.transcriptUpdatedAt === "number" && typeof s.generatedAt === "number" && s.source !== "manual" && m.transcriptUpdatedAt > s.generatedAt;
 }
 
+/**
+ * The meeting another window (or a finished job) changed, from a `polymind.meetings.event` of kind "changed". Null for
+ * every other event.
+ */
+export function changedMeetingOf(payload: unknown): { id: string; deleted: boolean } | null {
+  const p = payload as { kind?: unknown; meetingId?: unknown; reason?: unknown } | null | undefined;
+  return p?.kind === "changed" && typeof p.meetingId === "string" ? { id: p.meetingId, deleted: p.reason === "deleted" } : null;
+}
+
 /** Comparable form of an action item: case, spacing, punctuation and a leading "Name:" do not matter. */
 function itemKey(text: string): string {
-  let t = text.trim().toLocaleLowerCase();
+  let t = foldText(text.trim());
   const colon = t.indexOf(": ");
   if (colon > 0 && t.slice(0, colon).split(/\s+/u).length <= 3) {
     t = t.slice(colon + 2);

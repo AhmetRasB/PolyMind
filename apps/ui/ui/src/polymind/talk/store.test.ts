@@ -407,3 +407,35 @@ describe("voice test", () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe("server voice codes", () => {
+  it("words them in the UI language instead of the server's English", async () => {
+    const store = await loadStore();
+    for (const code of ["MODEL_NOT_USABLE", "NOTHING_TO_SAY", "NO_STT_MODEL", "NO_TTS_MODEL", "NO_TTS_MODEL_FOR_LANGUAGE", "BROWSER_VOICE_SELECTED", "MEDIA_UNAVAILABLE", "RECORDING_TOO_LONG"]) {
+      const text = store.errorText(Object.assign(new Error("raw server text"), { details: { code } }));
+      expect(text, code).not.toContain("raw server text");
+      expect(text.length, code).toBeGreaterThan(10);
+    }
+  });
+
+  it.each([
+    ["code", Object.assign(new Error("x"), { details: { code: "NO_SPEECH" } })],
+    ["text", new Error("transcription failed (groq/whisper: no speech was found: the recording is silent)")],
+  ])("a silent recording is nothing heard, not a failure (%s)", async (_how, error) => {
+    const store = await loadStore();
+    await store.loadState();
+    handler = async (method) => {
+      if (method === "polymind.talk.transcribe") {
+        throw error;
+      }
+      return baseState();
+    };
+    store.startConversation();
+    await flush();
+    captures[0]!.resolve(speech());
+    // the conversation goes on: the microphone opens again
+    await vi.waitFor(() => expect(captures.length).toBe(2));
+    expect(store.notice()?.tone).toBe("info");
+    store.stopConversation();
+  });
+});

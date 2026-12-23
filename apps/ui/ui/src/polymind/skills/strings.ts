@@ -150,6 +150,8 @@ const S = {
   errGitFailed: ["Could not download the repository. Check the address and your internet connection.", "Depo indirilemedi. Adresi ve internet bağlantınızı kontrol edin."],
   errGitTimeout: ["Downloading the repository took too long. Try again later.", "Depoyu indirmek çok uzun sürdü. Daha sonra yeniden deneyin."],
   errNoContent: ["No skills (SKILL.md), commands or MCP servers were found in this folder.", "Bu klasörde beceri (SKILL.md), komut ya da MCP sunucusu bulunamadı."],
+  errNameTaken: ["A plugin with this name is already installed from another source. Remove it first.", "Bu adda bir eklenti başka bir kaynaktan zaten kurulu. Önce onu kaldırın."],
+  errNameTooLong: ["A file or folder name in this package is too long for this computer.", "Bu paketteki bir dosya ya da klasör adı bu bilgisayar için çok uzun."],
   errBusy: ["A file Polymind needed was missing. If another install was running, wait for it to finish and try again.", "Polymind'in ihtiyaç duyduğu bir dosya eksikti. Başka bir kurulum sürüyorsa bitmesini bekleyip yeniden deneyin."],
   errOther: ["Failed: {message}", "Başarısız: {message}"],
 } as const satisfies Record<string, Entry>;

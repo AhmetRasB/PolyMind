@@ -26,7 +26,7 @@ import {
   sanitizeDescription,
   searchMatches,
   testFailureText,
-  verifiedDate,
+  verifiedDate, AUTO_ANY_REF, AUTO_FREE_REF, defaultMenuValue, providerIdList, splitList, unknownProviderIds,
 } from "./logic.ts";
 
 const base = { enabled: true, health: "unknown", auth: "api_key" as const, keys: [] };
@@ -373,5 +373,33 @@ describe("S2-127 media-only providers", () => {
     expect(providerMediaOnly({ id: "fal", builtin: false })).toBe(false);
     expect(providerMediaOnly({ id: "x", builtin: false, mediaOnly: true })).toBe(true);
     expect(providerMediaOnly({ id: "fal", builtin: true, mediaOnly: false })).toBe(false);
+  });
+});
+
+describe("routing lists, default model and custom endpoints", () => {
+  it("reads provider ids typed on a Turkish keyboard", () => {
+    expect(providerIdList("GEMİNİ, Groq; gıthub groq")).toEqual(["gemini", "groq", "github"]);
+  });
+  it("keeps the case of model refs", () => {
+    expect(splitList("together/Qwen/Qwen3-Coder, groq/x\ngroq/x")).toEqual(["together/Qwen/Qwen3-Coder", "groq/x"]);
+  });
+  it("names ids that are no provider, but not before the providers are loaded", () => {
+    expect(unknownProviderIds(["groq", "nope"], [{ id: "Groq" }])).toEqual(["nope"]);
+    expect(unknownProviderIds(["nope"], null)).toEqual([]);
+  });
+  it("saves and shows Auto as the free-only Auto", () => {
+    expect(AUTO_FREE_REF).toBe("polymind/free");
+    expect(defaultMenuValue(null)).toBe(AUTO_FREE_REF);
+    expect(defaultMenuValue({ ref: "polymind/auto", target: { kind: "auto", tags: ["free"] } })).toBe(AUTO_FREE_REF);
+    expect(defaultMenuValue({ ref: "polymind/auto", target: { kind: "auto", tags: [] } })).toBe(AUTO_ANY_REF);
+    expect(defaultMenuValue({ ref: "groq/x" })).toBe("groq/x");
+  });
+  it("refuses reserved ids and an address with a login in it", () => {
+    const form = (id: string, baseUrl = "https://example.com/v1") => customEndpointProblem({ id, baseUrl, existingIds: [] });
+    for (const id of ["polymind", "Preset", "auto", ".", ".."]) {
+      expect(form(id)).toBe("customIdReserved");
+    }
+    expect(form("mine", "https://user:pw@example.com/v1")).toBe("customUrlLogin");
+    expect(form("mine")).toBeNull();
   });
 });

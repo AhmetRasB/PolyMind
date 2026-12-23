@@ -203,3 +203,12 @@ describe("strings", () => {
     }
   });
 });
+
+describe("highlightParts with a dotless i", () => {
+  it("marks what the search found", () => {
+    expect(highlightParts("ISI ölçümü", "ısı")).toEqual([
+      { text: "ISI", hit: true },
+      { text: " ölçümü", hit: false },
+    ]);
+  });
+});

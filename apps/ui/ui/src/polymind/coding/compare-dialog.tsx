@@ -1,5 +1,6 @@
 // Model compare: one prompt to 2-4 models (engine Compare session), answers side by side.
 // The engine persists each answer when that model finishes, so the dialog polls `polymind.compare.get`.
+import { searchTextIncludes } from "../../lib/search-fold.ts";
 import { displayModelRef } from "../chat/titles.ts"; // POLYMIND
 import { createMemo, createSignal, For, onCleanup, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
@@ -46,8 +47,8 @@ export function CompareDialog(props: { gateway: CodingGateway; onClose: () => vo
   });
 
   const visible = createMemo(() => {
-    const q = filter().trim().toLowerCase();
-    return models().filter((m) => !q || `${m.providerName} ${m.name} ${m.ref}`.toLowerCase().includes(q));
+    const q = filter();
+    return models().filter((m) => searchTextIncludes(`${m.providerName} ${m.name} ${m.ref}`, q));
   });
 
   const toggle = (ref: string) => {

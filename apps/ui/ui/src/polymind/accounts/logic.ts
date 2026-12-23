@@ -316,7 +316,10 @@ export function keyFormProblem(input: { value: string; label: string; existingLa
   return null;
 }
 
-export type CustomFormProblem = "customIdBad" | "customIdTaken" | "customUrlBad";
+export type CustomFormProblem = "customIdBad" | "customIdReserved" | "customIdTaken" | "customUrlBad" | "customUrlLogin";
+
+/** First parts of a model ref that already mean something else ("polymind/auto", "preset/<slug>"). */
+const RESERVED_IDS: ReadonlySet<string> = new Set(["polymind", "preset", "auto"]);
 
 /** The "Add endpoint" form. The server lowercases the id, so "My-Server" and "my-server" are the same endpoint. */
 export function customEndpointProblem(input: { id: string; baseUrl: string; existingIds: readonly string[] }): CustomFormProblem | null {
@@ -325,6 +328,9 @@ export function customEndpointProblem(input: { id: string; baseUrl: string; exis
     return "customIdBad";
   }
   const lower = id.toLowerCase();
+  if (RESERVED_IDS.has(lower) || /^\.+$/.test(lower)) {
+    return "customIdReserved";
+  }
   if (input.existingIds.some((x) => x.toLowerCase() === lower)) {
     return "customIdTaken";
   }
@@ -332,7 +338,53 @@ export function customEndpointProblem(input: { id: string; baseUrl: string; exis
   if (!url || (url.protocol !== "http:" && url.protocol !== "https:") || !url.hostname) {
     return "customUrlBad";
   }
+  // A password in the address would be saved as plain text and shown in every window: it belongs in the key field.
+  if (url.username || url.password) {
+    return "customUrlLogin";
+  }
   return null;
+}
+
+/** Text typed as a list: commas, semicolons, spaces or line breaks separate the items; duplicates are dropped. */
+export function splitList(text: string): string[] {
+  return [...new Set(text.split(/[\s,;]+/).filter(Boolean))];
+}
+
+/**
+ * Provider ids typed as a list, in lower case. Ids are plain ASCII, so the capitals of a Turkish keyboard fold to "i":
+ * "GEMİNİ" is "gemini" (toLowerCase alone leaves an invisible combining dot behind, an id that never matches).
+ */
+export function providerIdList(text: string): string[] {
+  return splitList(text.replace(/[İı]/g, "i").toLowerCase());
+}
+
+/** The ids of a routing list that are no provider Polymind knows. Empty while the providers are not loaded. */
+export function unknownProviderIds(ids: readonly string[], providers: readonly { id: string }[] | null | undefined): string[] {
+  if (!providers || providers.length === 0) {
+    return [];
+  }
+  const known = new Set(providers.map((p) => p.id.toLowerCase()));
+  return ids.filter((id) => !known.has(id));
+}
+
+/** What the "Auto (free first)" entry saves: Auto limited to free models, the setting of a fresh install. */
+export const AUTO_FREE_REF = "polymind/free";
+/** Auto over every model. Never offered, only shown when it is what is saved (older versions saved it by mistake). */
+export const AUTO_ANY_REF = "polymind/auto";
+
+/**
+ * The menu value of a saved default. The server may write both kinds of Auto as "polymind/auto": the tags of the saved
+ * target tell them apart, so picking "Auto (free first)" again really brings the free-only Auto back.
+ */
+export function defaultMenuValue(saved: { ref: string; target?: unknown } | null | undefined): string {
+  if (!saved?.ref) {
+    return AUTO_FREE_REF;
+  }
+  if (saved.ref !== AUTO_ANY_REF) {
+    return saved.ref;
+  }
+  const tags = (saved.target as { tags?: unknown } | null | undefined)?.tags;
+  return Array.isArray(tags) && !tags.includes("free") ? AUTO_ANY_REF : AUTO_FREE_REF;
 }
 
 /** "provider/model" with both halves present, like `ModelRef::from_str`. */

@@ -1,5 +1,6 @@
 // POLYMIND: `/model <name>`: find the model the user meant in the chat's model catalog before the chat is switched, so
 // a typo is answered at once (with suggestions) instead of failing on the next message.
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 export type ModelCatalogEntry = {
   id: string;
@@ -38,17 +39,17 @@ export function resolveModelArg(models: readonly ModelCatalogEntry[], arg: strin
     // no catalog (not loaded yet, or every provider is off): nothing to check against, the server decides
     return { kind: "ok", ref: want, available: true };
   }
-  const low = want.toLowerCase();
+  const low = foldSearchText(want);
   const ok = (m: ModelCatalogEntry): ModelArgResult => ({ kind: "ok", ref: refOf(m), available: m.available !== false });
-  const exact = list.filter((m) => refOf(m).toLowerCase() === low);
+  const exact = list.filter((m) => foldSearchText(refOf(m)) === low);
   if (exact.length >= 1) {
     return ok(exact[0]!);
   }
-  const byId = list.filter((m) => m.id.toLowerCase() === low || (m.name ?? "").toLowerCase() === low);
+  const byId = list.filter((m) => foldSearchText(m.id) === low || foldSearchText(m.name) === low);
   if (byId.length === 1) {
     return ok(byId[0]!);
   }
-  const part = byId.length > 1 ? byId : list.filter((m) => refOf(m).toLowerCase().includes(low) || (m.name ?? "").toLowerCase().includes(low));
+  const part = byId.length > 1 ? byId : list.filter((m) => foldSearchText(refOf(m)).includes(low) || foldSearchText(m.name).includes(low));
   if (part.length === 1) {
     return ok(part[0]!);
   }
@@ -60,7 +61,7 @@ export function resolveModelArg(models: readonly ModelCatalogEntry[], arg: strin
   // nothing contains the text: suggest models that share a word with it ("gpt-x" -> other "gpt" models); generic
   // words such as "model" say nothing
   const words = low.split(/[/:.\s_-]+/).filter((w) => w.length >= 3 && !GENERIC.has(w));
-  const tokens = (m: ModelCatalogEntry) => refOf(m).toLowerCase().split(/[/:.\s_-]+/);
+  const tokens = (m: ModelCatalogEntry) => foldSearchText(refOf(m)).split(/[/:.\s_-]+/);
   const near = words.length > 0 ? list.filter((m) => tokens(m).some((t) => words.some((w) => t.startsWith(w)))) : [];
   const pool = near.length > 0 ? near : list.filter((m) => m.available !== false);
   return { kind: "unknown", suggestions: pool.slice(0, 6).map(refOf) };

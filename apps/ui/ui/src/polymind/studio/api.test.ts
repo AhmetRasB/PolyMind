@@ -23,6 +23,13 @@ describe("studio file and model codes (S2-172)", () => {
     expect(errorMessage(coded("unknown_model", "model: unknown model a/b", { refs: ["a/b"] }))).toContain("a/b");
   });
 
+  it("says known library texts in Turkish", () => {
+    locale.value = "tr";
+    expect(errorMessage(new Error("unknown collection: x"))).toBe("Böyle bir koleksiyon yok: x");
+    expect(errorMessage(new Error("this collection is already being indexed"))).toMatch(/zaten dizine/);
+    locale.value = "en";
+  });
+
   it("keeps other messages", () => {
     expect(errorMessage(new Error("disk full"))).toBe("disk full");
     expect(errorMessage({ message: "x" })).toBe("x");

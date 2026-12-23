@@ -1,5 +1,6 @@
 // POLYMIND: Secrets. NAMES and status of the API keys in the keychain (never values), with add / replace / delete through the
 // same router path the Accounts page uses, and a test button per provider.
+import { getLocale } from "../../lib/reactive/i18n.ts";
 import { createEffect, createMemo, createSignal, For, Show } from "solid-js";
 import { HubPageHeader } from "../../components/solid/hub-page-header.tsx";
 import { Icon } from "../../components/solid/icon.tsx";
@@ -233,7 +234,7 @@ export function SecretsPage() {
     }
   }
 
-  const providerChoices = createMemo(() => [...(L.data()?.providers ?? [])].sort((a, b) => a.providerName.localeCompare(b.providerName)));
+  const providerChoices = createMemo(() => [...(L.data()?.providers ?? [])].sort((a, b) => a.providerName.localeCompare(b.providerName, getLocale())));
 
   return (
     <div class="pm-sec-page">

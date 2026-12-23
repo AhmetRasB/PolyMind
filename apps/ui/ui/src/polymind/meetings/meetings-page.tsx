@@ -46,6 +46,7 @@ import {
   type Meeting,
   type MeetingRow,
   type ModelOption,
+  changedMeetingOf,
 } from "./logic.ts";
 import "../../styles/config.css";
 import "../../styles/sessions.css";
@@ -209,6 +210,12 @@ export function MeetingsPage(props: { search?: string }) {
     void loadList();
   }
 
+  const loadProjects = () => {
+    gw.call<{ projects?: { id: string; displayName?: string; name?: string }[] }>("projects.list")
+      .then((res) => setProjects((res.projects ?? []).map((p) => ({ id: p.id, name: p.displayName ?? p.name ?? p.id }))))
+      .catch(() => setProjects([]));
+  };
+
   createEffect(
     () => gw.revision(),
     () => {
@@ -220,14 +227,36 @@ export function MeetingsPage(props: { search?: string }) {
         void loadDetail(selected());
       }
       gw.call<Capabilities>("polymind.meetings.capabilities").then(setCaps).catch(() => setCaps(null));
-      gw.call<{ projects?: { id: string; displayName?: string; name?: string }[] }>("projects.list")
-        .then((res) => setProjects((res.projects ?? []).map((p) => ({ id: p.id, name: p.displayName ?? p.name ?? p.id }))))
-        .catch(() => setProjects([]));
+      loadProjects();
       gw.call<Parameters<typeof modelOptions>[0]>("models.list")
         .then((res) => setModels(modelOptions(res)))
         .catch(() => setModels([]));
     },
   );
+  // Another window created, edited or deleted a meeting, or a project was renamed. Several changes in a row (a summary
+  // that also renames) are read once.
+  let changeTimer: ReturnType<typeof setTimeout> | undefined;
+  gw.onEvent((event, payload) => {
+    if (event === "sessions.changed" && payload?.reason === "projects") {
+      loadProjects();
+      return;
+    }
+    const change = event === "polymind.meetings.event" ? changedMeetingOf(payload) : null;
+    if (!change) {
+      return;
+    }
+    clearTimeout(changeTimer);
+    changeTimer = setTimeout(() => {
+      if (!gw.connected()) {
+        return;
+      }
+      void loadList();
+      if (selected()) {
+        void loadDetail(selected(), true);
+      }
+    }, 200);
+  });
+  onCleanup(() => clearTimeout(changeTimer));
   // Search is server side (it looks into transcripts too).
   createEffect(
     () => query(),
@@ -1292,6 +1321,17 @@ function TranscriptSection(props: {
     }
     savedInFlight = true;
     try {
+      // The same question as for a new file: the edited transcript would be gone without a word.
+      if (m().segments.length > 0) {
+        const ok = await showConfirmDialog({
+          title: pm("audio.replaceTitle"),
+          message: pm("audio.replaceMessage"),
+          confirmLabel: pm("audio.replaceConfirm"),
+        });
+        if (!ok) {
+          return;
+        }
+      }
       const res = await gw.call<{ meeting: Meeting }>("polymind.meetings.transcribe", {
         id: m().id,
         models: [txModel()],

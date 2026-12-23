@@ -19,7 +19,7 @@ import {
   segmentsToText,
   speakerKey,
   statusKey,
-  toLocalInput,
+  toLocalInput, changedMeetingOf,
 } from "./logic.ts";
 
 describe("meetings logic", () => {
@@ -220,5 +220,18 @@ describe("summary progress and Cancel (S2-112)", () => {
     expect(summaryPartShown({ state: "done", part: 0, parts: 0 })).toBe(false);
     expect(summaryPartShown(null)).toBe(false);
     expect(pm("summary.part", { part: 3, parts: 9 })).toContain("3/9");
+  });
+});
+
+describe("Turkish letters and other windows", () => {
+  it("sees one person and one action item behind Turkish capitals", () => {
+    expect(parseParticipants("İpek, ipek, IŞIK, ışık")).toEqual(["İpek", "IŞIK"]);
+    expect(isDuplicateItem([{ text: "İncele" }], "incele")).toBe(true);
+  });
+  it("reads a change event and nothing else", () => {
+    expect(changedMeetingOf({ kind: "changed", meetingId: "m1", reason: "deleted" })).toEqual({ id: "m1", deleted: true });
+    expect(changedMeetingOf({ kind: "changed", meetingId: "m1", reason: "updated" })).toEqual({ id: "m1", deleted: false });
+    expect(changedMeetingOf({ kind: "summary", meetingId: "m1" })).toBeNull();
+    expect(changedMeetingOf(undefined)).toBeNull();
   });
 });

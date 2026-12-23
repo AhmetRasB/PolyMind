@@ -457,6 +457,7 @@ const BY_CODE: Record<string, RemoteStringKey> = {
   REMOTE_DEVICE_NOT_FOUND: "errDeviceGone",
   REMOTE_PAIRING_NOT_FOUND: "errPairingGone",
   REMOTE_LIMIT_REACHED: "pairLimit",
+  REMOTE_CONFIRMATION_NOT_FOUND: "cfGone",
   REMOTE_BAD_REQUEST: "errBadRequest",
   REMOTE_RELAY_ERROR: "errRelay",
   REMOTE_RATE_LIMITED: "errRateLimited",

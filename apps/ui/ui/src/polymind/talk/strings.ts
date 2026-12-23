@@ -60,6 +60,22 @@ const S = {
     "No transcription model is usable yet. Add a free Google AI Studio (Gemini) or Groq key in Accounts & models, or start a local whisper server.",
     "Henüz kullanılabilir bir yazıya çevirme modeli yok. Hesaplar ve modeller bölümünden ücretsiz bir Google AI Studio (Gemini) veya Groq anahtarı ekleyin ya da yerel bir whisper sunucusu başlatın.",
   ],
+  errModelNotUsable: [
+    "The chosen model cannot be used right now. Add its key in Accounts & models, or pick another model.",
+    "Seçilen model şu an kullanılamıyor. Hesaplar ve modeller bölümünden anahtarını ekleyin ya da başka bir model seçin.",
+  ],
+  errNothingToSay: ["There is nothing to say once code and formatting are removed.", "Kod ve biçimlendirme çıkarılınca seslendirilecek bir şey kalmıyor."],
+  errNoTts: [
+    "No speech model is usable yet. Add a key in Accounts & models, start a local speech server, or use the browser voice.",
+    "Henüz kullanılabilir bir seslendirme modeli yok. Hesaplar ve modeller bölümünden anahtar ekleyin, yerel bir ses sunucusu başlatın ya da tarayıcı sesini kullanın.",
+  ],
+  errNoTtsLanguage: [
+    "No usable speech model speaks this language. Add a free Google AI Studio (Gemini) key in Accounts & models, or use the browser voice.",
+    "Kullanılabilir hiçbir seslendirme modeli bu dili konuşmuyor. Hesaplar ve modeller bölümünden ücretsiz bir Google AI Studio (Gemini) anahtarı ekleyin ya da tarayıcı sesini kullanın.",
+  ],
+  errBrowserVoice: ["The browser voice is selected, so the server does not speak.", "Tarayıcı sesi seçili; bu yüzden sunucu seslendirme yapmıyor."],
+  errMediaUnavailable: ["Voice is not available in this build.", "Ses özelliği bu sürümde kullanılamıyor."],
+  errTooLong: ["The recording is too long. Record a shorter one.", "Kayıt çok uzun. Daha kısa bir kayıt yapın."],
   heardFailed: ["Could not turn your speech into text: {e}", "Konuşmanız metne çevrilemedi: {e}"],
   replyFailed: ["The reply failed: {e}", "Yanıt alınamadı: {e}"],
   replyTimeout: ["the answer took longer than 3 minutes and was stopped", "yanıt 3 dakikadan uzun sürdü ve durduruldu"],

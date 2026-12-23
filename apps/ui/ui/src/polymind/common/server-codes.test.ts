@@ -19,6 +19,11 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "FILE_NOT_ALLOWED",
     "FILE_TYPE_NOT_OPENABLE",
     "private_network_url",
+    "provider_id_reserved",
+    "url_has_password",
+    "name_hidden_chars",
+    "MCP_UNKNOWN_TOOL",
+    "APPROVAL_DECISION_NOT_OFFERED",
     "unknown_model",
   ];
 

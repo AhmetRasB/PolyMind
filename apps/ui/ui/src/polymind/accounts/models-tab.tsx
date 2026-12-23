@@ -20,12 +20,10 @@ import {
   type AliasView,
   type ModelView,
 } from "./store.ts";
-import { aliasProblem, modelLabels, modelPickable, notReadyReason, searchMatches, usableResolved, verifiedDate, type ModelLabel } from "./logic.ts";
+import { aliasProblem, AUTO_ANY_REF, AUTO_FREE_REF, defaultMenuValue, modelLabels, modelPickable, notReadyReason, searchMatches, usableResolved, verifiedDate, type ModelLabel } from "./logic.ts";
 import { localizeName } from "./provider-text.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
-
-const AUTO_REF = "polymind/auto";
 
 function modelLabel(m: ModelView): string {
   return `${localizeName(m.providerName)} / ${localizeName(m.name)}`;
@@ -37,14 +35,19 @@ function DefaultsSection() {
     const cur = defaults();
     const list = usable().map((m) => ({ value: m.ref, label: modelLabel(m) }));
     const extra: { value: string; label: string }[] = [];
-    for (const ref of [cur?.model.ref, cur?.planModel?.ref]) {
-      if (ref && ref !== AUTO_REF && !list.some((o) => o.value === ref) && !extra.some((o) => o.value === ref)) {
+    const saved = [cur ? defaultMenuValue(cur.model) : null, cur?.planModel ? defaultMenuValue(cur.planModel) : null];
+    for (const ref of saved) {
+      if (ref === AUTO_ANY_REF) {
+        if (!extra.some((o) => o.value === ref)) {
+          extra.push({ value: ref, label: ta("autoAnyModel") });
+        }
+      } else if (ref && (includeSame || ref !== AUTO_FREE_REF) && !list.some((o) => o.value === ref) && !extra.some((o) => o.value === ref)) {
         // A saved default whose provider is not ready any more: show its name and why, never the raw id.
         const known = (models() ?? []).find((m) => m.ref === ref);
-        extra.push({ value: ref, label: known ? `${modelLabel(known)} (${ta(notReadyReason(known, clis()) ?? "needsSetup")})` : localizeName(ref.split("/").slice(1).join("/") || ref) });
+        extra.push({ value: ref, label: ref === AUTO_FREE_REF ? ta("autoModel") : known ? `${modelLabel(known)} (${ta(notReadyReason(known, clis()) ?? "needsSetup")})` : localizeName(ref.split("/").slice(1).join("/") || ref) });
       }
     }
-    return [includeSame ? { value: "", label: ta("samePlan") } : { value: AUTO_REF, label: ta("autoModel") }, ...extra, ...list];
+    return [includeSame ? { value: "", label: ta("samePlan") } : { value: AUTO_FREE_REF, label: ta("autoModel") }, ...extra, ...list];
   };
   const [busy, setBusy] = createSignal(false);
   const apply = async (patch: { model?: string; planModel?: string | null }) => {
@@ -67,7 +70,7 @@ function DefaultsSection() {
           <SettingsSelect
             aria-label={ta("defaultModel")}
             disabled={busy()}
-            value={defaults()?.model.ref ?? AUTO_REF}
+            value={defaultMenuValue(defaults()?.model)}
             options={options(false)}
             onChange={(e) => void apply({ model: e.currentTarget.value })}
           />
@@ -80,7 +83,7 @@ function DefaultsSection() {
           <SettingsSelect
             aria-label={ta("planModel")}
             disabled={busy()}
-            value={defaults()?.planModel?.ref ?? ""}
+            value={defaults()?.planModel ? defaultMenuValue(defaults()?.planModel) : ""}
             options={options(true)}
             onChange={(e) => void apply({ planModel: e.currentTarget.value || null })}
           />

@@ -83,3 +83,11 @@ describe("skill errors and sources", () => {
     expect(installFacts({ ...entry, kind: "local" }).bundled).toBe(true);
   });
 });
+
+describe("install refusals", () => {
+  it("knows a taken name and a name that is too long", () => {
+    expect(skillErrorCode(Object.assign(new Error("x"), { details: { code: "NAME_TAKEN" } }))).toBe("name_taken");
+    expect(skillErrorCode(new Error("File name too long (os error 63)"))).toBe("name_too_long");
+    expect(skillErrorCode(new Error("File name too long (os error 36)"))).toBe("name_too_long");
+  });
+});

@@ -1,14 +1,12 @@
 // POLYMIND: Routing tab: global routing preferences and named presets (selectable in the chat model picker).
 import { createSignal, For, Show } from "solid-js";
+import type { JSX } from "@solidjs/web";
 import { SettingsEmpty, SettingsRow, SettingsSection, SettingsToggleRow } from "../../components/solid/settings-ui.tsx";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
-import { aliases, defaults, deletePreset, errorText, fail, prefs, presets, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
-import { parseDecimal, presetProblem, presetUsers, sameRouting } from "./logic.ts";
+import { aliases, defaults, deletePreset, errorText, fail, prefs, presets, providers, savePreset, saveRouting, say, type PresetView, type RoutingPrefs } from "./store.ts";
+import { parseDecimal, presetProblem, presetUsers, providerIdList, sameRouting, splitList, unknownProviderIds } from "./logic.ts";
 import { askConfirm } from "./confirm.ts";
 import { ta } from "./strings.ts";
-
-/** Provider ids: commas, semicolons, spaces or line breaks separate them; ids are lower case ("Groq" is "groq"). */
-const split = (s: string) => [...new Set(s.split(/[\s,;]+/).map((x) => x.trim().toLowerCase()).filter(Boolean))];
 
 // No sorting or filtering by price: Polymind has no pricing UI. A "price" sort saved by an older version stays
 // selectable so the form does not show an empty choice.
@@ -23,6 +21,21 @@ const SORT_OPTIONS = (current: string) => [
 /** Editable routing preferences; used for the global setting and inside the preset editor. */
 function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs) => void; disabled?: boolean }) {
   const set = (p: Partial<RoutingPrefs>) => props.onChange({ ...props.value, ...p });
+  /** The row's help, plus a warning when an id in the list is no provider: such a list can block every chat. */
+  const listHelp = (ids: readonly string[], help?: string): JSX.Element => {
+    const unknown = unknownProviderIds(ids, providers());
+    if (unknown.length === 0) {
+      return help;
+    }
+    return (
+      <>
+        {help ? `${help} ` : ""}
+        <span class="pm-acc-meta--error" role="alert">
+          {ta("unknownProviders", { ids: unknown.join(", ") })}
+        </span>
+      </>
+    );
+  };
   return (
     <>
       <SettingsRow
@@ -36,16 +49,18 @@ function PrefsEditor(props: { value: RoutingPrefs; onChange: (next: RoutingPrefs
       <SettingsToggleRow title={ta("requireCaps")} description={ta("requireCapsDesc")} checked={props.value.requireCapabilities} disabled={props.disabled} onChange={(v) => set({ requireCapabilities: v })} />
       <SettingsRow
         title={ta("onlyProviders")}
-        description={ta("onlyProvidersDesc")}
-        control={<input class="settings-input" aria-label={ta("onlyProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.only.join(", ")} onChange={(e) => set({ only: split(e.currentTarget.value) })} />}
+        description={listHelp(props.value.only, ta("onlyProvidersDesc"))}
+        control={<input class="settings-input" aria-label={ta("onlyProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.only.join(", ")} onChange={(e) => set({ only: providerIdList(e.currentTarget.value) })} />}
       />
       <SettingsRow
         title={ta("ignoreProviders")}
-        control={<input class="settings-input" aria-label={ta("ignoreProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.ignore.join(", ")} onChange={(e) => set({ ignore: split(e.currentTarget.value) })} />}
+        description={listHelp(props.value.ignore)}
+        control={<input class="settings-input" aria-label={ta("ignoreProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.ignore.join(", ")} onChange={(e) => set({ ignore: providerIdList(e.currentTarget.value) })} />}
       />
       <SettingsRow
         title={ta("orderProviders")}
-        control={<input class="settings-input" aria-label={ta("orderProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.order.join(", ")} onChange={(e) => set({ order: split(e.currentTarget.value) })} />}
+        description={listHelp(props.value.order)}
+        control={<input class="settings-input" aria-label={ta("orderProviders")} placeholder="groq, cerebras" spellcheck={false} disabled={props.disabled} value={props.value.order.join(", ")} onChange={(e) => set({ order: providerIdList(e.currentTarget.value) })} />}
       />
     </>
   );
@@ -127,7 +142,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
       return;
     }
     const v = d();
-    const models = split(v.models);
+    const models = splitList(v.models); // model ids keep their case
     // Checked here first: a new preset must not silently replace a saved one with the same slug, and a typo in the
     // temperature or token limit must not be dropped without a word.
     const problem = presetProblem({
@@ -215,7 +230,7 @@ function PresetEditor(props: { draft: PresetDraft; onClose: () => void }) {
         <PrefsEditor value={d().routing} disabled={busy()} onChange={(routing) => patch({ routing })} />
       </div>
       <div class="pm-acc-actions">
-        <button type="submit" class="btn primary" disabled={busy() || !d().slug.trim() || split(d().models).length === 0}>
+        <button type="submit" class="btn primary" disabled={busy() || !d().slug.trim() || splitList(d().models).length === 0}>
           {busy() ? ta("saving") : ta("save")}
         </button>
         <button type="button" class="btn" disabled={busy()} onClick={props.onClose}>

@@ -249,6 +249,13 @@ const S = {
     "The roles could not be saved. Reload the page and try again.",
     "Roller kaydedilemedi. Sayfayı yenileyip yeniden deneyin.",
   ],
+  errMemberUnavailable: [
+    "A chosen member cannot run here right now. Check its sign-in or model under Members, or pick another one.",
+    "Seçilen bir üye şu an burada çalışamıyor. Üyeler bölümünden girişini veya modelini denetleyin ya da başka bir üye seçin.",
+  ],
+  errInvalidModel: ["This is not a valid model name. Use provider/model.", "Bu geçerli bir model adı değil. sağlayıcı/model biçiminde yazın."],
+  errRootFolder: ["The whole disk cannot be used here. Choose a folder in it.", "Diskin tamamı burada kullanılamaz. İçinden bir klasör seçin."],
+  errAlreadyStarted: ["This run was already started.", "Bu çalıştırma zaten başlatılmış."],
   errPromptRequired: ["Write a task first.", "Önce bir görev yazın."],
   errUnknownSession: [
     "This council session is no longer known to the server. Start a new discussion.",

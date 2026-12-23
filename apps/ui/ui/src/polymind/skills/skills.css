@@ -99,6 +99,11 @@
   padding: var(--space-3) var(--space-4);
 }
 
+/* Names and commands from a plugin: right-to-left marks inside them cannot reorder the text around. */
+.pm-skills-isolate {
+  unicode-bidi: isolate;
+}
+
 .pm-skills-block {
   display: block;
   margin-top: var(--space-1);

@@ -1,5 +1,6 @@
 // POLYMIND: Settings > Skills & plugins. Import a plugin / skill / marketplace from a folder or git URL, installed plugins
 // (switch, remove, review their MCP servers), the catalog of bundled collections, and added marketplaces.
+import { visibleText } from "../common/visible-text.ts";
 import { createEffect, createMemo, createSignal, For, onSettled, Show } from "solid-js";
 import { InlineAlert } from "../../components/solid/inline-alert.tsx";
 import { Checkbox } from "../../components/solid/checkbox.tsx";
@@ -365,8 +366,12 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
     inFlight = true;
     setBusy(true);
     try {
-      const res = await mcpImport(props.plugin, [...picked()]);
-      const failures = res.errors.map((e) => `${e.name}: ${e.message}`).concat(res.servers.filter((s) => s.error).map((s) => `${s.name}: ${s.error}`));
+      const res = await mcpImport(
+        props.plugin,
+        [...picked()],
+        (servers() ?? []).filter((s) => picked().has(s.name) && s.transport === "stdio").map((s) => s.commandLine),
+      );
+      const failures = res.errors.map((e) => `${visibleText(e.name)}: ${e.message}`).concat(res.servers.filter((s) => s.error).map((s) => `${visibleText(s.name)}: ${s.error}`));
       const n = res.servers.length;
       say(failures.length > 0 ? "danger" : "success", failures.length > 0 ? failures.join("; ") : n === 1 ? tl("mcpResultOne") : tl("mcpResult", { n }));
       await load(true);
@@ -390,15 +395,15 @@ function McpReview(props: { plugin: string; onClose: () => void }) {
                 <label class="pm-skills-check">
                   <Checkbox checked={picked().has(s().name)} disabled={s().exists || s().problem !== null || busy()} onChange={(e) => toggle(s().name, e.currentTarget.checked)} />
                   <span>
-                    <strong>{s().name}</strong> <span class="pm-skills-badge">{s().transport}</span>
+                    <strong class="pm-skills-isolate">{visibleText(s().name)}</strong> <span class="pm-skills-badge">{s().transport}</span>
                     <Show when={s().exists}>
                       <span class="pm-skills-hint"> · {s().imported ? tl("mcpImported") : tl("mcpExists")}</span>
                     </Show>
                     <Show
                       when={s().problem === null}
-                      fallback={<span class="pm-skills-hint pm-skills-block">{s().problem?.includes("`url`") ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: s().problem ?? "" })}</span>}
+                      fallback={<span class="pm-skills-hint pm-skills-block">{s().problem?.includes("`url`") ? tl("mcpNeedsSetup") : tl("mcpProblem", { why: visibleText(s().problem ?? "") })}</span>}
                     >
-                      <span class="pm-skills-code pm-skills-block">{s().commandLine}</span>
+                      <span class="pm-skills-code pm-skills-block pm-skills-isolate">{visibleText(s().commandLine)}</span>
                     </Show>
                   </span>
                 </label>

@@ -156,8 +156,14 @@ function updateRun(runId: string, fn: (r: RunView) => RunView): boolean {
 
 function onGatewayEvent(event: { event: string; payload?: unknown }) {
   if (event.event === EVENT) {
-    const payload = event.payload as { runId?: string; kind?: string } | undefined;
+    const payload = event.payload as { runId?: string; kind?: string; projectPath?: string | null } | undefined;
     if (!payload?.runId) {
+      // Another window pinned a model or saved roles. Unsaved role edits in this window stay.
+      if (payload?.kind === "agentsChanged") {
+        void loadAgentsQuiet();
+      } else if (payload?.kind === "rolesChanged" && rolesLang && (!payload.projectPath || sameFolder(payload.projectPath, projectPath()))) {
+        void loadRoles(rolesLang, undefined, true).catch(() => undefined);
+      }
       return;
     }
     updateRun(payload.runId, (r) => reduceCouncilEvent(r, payload));
@@ -274,9 +280,12 @@ export function brokenAgentIds(): Set<string> {
 }
 
 let rolesGeneration = 0;
+/** Language of the last roles request, for a reload that no screen asked for. */
+let rolesLang: CouncilLang | null = null;
 
 async function loadRoles(uiLang: CouncilLang, path?: string, keepEditedDraft = false) {
   const generation = (rolesGeneration += 1);
+  rolesLang = uiLang;
   // `path` is passed by chooseProject: a signal just written still reads the old value until the batch flushes
   const asked = path ?? projectPath();
   const before = roles();

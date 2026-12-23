@@ -2,7 +2,7 @@
 import { createSignal, onSettled } from "solid-js";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
-import { serverCodeText } from "../common/server-errors.ts";
+import { localizeServerError, serverCodeText } from "../common/server-errors.ts";
 import { ps } from "./i18n.ts";
 
 export const STUDIO_METHODS = ["polymind.studio.capabilities", "polymind.mcp.list"] as const;
@@ -75,12 +75,12 @@ export function errorMessage(error: unknown): string {
     return coded;
   }
   if (error instanceof Error) {
-    return error.message;
+    return localizeServerError(error.message);
   }
   if (error && typeof error === "object" && "message" in error) {
-    return String((error as { message: unknown }).message);
+    return localizeServerError(String((error as { message: unknown }).message));
   }
-  return String(error);
+  return localizeServerError(String(error));
 }
 
 export function formatBytes(bytes: number): string {

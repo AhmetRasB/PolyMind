@@ -317,11 +317,27 @@ function schedule() {
   if (delay === null) {
     return;
   }
-  timer = setTimeout(() => {
-    if (latest?.autoCheck !== false) {
-      void checkNow(true);
-    }
-  }, delay);
+  timer = setTimeout(() => void autoCheckNow(), delay);
+}
+
+/**
+ * The automatic check. The switch may have been turned off in another window, so the server is asked first: a check
+ * that the user switched off must not go out from a window that still shows it on.
+ */
+async function autoCheckNow(): Promise<void> {
+  await refreshStatus();
+  if (latest?.autoCheck === false) {
+    schedule();
+    return;
+  }
+  await checkNow(true);
+}
+
+/** Back in front: another window may have skipped, snoozed or switched something meanwhile. */
+function onVisible() {
+  if (document.visibilityState === "visible" && lastClient) {
+    void refreshStatus().then(schedule);
+  }
 }
 
 /** Starts the watcher once: status when the gateway connects, a silent check 15 s later and then every 6 h. */
@@ -353,7 +369,7 @@ export function startUpdateWatcher(application: ApplicationContext): void {
       const p = ev.payload;
       const prev = latest;
       if (!prev || !p.phase) {
-        void refreshStatus();
+        void refreshStatus().then(schedule);
         return;
       }
       const next: UpdateState = {
@@ -370,6 +386,9 @@ export function startUpdateWatcher(application: ApplicationContext): void {
       }
     });
   }
+  if (!started && typeof document !== "undefined") {
+    document.addEventListener("visibilitychange", onVisible);
+  }
   started = true;
   application.gateway.subscribe(onSnapshot);
   onSnapshot();
@@ -379,6 +398,9 @@ export function startUpdateWatcher(application: ApplicationContext): void {
 export function resetUpdateStoreForTests(): void {
   clearTimeout(timer);
   clearInterval(pollTimer);
+  if (typeof document !== "undefined") {
+    document.removeEventListener("visibilitychange", onVisible);
+  }
   put(null);
   setBusyNow(null);
   setCallError(null);

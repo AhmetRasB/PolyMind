@@ -1,5 +1,6 @@
 // POLYMIND: pure helpers of the Code view (no DOM, no gateway): paths, language labels, fuzzy file search, unified-diff
 // parsing and hunk apply / revert, quoting a selection for the agent. Unit tests live in logic.test.ts.
+import { foldSearchText } from "../../lib/search-fold.ts";
 
 // ----------------------------------------------------------------------------------------------- paths
 
@@ -246,11 +247,11 @@ export function folderStatuses(files: readonly { path: string; status: string }[
 
 /** Subsequence score of `query` in `path` (higher = better, null = no match). Favors file-name hits and runs. */
 export function fuzzyScore(query: string, path: string): number | null {
-  const q = query.toLowerCase().replace(/\s+/g, "");
+  const q = foldSearchText(query).replace(/\s+/g, "");
   if (!q) {
     return 0;
   }
-  const p = path.toLowerCase();
+  const p = foldSearchText(path);
   const nameStart = p.lastIndexOf("/") + 1;
   let score = 0;
   let pi = 0;

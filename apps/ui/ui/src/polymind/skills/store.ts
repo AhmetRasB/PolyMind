@@ -126,6 +126,8 @@ const ERROR_TEXT: Record<SkillErrorCode, SkillStringKey> = {
   only_https: "impOnlyHttps",
   no_content: "errNoContent",
   busy: "errBusy",
+  name_taken: "errNameTaken",
+  name_too_long: "errNameTooLong",
 };
 
 /** A failed call in the UI language: known reasons get a plain sentence, anything else keeps the server's text. */
@@ -184,9 +186,11 @@ export const setSkillEnabled = (key: string, enabled: boolean) => call(METHOD.se
 export const addMarketplace = (source: { path: string } | { url: string }) => call<InstallResult>(METHOD.marketAdd, source);
 export const removeMarketplace = (id: string) => call(METHOD.marketRemove, { id });
 export const mcpPreview = (plugin: string) => call<{ servers: McpServerPreview[] }>(METHOD.mcpPreview, { plugin });
-export const mcpImport = (plugin: string, names: string[]) =>
+/** `confirmedCommands`: the command lines the user saw. The server refuses when the plugin's file changed meanwhile. */
+export const mcpImport = (plugin: string, names: string[], confirmedCommands: string[]) =>
   call<{ servers: { name: string; state: string; error?: string | null; toolCount: number }[]; errors: { name: string; message: string }[] }>(METHOD.mcpImport, {
     plugin,
     names,
     confirmed: true,
+    confirmedCommands,
   });

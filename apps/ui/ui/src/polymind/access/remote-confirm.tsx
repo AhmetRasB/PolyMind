@@ -6,17 +6,16 @@
 import { createEffect, createMemo, createSignal, Errored, For, onSettled, Show } from "solid-js";
 import { useOptionalApplication } from "../../lib/reactive/context.ts";
 import { showToast } from "../../lib/toast.ts";
-import { errorText } from "./rpc.ts";
 import {
   type Confirmation,
   CONFIRMATION_TIMEOUT_MS,
+  confirmationGone,
   confirmationText,
   countdownText,
   dialogConfirmation,
   liveConfirmations,
   msLeft,
   remainingShare,
-  remoteErrorCode,
 } from "./remote-logic.ts";
 import {
   acquireClock,
@@ -57,8 +56,7 @@ function ConfirmationDialog(props: { c: Confirmation; index: number; total: numb
       await answerConfirmation(c().approvalId, confirm);
       showToast({ message: confirm ? rs("cfAllowed") : rs("cfDeclined"), severity: confirm ? "success" : "info" });
     } catch (e) {
-      const code = remoteErrorCode(e);
-      if (code === "REMOTE_BAD_REQUEST" || code === "INVALID_REQUEST" || /not found|no longer|unknown/i.test(errorText(e))) {
+      if (confirmationGone(e)) {
         showToast({ message: rs("cfGone"), severity: "warning" });
       } else {
         setError(rs("cfFailed", { error: remoteErrorText(e) }));

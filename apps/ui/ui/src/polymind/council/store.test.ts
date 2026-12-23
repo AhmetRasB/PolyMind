@@ -400,6 +400,33 @@ describe("council store", () => {
     expect(S.prompt()).toBe("x");
   });
 
+  it("reads roles and agents again when another window changed them, and keeps unsaved role edits", async () => {
+    const S = await freshStore();
+    let emit: (e: { event: string; payload?: unknown }) => void = () => undefined;
+    const client = fakeClient();
+    const { app } = fakeApp(client);
+    (app.gateway as unknown as { subscribeEvents: unknown }).subscribeEvents = (fn: typeof emit) => {
+      emit = fn;
+      return () => undefined;
+    };
+    await S.bootstrap(app, "en");
+    flush();
+    const rolesBefore = calls(client, "polymind.council.roles.get").length;
+    const agentsBefore = calls(client, "polymind.council.agents").length;
+    emit({ event: "polymind.council.event", payload: { kind: "agentsChanged", agentId: "a" } });
+    emit({ event: "polymind.council.event", payload: { kind: "rolesChanged", projectPath: "/another/folder" } });
+    expect(calls(client, "polymind.council.agents")).toHaveLength(agentsBefore + 1);
+    expect(calls(client, "polymind.council.roles.get")).toHaveLength(rolesBefore);
+    const edited = { ...S.rolesDraft()!, activeSteps: ["analyst"] } as never;
+    S.setRolesDraft(edited);
+    flush();
+    emit({ event: "polymind.council.event", payload: { kind: "rolesChanged", projectPath: null } });
+    expect(calls(client, "polymind.council.roles.get")).toHaveLength(rolesBefore + 1);
+    await new Promise((r) => setTimeout(r, 0));
+    flush();
+    expect(S.rolesDraft()).toEqual(edited);
+  });
+
   it("a finished run clears the busy banner and gets its question back", async () => {
     const S = await freshStore();
     let emit: (e: { event: string; payload?: unknown }) => void = () => undefined;

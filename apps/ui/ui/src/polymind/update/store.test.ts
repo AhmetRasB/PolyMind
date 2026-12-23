@@ -64,6 +64,18 @@ describe("update store", () => {
     expect(checks()).toBe(2);
   });
 
+  it("asks for the switch before an automatic check: it may be off since, in another window", async () => {
+    vi.useFakeTimers();
+    let autoCheck = true;
+    const { app, client } = fakeApp(() => Promise.resolve({ ...base, autoCheck }));
+    startUpdateWatcher(app);
+    await vi.advanceTimersByTimeAsync(0);
+    autoCheck = false;
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(client.request.mock.calls.filter(([m]) => m === "polymind.update.check")).toHaveLength(0);
+    expect(updateState()?.autoCheck).toBe(false);
+  });
+
   it("keeps the install request open for the whole download (no 60 s reply limit)", async () => {
     const { app, client } = fakeApp((method) =>
       Promise.resolve(method === "polymind.update.install" ? { ...base, phase: "failed", error: { code: "network", detail: "x" } } : base),

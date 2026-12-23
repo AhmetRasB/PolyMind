@@ -1,5 +1,5 @@
 // POLYMIND: Studio > Library. Knowledge collections, memory, per-chat library switch, search tester.
-import { createEffect, createSignal, For, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, Show } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { Icon } from "../../components/solid/icon.tsx";
 import {
@@ -100,6 +100,21 @@ export function LibraryPanel(props: { gateway: StudioGateway }) {
       }
     },
   );
+  // The server sends no event when a collection or memory changes in another window: read again when this one is back
+  // in front.
+  const onVisible = () => {
+    if (document.visibilityState !== "visible" || !gw.connected()) {
+      return;
+    }
+    const id = open();
+    void reload();
+    void loadSessions();
+    if (id) {
+      void loadDocs(id);
+    }
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  onCleanup(() => document.removeEventListener("visibilitychange", onVisible));
   gw.onEvent((event, payload) => {
     if (event !== "polymind.knowledge.ingest") {
       return;

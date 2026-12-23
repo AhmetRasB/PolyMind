@@ -401,3 +401,11 @@ describe("terminal tab names after a reload (S2-58)", () => {
     expect(restoreTerminalTitles([{ id: "a", shell: "zsh" }], null)).toEqual({ list: [{ id: "a", title: "zsh 1" }], counter: 1 });
   });
 });
+
+describe("fuzzy find with Turkish letters", () => {
+  it("finds a file whichever i was typed", () => {
+    expect(fuzzyFilter("istanbul", ["notlar/İstanbul.md"])).toHaveLength(1);
+    expect(fuzzyFilter("İNDEX", ["src/index.ts"])).toHaveLength(1);
+    expect(fuzzyFilter("ısı", ["ISI.txt"])).toHaveLength(1);
+  });
+});

@@ -37,6 +37,15 @@ export function friendlyRunError(raw: string, model?: string, kind?: string): st
   if (kind === "payment_required" || needsPayment(lower)) {
     return model ? ct("err.notFreeNamed", { model }) : ct("err.notFree");
   }
+  const preset = /preset '([^']{1,80})' not found/iu.exec(text);
+  if (preset) {
+    return ct("err.presetGone", { name: preset[1] ?? "" });
+  }
+  // "Skipped 1 model(s) (unknown provider: 1)": there is nothing to add a key for (a deleted endpoint, a typo). Newer
+  // servers say so in words; older ones still end with "Add an API key".
+  if (/provider is not set up in polymind/u.test(lower) || /skipped \d+ model\(s\) \(unknown provider: \d+\)/u.test(lower)) {
+    return model ? ct("err.providerGoneNamed", { model }) : ct("err.providerGone");
+  }
   const attempts = attemptCount(lower);
   // When real calls were made, the skipped models (no key, cooling down) are not why the run failed: the answer must
   // come from the call errors, not from "no key is added".

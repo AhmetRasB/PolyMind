@@ -1,5 +1,6 @@
 // POLYMIND: Remote access. Pure logic for the Access card, the Devices additions and the desktop confirmation dialog.
 // Shapes follow docs/REMOTE_CONTRACTS.md section 3 (camelCase, times in Unix milliseconds).
+import { foldSearchText } from "../../lib/search-fold.ts";
 import { nameProblem, type NameProblem } from "../../lib/name-rule.ts";
 
 export type RemoteScope = "read" | "chat" | "approve" | "full";
@@ -145,6 +146,19 @@ export function remainingShare(deadlineMs: number, nowMs: number, totalMs: numbe
   return Math.min(1, Math.max(0, (deadlineMs - nowMs) / totalMs));
 }
 
+/**
+ * An answer to a phone's request that came too late: another window answered it, or it ended. The request is over, so
+ * the dialog says that instead of a general failure.
+ */
+export function confirmationGone(error: unknown): boolean {
+  const code = remoteErrorCode(error);
+  if (code === "REMOTE_CONFIRMATION_NOT_FOUND" || code === "REMOTE_BAD_REQUEST" || code === "INVALID_REQUEST") {
+    return true;
+  }
+  const message = (error as { message?: unknown } | null)?.message;
+  return typeof message === "string" && /not found|no longer|unknown/i.test(message);
+}
+
 /** The stable error code of a failed remote call (`error.details.code`), falling back to the transport code. */
 export function remoteErrorCode(error: unknown): string {
   if (typeof error === "object" && error !== null) {
@@ -208,7 +222,7 @@ export function distinctDeviceNames(devices: readonly Pick<RemoteDevice, "id" | 
   const out = new Map<string, string>();
   const byName = new Map<string, Pick<RemoteDevice, "id" | "name" | "createdMs">[]>();
   for (const d of devices) {
-    const key = d.name.trim().toLowerCase();
+    const key = foldSearchText(d.name);
     byName.set(key, [...(byName.get(key) ?? []), d]);
   }
   for (const group of byName.values()) {

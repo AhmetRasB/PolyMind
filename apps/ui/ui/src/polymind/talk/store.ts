@@ -8,7 +8,7 @@ import { gatewayTransportErrorCode } from "@openclaw/gateway-client/browser";
 import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
 import { formatUiError } from "../../lib/format-error.ts";
-import { localizeErrorValue, localizeServerError } from "../common/server-errors.ts";
+import { localizeErrorValue, localizeServerError, serverDetailCode } from "../common/server-errors.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
 import { CaptureError, startCapture, type Capture } from "./capture.ts";
@@ -29,7 +29,7 @@ import {
   type TalkPhase,
   type Turn,
 } from "./logic.ts";
-import { tt } from "./strings.ts";
+import { tt, type TalkStringKey } from "./strings.ts";
 import { getLocale } from "../../lib/reactive/i18n.ts";
 
 export const METHOD = {
@@ -169,7 +169,30 @@ export function errorText(e: unknown): string {
   if (gatewayTransportErrorCode(e)) {
     return localizeErrorValue(e);
   }
+  const known = CODE_KEY[serverDetailCode(e) ?? ""];
+  if (known) {
+    return tt(known);
+  }
   return localizeServerError(formatUiError(e) || String(e));
+}
+
+/** The server's voice refusals by their stable `details.code` (feat_talk.rs). */
+const CODE_KEY: Record<string, TalkStringKey> = {
+  MODEL_NOT_USABLE: "errModelNotUsable",
+  NOTHING_TO_SAY: "errNothingToSay",
+  NO_STT_MODEL: "noStt",
+  NO_TTS_MODEL: "errNoTts",
+  NO_TTS_MODEL_FOR_LANGUAGE: "errNoTtsLanguage",
+  BROWSER_VOICE_SELECTED: "errBrowserVoice",
+  MEDIA_UNAVAILABLE: "errMediaUnavailable",
+  RECORDING_TOO_LONG: "errTooLong",
+};
+
+/** The transcription ran and heard no words: silence, not a failure. */
+function heardNothing(e: unknown): boolean {
+  const code = serverDetailCode(e) ?? "";
+  const message = e instanceof Error ? e.message : "";
+  return /^no_speech$/i.test(code) || /\bno speech was (?:found|heard)\b/i.test(message);
 }
 
 function say(tone: Notice["tone"], text: string) {
@@ -449,16 +472,18 @@ async function answerTurn(me: Run, blob: Blob, mime: string, signal: AbortSignal
   }
   setPhase("transcribing");
   setLevel(0);
-  let heard: { text: string };
+  let heard: { text: string } | null = null;
   try {
     heard = await call<{ text: string }>(METHOD.transcribe, { audioBase64: await blobToBase64(blob), mimeType: mime, language: s.language === "auto" ? undefined : s.language, uiLanguage: getLocale() }, signal);
   } catch (e) {
-    if (!(signal.aborted || isAbort(e))) {
+    if (!(signal.aborted || isAbort(e)) && !heardNothing(e)) {
       fail(e, "heardFailed");
       setPhase("error");
       return "stop";
     }
-    throw e;
+    if (signal.aborted || isAbort(e)) {
+      throw e;
+    }
   }
   if (signal.aborted) {
     throw new DOMException("interrupted", "AbortError");

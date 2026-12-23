@@ -88,6 +88,9 @@ describe("errors", () => {
     expect(councilErrorText(coded("bilinmeyen çalıştırma", "COUNCIL_UNKNOWN_RUN"))).toBe(councilErrorText(coded("unknown run", "COUNCIL_UNKNOWN_RUN")));
     expect(councilErrorText(coded("no plan: run a discussion first", "COUNCIL_NO_PLAN"))).not.toMatch(/^no plan/u);
     expect(councilErrorText(coded("unknown council session", "COUNCIL_UNKNOWN_SESSION"))).not.toMatch(/^unknown council/u);
+    for (const code of ["COUNCIL_MEMBER_UNAVAILABLE", "COUNCIL_ROLES_UNAVAILABLE", "COUNCIL_INVALID_MODEL", "COUNCIL_RUN_ID_USED", "COUNCIL_PROJECT_IS_ROOT", "COUNCIL_FOLDER_IS_ROOT"]) {
+      expect(councilErrorText(coded("raw server text", code)), code).not.toContain("raw server text");
+    }
     expect(councilErrorKey(coded("x", "COUNCIL_SOMETHING_NEW"))).toBeNull();
     expect(councilErrorText(new Error("something else"))).toContain("something else");
   });

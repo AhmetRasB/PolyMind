@@ -99,7 +99,7 @@ export function catalogMatches(e: Searchable, query: string): boolean {
 
 /** Server error codes of `polymind.skills.*` the page says in the UI language. */
 const ERROR_CODES = ["folder_not_found", "not_marketplace", "git_missing", "git_failed", "git_timeout", "only_https"] as const;
-export type SkillErrorCode = (typeof ERROR_CODES)[number] | "no_content" | "busy";
+export type SkillErrorCode = (typeof ERROR_CODES)[number] | "no_content" | "busy" | "name_taken" | "name_too_long";
 
 /** The translatable reason of a failed call: a stable `details.code`, or a known engine message. */
 export function skillErrorCode(e: unknown): SkillErrorCode | null {
@@ -110,6 +110,12 @@ export function skillErrorCode(e: unknown): SkillErrorCode | null {
   const message = e instanceof Error ? e.message : String((e as { message?: unknown } | null)?.message ?? "");
   if (/no skills \(SKILL\.md\), commands or MCP servers/.test(message)) {
     return "no_content";
+  }
+  if (code === "NAME_TAKEN" || /already installed from another source|a plugin named .* is already installed/i.test(message)) {
+    return "name_taken";
+  }
+  if (/file name too long|os error (?:63|36)\b/i.test(message)) {
+    return "name_too_long";
   }
   if (/No such file or directory|os error 2\b/.test(message)) {
     return "busy";

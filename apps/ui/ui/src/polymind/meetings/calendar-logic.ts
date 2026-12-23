@@ -1,4 +1,5 @@
 // POLYMIND: pure helpers of the calendar panel (no gateway, no DOM) so they can be unit tested.
+import { getLocale } from "../../lib/reactive/i18n.ts";
 
 export type Provider = "meet" | "teams" | "zoom";
 export type CalPerson = { name?: string | null; email?: string | null; status?: string | null };
@@ -113,7 +114,7 @@ export function groupEvents(events: CalEvent[], nowMs: number): EventGroup[] {
   const buckets: Record<GroupKey, CalEvent[]> = { now: [], today: [], tomorrow: [], week: [], later: [] };
   const sorted = [...events]
     .filter((e) => Number.isFinite(e.startMs))
-    .sort((a, b) => startOf(a) - startOf(b) || (a.title ?? "").localeCompare(b.title ?? ""));
+    .sort((a, b) => startOf(a) - startOf(b) || (a.title ?? "").localeCompare(b.title ?? "", getLocale()));
   for (const e of sorted) {
     const start = startOf(e);
     if (endOf(e) <= nowMs) {

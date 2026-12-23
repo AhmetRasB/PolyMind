@@ -101,3 +101,17 @@ describe("Auto opt-in hint (S1-61)", () => {
     expect(friendlyRunError('model not found: no usable model matches tags ["chat"].')).not.toMatch(/Routing/);
   });
 });
+
+describe("a target that is gone", () => {
+  it("names a deleted preset", () => {
+    expect(friendlyRunError("Model error: model not found: preset 'fast-ones' not found")).toMatch(/fast-ones.*no longer exists/);
+  });
+  it("does not ask for a key when the provider itself is unknown", () => {
+    const old = "Model error: auth: all 0 attempt(s) failed. Skipped 1 model(s) (unknown provider: 1). Add an API key for one of these providers in Settings.";
+    const now = "model not found: all 0 attempt(s) failed. Skipped 1 model(s) (unknown provider: 1). That provider is not set up in Polymind; pick another model.";
+    for (const raw of [old, now]) {
+      expect(friendlyRunError(raw)).toMatch(/not set up in Polymind/);
+      expect(friendlyRunError(raw)).not.toMatch(/No key/);
+    }
+  });
+});

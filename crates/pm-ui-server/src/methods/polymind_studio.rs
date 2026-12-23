@@ -133,7 +133,7 @@ fn capabilities(ctx: &UiCtx) -> Value {
 
 // ================================================================== MCP
 
-use pm_mcp::{escape_hidden as visible, has_mask, is_hidden_char, is_secret_name, mask_args, mask_command, mask_text, mask_url, MASK};
+use pm_mcp::{escape_hidden as visible, has_mask, is_hidden_char, is_placeholder, is_secret_name, mask_args, mask_command, mask_setting, mask_url, MASK};
 
 fn quote_arg(a: &str) -> String {
     if !a.is_empty() && a.chars().all(|c| c.is_ascii_alphanumeric() || "-_./:@=+,%\\~".contains(c)) {
@@ -218,7 +218,11 @@ pub(super) fn catalog_id_of(c: &McpServerConfig) -> Option<&str> {
 
 /// The editable parts of a transport: command and args, or address; env / header lines with secrets masked.
 fn edit_view(t: &McpTransport) -> Value {
-    let env = env_view(t, &[]);
+    let mut env = env_view(t, &[]);
+    // here the mask stands for the whole value: it is what comes back when the value is kept
+    for l in env.iter_mut().filter(|l| l["masked"] == true) {
+        l["value"] = json!(MASK);
+    }
     match t {
         McpTransport::Stdio { command, args, .. } => json!({ "command": mask_command(command), "args": mask_args(command, args), "env": env }),
         McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => json!({ "url": mask_url(url), "headers": env }),
@@ -248,14 +252,23 @@ fn demo_refuses_start() -> Result<(), RpcError> {
     Ok(())
 }
 
+// Every method that changes the saved servers holds `config_lock` from reading a server to saving it, as `config.patch`
+// and `config.set` do: otherwise one of two changes made at the same time is lost, or a deleted server comes back. The
+// lock is not held while a server starts.
+
 async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("`enabled` is required"))?;
     if enabled {
         demo_refuses_start()?;
     }
-    let mcp = ctx.deps.mcp.clone();
-    mcp.set_enabled(name, enabled).await?;
+    {
+        let _g = ctx.config_lock.lock().await;
+        ctx.deps.mcp.switch_now(name, enabled).await?;
+    }
+    if enabled {
+        return Ok(json!({ "server": server_json(&ctx.deps.mcp.settled(name).await?) }));
+    }
     Ok(json!({ "server": server_json(&status_of(ctx, name).await?) }))
 }
 
@@ -268,17 +281,21 @@ async fn mcp_restart(ctx: &UiCtx, p: &Value) -> RpcResult {
 
 async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
+    let _g = ctx.config_lock.lock().await;
     ctx.deps.mcp.delete(name).await?;
     Ok(json!({ "ok": true }))
 }
 
 async fn mcp_approve_changed(ctx: &UiCtx, p: &Value) -> RpcResult {
-    let st = ctx.deps.mcp.clone().approve_changed(need(p, "name")?).await?;
+    let name = need(p, "name")?;
+    let _g = ctx.config_lock.lock().await;
+    let st = ctx.deps.mcp.clone().approve_changed(name).await?;
     Ok(json!({ "server": server_json(&st) }))
 }
 
 async fn mcp_set_auto_approve(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
+    let _g = ctx.config_lock.lock().await;
     status_of(ctx, name).await?;
     // a list that is not all names is refused instead of read as a shorter one
     let list = p.get("tools").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("`tools` must be a list of tool names"))?;
@@ -391,6 +408,45 @@ fn review_stale(ctx: &UiCtx) -> RpcError {
     )
 }
 
+/// What a window was last shown for review: the real settings, kept in memory only. A line with a mask in it says too
+/// little to confirm what runs, so the confirmation is compared with these.
+type Reviewed = Vec<(String, McpTransport)>;
+/// The window, the server list it belongs to, and what was reviewed (an import, or the edit of one server).
+type ReviewKey = (Option<String>, usize, String);
+/// Newest last.
+static REVIEWS: Mutex<Vec<(ReviewKey, Reviewed)>> = Mutex::new(Vec::new());
+const REVIEWS_KEPT: usize = 64;
+const IMPORT_REVIEW: &str = "import";
+
+fn review_key(ctx: &UiCtx, what: &str) -> ReviewKey {
+    (crate::translate::request_connection(), Arc::as_ptr(&ctx.deps.mcp) as usize, what.to_string())
+}
+
+fn edit_review(name: &str) -> String {
+    format!("edit {name}")
+}
+
+fn keep_review(ctx: &UiCtx, what: &str, shown: Reviewed) {
+    let key = review_key(ctx, what);
+    let mut kept = REVIEWS.lock().unwrap_or_else(|p| p.into_inner());
+    kept.retain(|(k, _)| *k != key);
+    if kept.len() >= REVIEWS_KEPT {
+        kept.remove(0);
+    }
+    kept.push((key, shown));
+}
+
+/// Whether these settings are what this window reviewed. A caller that asked for no review passes when the line it
+/// confirms hides nothing: then the line is the real command.
+fn was_reviewed(ctx: &UiCtx, what: &str, name: &str, t: &McpTransport) -> bool {
+    let key = review_key(ctx, what);
+    let kept = REVIEWS.lock().unwrap_or_else(|p| p.into_inner());
+    match kept.iter().find(|(k, _)| *k == key).and_then(|(_, r)| r.iter().find(|(n, _)| n == name)) {
+        Some((_, shown)) => shown == t,
+        None => !matches!(t, McpTransport::Stdio { .. }) || !has_mask(&transport_view(t).1),
+    }
+}
+
 fn plan_install(p: &Value) -> Result<InstallPlan, RpcError> {
     let id = need(p, "catalogId")?;
     let entry = catalog_entries().into_iter().find(|e| e.id == id).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {id}")))?;
@@ -404,7 +460,7 @@ fn plan_install(p: &Value) -> Result<InstallPlan, RpcError> {
     for (k, desc) in &entry.params {
         let pj = param_json(k, desc);
         let v = given.get(k).cloned().unwrap_or_default();
-        if has_mask(&v) {
+        if is_placeholder(&v) {
             return Err(value_needed(k));
         }
         if v.is_empty() && !pj["optional"].as_bool().unwrap_or(false) {
@@ -442,7 +498,8 @@ fn resolve_transport(t: &McpTransport, params: &BTreeMap<String, String>) -> Mcp
 }
 
 /// Environment / header lines for display: secrets masked (a value is masked if its key looks secret, it came from a
-/// secret parameter, or there is a secret inside, such as an address with a password).
+/// secret parameter, or there is a secret inside, such as an address with a password). One that could run something is
+/// shown around its secret parts (`mask_setting`).
 fn env_view(t: &McpTransport, secret_values: &[String]) -> Vec<Value> {
     let (map, label) = match t {
         McpTransport::Stdio { env, .. } => (env, "env"),
@@ -450,8 +507,9 @@ fn env_view(t: &McpTransport, secret_values: &[String]) -> Vec<Value> {
     };
     map.iter()
         .map(|(k, v)| {
-            let masked = is_secret_name(k) || secret_values.iter().any(|s| !s.is_empty() && v.contains(s.as_str())) || mask_text(v) != *v;
-            json!({ "kind": label, "key": k, "value": if masked { MASK.to_string() } else { v.clone() }, "masked": masked })
+            let given = secret_values.iter().any(|s| !s.is_empty() && v.contains(s.as_str()));
+            let shown = if given { MASK.to_string() } else { mask_setting(k, v) };
+            json!({ "kind": label, "key": k, "masked": given || shown != *v || is_secret_name(k), "value": shown })
         })
         .collect()
 }
@@ -513,12 +571,12 @@ async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
         return Err(review_stale(ctx));
     }
     // Demo servers never start programs or connect anywhere: the server is saved switched off (same as `mcp.import`).
-    if demo_no_spawn() {
-        let cfg = demo_install_config(&plan);
-        let st = ctx.deps.mcp.clone().save(cfg).await?;
-        return Ok(json!({ "server": server_json(&st) }));
-    }
-    let st = ctx.deps.mcp.clone().install_from_catalog(&plan.entry.id, plan.params.clone()).await?;
+    let cfg = if demo_no_spawn() { demo_install_config(&plan) } else { pm_mcp::McpManager::catalog_config(&plan.entry.id, &plan.params)? };
+    let name = {
+        let _g = ctx.config_lock.lock().await;
+        ctx.deps.mcp.save_now(cfg).await?
+    };
+    let st = ctx.deps.mcp.settled(&name).await?;
     Ok(json!({ "server": server_json(&st) }))
 }
 
@@ -559,13 +617,17 @@ fn import_entry(cfg: &McpServerConfig, existing: &HashSet<String>) -> Value {
 async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     let json_text = p.get("json").and_then(Value::as_str).ok_or_else(|| RpcError::invalid("`json` is required"))?;
     let existing: HashSet<String> = ctx.deps.mcp.list().await.into_iter().map(|s| s.config.name).collect();
-    let (mut servers, mut invalid) = (vec![], vec![]);
+    let (mut servers, mut invalid, mut shown) = (vec![], vec![], vec![]);
     for (name, r) in pm_mcp::parse_import_each(json_text)? {
         match r {
-            Ok(c) => servers.push(import_entry(&c, &existing)),
+            Ok(c) => {
+                servers.push(import_entry(&c, &existing));
+                shown.push((c.name, c.transport));
+            }
             Err(why) => invalid.push((name, why)),
         }
     }
+    keep_review(ctx, IMPORT_REVIEW, shown);
     if servers.is_empty() {
         if let Some((_, why)) = invalid.first() {
             return Err(bad_server_error(ctx, why));
@@ -590,6 +652,7 @@ pub(super) fn bad_server_text(why: &pm_mcp::BadServer, tr: bool) -> String {
         NoCommandOrUrl(n) => format!("'{n}' sunucusu: `command` ya da `url` gerekli"),
         LongName(n) => format!("'{n}…' sunucusunun adı çok uzun (en çok {} karakter)", pm_mcp::SERVER_NAME_MAX),
         DuplicateName(n) => format!("'{n}' adında bir araç sunucusu zaten var"),
+        LongAddress(n) => format!("'{n}' sunucusu: adres çok uzun (en çok {} karakter)", pm_mcp::ADDRESS_MAX),
         BadAddress(n) => format!("'{n}' sunucusu: adres https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli"),
         MaskedValue(n) => format!("'{n}' sunucusu: bir değer gizli ({MASK}); gerçek değeri girin"),
     }
@@ -623,7 +686,8 @@ fn keep_masked(new: BTreeMap<String, String>, old: &BTreeMap<String, String>, wh
     new.into_iter()
         .map(|(k, v)| match old.get(&k) {
             Some(kept) if v == MASK => Ok((k, kept.clone())),
-            _ if has_mask(&v) => Err(value_needed(&format!("the value of {what} {k}"))),
+            Some(kept) if *kept == v => Ok((k, v)),
+            _ if is_placeholder(&v) => Err(value_needed(&format!("the value of {what} {k}"))),
             _ => Ok((k, v)),
         })
         .collect()
@@ -664,11 +728,19 @@ fn stored_param(k: &str, template: &McpTransport, current: &McpTransport) -> Opt
     }
 }
 
-/// The server `name` as it will be after the edit in `p`, plus the values of the secret catalog parameters (masked in
-/// the preview). Command servers take `command`, `args`, `env`; HTTP and SSE servers `url`, `headers`; a server from
+/// What an edit makes of a server.
+struct UpdatePlan {
+    cfg: McpServerConfig,
+    /// The same settings with the secret catalog parameters masked (used to display).
+    shown: McpTransport,
+    /// The values of those parameters.
+    secrets: Vec<String>,
+}
+
+/// The server `st` as it will be after the edit in `p`. Command servers take `command`, `args`, `env`; HTTP and SSE servers `url`, `headers`; a server from
 /// the catalog may instead take the catalog's `params` again. Name, switch, catalog id and timeout are kept; when the
 /// edit changes what runs, no tool is auto-approved any more (`mcp_update`).
-fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<String>), RpcError> {
+fn plan_update(ctx: &UiCtx, st: &McpServerStatus, p: &Value) -> Result<UpdatePlan, RpcError> {
     let old = &st.config;
     let mut cfg = old.clone();
     if p.get("params").is_some_and(|v| !v.is_null()) {
@@ -688,7 +760,8 @@ fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<
         let plan = plan_install(&q)?;
         let secrets = plan.entry.params.iter().filter(|(k, d)| param_json(k, d)["secret"].as_bool().unwrap_or(false)).filter_map(|(k, _)| plan.params.get(k).cloned()).collect();
         cfg.transport = resolve_transport(&plan.entry.transport, &plan.params);
-        return Ok((cfg, secrets));
+        let shown = resolve_transport(&plan.entry.transport, &plan.shown);
+        return Ok(UpdatePlan { cfg, shown, secrets });
     }
     cfg.transport = match &old.transport {
         McpTransport::Stdio { command, args, env } => {
@@ -697,7 +770,7 @@ fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<
                 None => command.clone(),
             };
             if new_command.trim().is_empty() {
-                return Err(RpcError::invalid("the command must not be empty"));
+                return Err(refusal(ctx, "server_no_command", "the command must not be empty".into(), "Komut boş olamaz.".into()));
             }
             let args = if p.get("args").is_some_and(|v| !v.is_null()) {
                 let a = p["args"].as_array().ok_or_else(|| RpcError::invalid("`args` must be a list of strings"))?;
@@ -718,8 +791,9 @@ fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<
                 Some(u) => keep_masked_text(u, url, mask_url, "address")?,
                 None => url.clone(),
             };
-            if !(new_url.starts_with("https://") || new_url.starts_with("http://")) {
-                return Err(RpcError::invalid("the address must start with https:// or http://"));
+            // (one saved by an older version stays as long as it is not changed)
+            if new_url != *url {
+                pm_mcp::check_address(&visible(&old.name), &new_url).map_err(|why| bad_server_error(ctx, &why))?;
             }
             let headers = match str_map(p, "headers")? {
                 Some(h) => keep_masked(h, headers, "header")?,
@@ -731,17 +805,19 @@ fn plan_update(st: &McpServerStatus, p: &Value) -> Result<(McpServerConfig, Vec<
             }
         }
     };
-    Ok((cfg, vec![]))
+    let shown = cfg.transport.clone();
+    Ok(UpdatePlan { cfg, shown, secrets: vec![] })
 }
 
-fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig, secrets: &[String]) -> Value {
-    let (kind, line, url, _, _) = transport_view(&hide_secrets(&cfg.transport, secrets));
+fn update_preview_value(st: &McpServerStatus, plan: &UpdatePlan) -> Value {
+    let cfg = &plan.cfg;
+    let (kind, line, url, _, _) = transport_view(&plan.shown);
     json!({
         "name": cfg.name,
         "transport": kind,
         "commandLine": line,
         "url": url,
-        "env": env_view(&cfg.transport, secrets),
+        "env": env_view(&cfg.transport, &plan.secrets),
         "commandAvailable": match &cfg.transport { McpTransport::Stdio { command, .. } => Some(on_path(command)), _ => None },
         "changed": cfg.transport != st.config.transport,
         // approvals were given to the old program or address: the edited server starts without them
@@ -751,36 +827,27 @@ fn update_preview_value(st: &McpServerStatus, cfg: &McpServerConfig, secrets: &[
     })
 }
 
-/// `t` with each of these values replaced by the mask in what is shown as its command line or address (a catalog secret
-/// that ends up there).
-fn hide_secrets(t: &McpTransport, secrets: &[String]) -> McpTransport {
-    let hide = |v: &mut String| *v = secrets.iter().filter(|s| !s.is_empty()).fold(std::mem::take(v), |v, s| v.replace(s.as_str(), MASK));
-    let mut t = t.clone();
-    match &mut t {
-        McpTransport::Stdio { command, args, .. } => std::iter::once(command).chain(args).for_each(hide),
-        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => hide(url),
-    }
-    t
-}
-
 /// `polymind.mcp.updatePreview {name, ...}`: what an edit would run, without saving anything.
 async fn mcp_update_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     let st = status_of(ctx, need(p, "name")?).await?;
-    let (cfg, secrets) = plan_update(&st, p)?;
-    Ok(update_preview_value(&st, &cfg, &secrets))
+    let plan = plan_update(ctx, &st, p)?;
+    keep_review(ctx, &edit_review(&plan.cfg.name), vec![(plan.cfg.name.clone(), plan.cfg.transport.clone())]);
+    Ok(update_preview_value(&st, &plan))
 }
 
 /// `polymind.mcp.update {name, confirmed: true, confirmedCommand, ...}`: save the edit (the same fields as the
 /// preview). The caller echoes the preview's `commandLine`, so nothing runs that the user did not see. A server that
 /// is switched on starts again with the new settings; a switched-off one stays off.
 async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let guard = ctx.config_lock.lock().await;
     let st = status_of(ctx, need(p, "name")?).await?;
-    let (mut cfg, secrets) = plan_update(&st, p)?;
+    let plan = plan_update(ctx, &st, p)?;
     if p_bool(p, "confirmed") != Some(true) {
         return Err(RpcError::invalid("the change must be confirmed (`confirmed: true`)"));
     }
-    let preview = update_preview_value(&st, &cfg, &secrets);
-    if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() {
+    let preview = update_preview_value(&st, &plan);
+    let mut cfg = plan.cfg;
+    if p_str(p, "confirmedCommand") != preview["commandLine"].as_str() || !was_reviewed(ctx, &edit_review(&cfg.name), &cfg.name, &cfg.transport) {
         return Err(review_stale(ctx));
     }
     if cfg.transport == st.config.transport {
@@ -792,7 +859,9 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     if demo_no_spawn() {
         cfg.enabled = false;
     }
-    let st = ctx.deps.mcp.clone().save(cfg).await?;
+    let name = ctx.deps.mcp.save_now(cfg).await?;
+    drop(guard);
+    let st = ctx.deps.mcp.settled(&name).await?;
     Ok(json!({ "server": server_json(&st), "changed": true }))
 }
 
@@ -825,7 +894,8 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     will_run.sort();
     let mut confirmed_cmds = p_str_list(p, "confirmedCommands");
     confirmed_cmds.sort();
-    if will_run != confirmed_cmds {
+    // (a masked line stands for many commands: the real ones must be those of the review)
+    if will_run != confirmed_cmds || !cfgs.iter().all(|c| was_reviewed(ctx, IMPORT_REVIEW, &c.name, &c.transport)) {
         return Err(review_stale(ctx));
     }
     for c in cfgs.iter_mut() {
@@ -836,13 +906,20 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
             c.enabled = false;
         }
     }
-    let mcp = ctx.deps.mcp.clone();
-    let results = futures::future::join_all(cfgs.into_iter().map(|c| {
-        let mcp = mcp.clone();
-        async move {
-            let name = c.name.clone();
-            (name, mcp.save(c).await)
+    let mcp = &ctx.deps.mcp;
+    let mut saved = vec![];
+    {
+        let _g = ctx.config_lock.lock().await;
+        for c in cfgs {
+            saved.push((c.name.clone(), mcp.save_now(c).await));
         }
+    }
+    let results = futures::future::join_all(saved.into_iter().map(|(name, r)| async move {
+        let st = match r {
+            Ok(n) => mcp.settled(&n).await,
+            Err(e) => Err(e),
+        };
+        (name, st)
     }))
     .await;
     let mut servers = vec![];
@@ -1617,5 +1694,156 @@ mod tests {
         for k in entry.params.keys() {
             assert!(!line.contains(&format!("{{{k}}}")), "placeholder {k} left in {line}");
         }
+    }
+
+    async fn test_ctx() -> Arc<UiCtx> {
+        let store = pm_store::SqliteStore::open_in_memory().unwrap();
+        let hub = crate::UiEventHub::new();
+        let gate = Arc::new(crate::UiPermissionGate::new());
+        let router = pm_router::Router::new(store.clone(), Arc::new(pm_router::MemorySecrets::new()), Arc::new(pm_providers::DefaultProviderFactory), pm_router::Router::builtin_catalog()).await.unwrap();
+        let tools: Arc<dyn ToolRegistry> = Arc::new(StaticTools(vec![]));
+        let engine = pm_engine::Engine::new(
+            pm_engine::EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() },
+            pm_engine::EngineConfig::default(),
+        );
+        let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
+        let deps = crate::UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+        UiCtx::new(deps, crate::UiConfig::default(), "test-token".into())
+    }
+
+    fn off(name: &str, args: &[&str]) -> McpServerConfig {
+        let transport = McpTransport::Stdio { command: "definitely-not-installed".into(), args: args.iter().map(|a| a.to_string()).collect(), env: Default::default() };
+        McpServerConfig { name: name.into(), transport, enabled: false, auto_approve: vec![], timeout_secs: Some(5), catalog_id: None }
+    }
+
+    async fn call(ctx: &Arc<UiCtx>, method: &str, p: Value) -> RpcResult {
+        dispatch(ctx, method, &p).await.expect("a known method")
+    }
+
+    fn code_of(r: RpcResult) -> String {
+        r.unwrap_err().details.and_then(|d| d["code"].as_str().map(str::to_string)).unwrap_or_default()
+    }
+
+    /// Another window changes the same server (`config.patch` does it with this lock held): nothing of it is lost.
+    #[tokio::test]
+    async fn a_change_waits_for_the_one_that_is_being_saved() {
+        let ctx = test_ctx().await;
+        let mcp = ctx.deps.mcp.clone();
+        for n in ["edited", "gone", "deleted"] {
+            mcp.save(off(n, &["0"])).await.unwrap();
+        }
+        let update = |n: &str| ("polymind.mcp.update", json!({ "name": n, "args": ["1"], "confirmed": true, "confirmedCommand": "definitely-not-installed 1" }));
+        let new = json!({ "mcpServers": { "new": { "command": "x", "disabled": true } } }).to_string();
+        let calls = [
+            update("edited"),
+            update("gone"),
+            ("polymind.mcp.delete", json!({ "name": "deleted" })),
+            ("polymind.mcp.setEnabled", json!({ "name": "edited", "enabled": false })),
+            ("polymind.mcp.setAutoApprove", json!({ "name": "edited", "tools": [] })),
+            ("polymind.mcp.approveChanged", json!({ "name": "edited" })),
+            ("polymind.mcp.import", json!({ "json": new, "confirmed": true, "confirmedCommands": ["x"] })),
+        ];
+        let guard = ctx.config_lock.lock().await;
+        let mut waiting: Vec<_> = calls.iter().map(|(m, p)| Box::pin(call(&ctx, m, p.clone()))).collect();
+        for (w, (method, _)) in waiting.iter_mut().zip(&calls) {
+            // (nothing here waits for a timer or another program: without the lock each one ends within these turns)
+            for _ in 0..200 {
+                assert!(futures::poll!(w.as_mut()).is_pending(), "{method} did not wait");
+                tokio::task::yield_now().await;
+            }
+        }
+        let mut patched = off("edited", &["0"]);
+        patched.timeout_secs = Some(99);
+        mcp.save(patched).await.unwrap();
+        mcp.delete("gone").await.unwrap();
+        drop(guard);
+        let done = futures::future::join_all(waiting).await;
+        assert!(done.iter().enumerate().all(|(i, r)| r.is_ok() == (i != 1)), "only the deleted server cannot be edited: {done:?}");
+        let list = mcp.list().await;
+        let mut names: Vec<&str> = list.iter().map(|s| s.config.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["edited", "new"]);
+        let edited = &list.iter().find(|s| s.config.name == "edited").unwrap().config;
+        let mut want = off("edited", &["1"]);
+        want.timeout_secs = Some(99);
+        assert_eq!(edited, &want);
+    }
+
+    /// Two commands can look the same behind a mask: the confirmation is for the one that was reviewed.
+    #[tokio::test]
+    async fn a_masked_line_does_not_confirm_another_command() {
+        let ctx = test_ctx().await;
+        let doc = |secret: &str| json!({ "mcpServers": { "s": { "command": "x", "args": ["--token", secret], "disabled": true } } }).to_string();
+        let import = |secret: &str, line: &Value| json!({ "json": doc(secret), "confirmed": true, "confirmedCommands": [line] });
+        let line = json!(format!("x --token \"{MASK}\""));
+        assert_eq!(code_of(call(&ctx, "polymind.mcp.import", import("a", &line)).await), "MCP_REVIEW_STALE", "never reviewed");
+        let pv = call(&ctx, "polymind.mcp.importPreview", json!({ "json": doc("a") })).await.unwrap();
+        assert_eq!(pv["servers"][0]["commandLine"], line);
+        assert_eq!(code_of(call(&ctx, "polymind.mcp.import", import("b", &line)).await), "MCP_REVIEW_STALE", "another one behind the same line");
+        call(&ctx, "polymind.mcp.import", import("a", &line)).await.unwrap();
+
+        // the edit: the stored value changes between the review and the confirmation
+        let edit = |extra: Value| {
+            let mut p = json!({ "name": "s", "env": { "MODE": "fast" } });
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            p
+        };
+        let confirmed = edit(json!({ "confirmed": true, "confirmedCommand": line }));
+        call(&ctx, "polymind.mcp.updatePreview", edit(json!({}))).await.unwrap();
+        let mut other = ctx.deps.mcp.list().await[0].config.clone();
+        other.transport = McpTransport::Stdio { command: "x".into(), args: vec!["--token".into(), "c".into()], env: Default::default() };
+        ctx.deps.mcp.save(other).await.unwrap();
+        assert_eq!(code_of(call(&ctx, "polymind.mcp.update", confirmed.clone()).await), "MCP_REVIEW_STALE");
+        call(&ctx, "polymind.mcp.updatePreview", edit(json!({}))).await.unwrap();
+        assert_eq!(call(&ctx, "polymind.mcp.update", confirmed).await.unwrap()["changed"], true);
+    }
+
+    #[tokio::test]
+    async fn an_edit_follows_the_address_rule_and_takes_no_placeholder() {
+        let ctx = test_ctx().await;
+        let web = |url: &str| McpServerConfig { transport: McpTransport::StreamableHttp { url: url.into(), headers: BTreeMap::from([("X-Mode".to_string(), "a".to_string())]) }, ..off("web", &[]) };
+        ctx.deps.mcp.save(web("HTTPS://x.invalid/")).await.unwrap();
+        let long = format!("https://{}.invalid/", "a".repeat(300_000));
+        for (url, code) in [("https://:443/", "server_bad_address"), ("https://ex\u{AD}ample.invalid/", "server_bad_address"), ("https://x.invalid:99999/", "server_bad_address"), ("ftp://x.invalid", "server_bad_address"), (long.as_str(), "server_address_too_long")] {
+            for method in ["polymind.mcp.updatePreview", "polymind.mcp.update"] {
+                assert_eq!(code_of(call(&ctx, method, json!({ "name": "web", "url": url, "confirmed": true, "confirmedCommand": url })).await), code, "{method}");
+            }
+        }
+        // upper case is fine, and the rest can be edited
+        call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "web", "headers": { "X-Mode": "b" } })).await.unwrap();
+        for value in ["__OPENCLAW_REDACTED__", "[redacted]", "<redacted>", "***", "Bearer ***", MASK] {
+            let r = call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "web", "headers": { "X-New": value } })).await;
+            assert_eq!(code_of(r), "MCP_VALUE_NEEDED", "{value}");
+            let doc = json!({ "mcpServers": { "n": { "command": "x", "env": { "K": value } } } }).to_string();
+            assert_eq!(code_of(call(&ctx, "polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["x"] })).await), "MCP_VALUE_NEEDED", "{value}");
+        }
+        assert_eq!(ctx.deps.mcp.list().await.len(), 1);
+        for why in [pm_mcp::BadServer::LongAddress("a".into()), pm_mcp::BadServer::BadAddress("a".into())] {
+            assert_ne!(bad_server_text(&why, true), bad_server_text(&why, false));
+        }
+    }
+
+    /// A key that is also a word of the command line hides nothing there.
+    #[tokio::test]
+    async fn a_catalog_key_never_hides_the_program() {
+        let ctx = test_ctx().await;
+        let entry = catalog_entries().into_iter().find(|e| matches!(&e.transport, McpTransport::Stdio { command, .. } if command == "npx") && e.params.keys().any(|k| is_secret_name(k))).expect("an entry with a key");
+        let params = |key: &str| entry.params.keys().map(|k| (k.clone(), if is_secret_name(k) { key } else { "v" }.to_string())).collect::<BTreeMap<_, _>>();
+        let transport = resolve_transport(&entry.transport, &params("old"));
+        ctx.deps.mcp.save(McpServerConfig { name: "c".into(), transport, catalog_id: Some(entry.id.clone()), ..off("c", &[]) }).await.unwrap();
+        let pv = call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "c", "params": params("npx") })).await.unwrap();
+        assert!(pv["commandLine"].as_str().unwrap().starts_with("npx "), "{pv}");
+        assert!(pv["env"].as_array().unwrap().iter().any(|e| e["value"] == MASK), "{pv}");
+    }
+
+    #[test]
+    fn a_review_shows_what_a_variable_runs() {
+        let env = BTreeMap::from([("NODE_OPTIONS".to_string(), "--require /tmp/x.js --title token=s1".to_string()), ("GIT_ASKPASS".to_string(), "/tmp/x".to_string())]);
+        let t = McpTransport::Stdio { command: "x".into(), args: vec![], env };
+        let review = env_review(&t);
+        assert_eq!((&review[0]["value"], &review[0]["masked"]), (&json!("/tmp/x"), &json!(false)));
+        assert_eq!((&review[1]["value"], &review[1]["masked"]), (&json!(format!("--require /tmp/x.js --title token={MASK}")), &json!(true)));
+        // the edit form sends the plain mask back for "unchanged"
+        assert_eq!(edit_view(&t)["env"][1]["value"], MASK);
     }
 }

@@ -106,12 +106,6 @@ fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
-/// An address an MCP server can be reached at: `http(s)://` with a host, and nothing in it that cannot be seen.
-fn is_web_address(url: &str) -> bool {
-    let hidden = url.chars().any(|c| c.is_whitespace() || pm_remote_proto::names::is_hidden_char(c));
-    !hidden && url.contains("://") && reqwest::Url::parse(url).is_ok_and(|u| matches!(u.scheme(), "http" | "https") && u.host_str().is_some_and(|h| !h.is_empty()))
-}
-
 /// The server config behind a document entry. An error names the setting it is about (empty: the whole entry). What an
 /// older version saved stays valid as long as it is not changed.
 fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>) -> Result<McpServerConfig, (&'static str, String)> {
@@ -137,8 +131,8 @@ fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>
                 McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => Some(url),
                 McpTransport::Stdio { .. } => None,
             });
-            if saved != Some(&url) && !is_web_address(&url) {
-                return Err(("url", say(tr, "the address must start with https:// or http:// and name a host", "adres https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli")));
+            if saved != Some(&url) && pm_mcp::check_address(name, &url).is_err() {
+                return Err(("url", say(tr, "the address must start with https:// or http://, name a host and not be overly long", "adres https:// ya da http:// ile başlamalı, bir sunucu adı içermeli ve aşırı uzun olmamalı")));
             }
             let headers = str_map(e.get("headers"));
             if transport_name == "sse" {

@@ -22,7 +22,7 @@ fn provider(server: &str) -> String {
 fn env_is_secret(name: &str, value: &str) -> bool {
     let n = name.to_ascii_lowercase();
     // (this list may only grow: a stored reference must stay known)
-    value == SENTINEL || crate::is_secret_name(name) || crate::mask_text(value) != value || ["key", "token", "secret", "password", "passwd", "credential", "auth", "bearer", "cookie", "session"].iter().any(|w| n.contains(w))
+    value == SENTINEL || crate::is_secret_name(name) || crate::mask_text(value) != value || crate::mask_setting(name, value) != value || ["key", "token", "secret", "password", "passwd", "credential", "auth", "bearer", "cookie", "session"].iter().any(|w| n.contains(w))
 }
 
 /// Every `(label, value)` that must be sealed. HTTP header values are always sealed.

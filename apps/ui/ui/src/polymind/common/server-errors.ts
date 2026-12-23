@@ -265,6 +265,8 @@ const CODE_TEXT: Record<string, Text> = {
     "Bir sunucunun adresi https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli.",
   ],
   server_not_saved: ["A tool server could not be saved. Try again.", "Bir araç sunucusu kaydedilemedi. Yeniden deneyin."],
+  server_address_too_long: ["The address of the tool server is too long.", "Araç sunucusunun adresi çok uzun."],
+  server_no_command: ["The tool server has no command to run.", "Araç sunucusunun çalıştıracağı bir komut yok."],
   demo_no_start: ["Demo mode does not start MCP servers.", "Demo kipinde MCP sunucuları başlatılmaz."],
   bad_number: ["One of the numbers is not valid. Check the form.", "Sayılardan biri geçerli değil. Formu denetleyin."],
   server_not_object: ["A server in the JSON is not a server entry.", "JSON'daki bir kayıt, sunucu kaydı değil."],

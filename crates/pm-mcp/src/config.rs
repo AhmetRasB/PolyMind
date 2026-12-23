@@ -8,7 +8,7 @@ pub use pm_remote_proto::names::is_hidden_char;
 use pm_types::{McpCatalogEntry, McpServerConfig, McpTransport, PmError, PmResult};
 use serde_json::Value;
 
-use crate::mask::has_mask;
+use crate::mask::{has_mask, is_placeholder};
 
 const CATALOG_JSON: &str = include_str!("../../../catalog/mcp.json");
 
@@ -171,9 +171,14 @@ pub enum BadServer {
     DuplicateName(String),
     /// The address is not `http(s)://host`.
     BadAddress(String),
+    /// The address is longer than [`ADDRESS_MAX`].
+    LongAddress(String),
     /// A value is the mask Polymind shows instead of a secret, so the real one is missing.
     MaskedValue(String),
 }
+
+/// Longest address of a server, in bytes.
+pub const ADDRESS_MAX: usize = 4096;
 
 /// Longest name of a new server, in characters.
 pub const SERVER_NAME_MAX: usize = 80;
@@ -188,6 +193,7 @@ impl BadServer {
             Self::LongName(_) => "server_name_too_long",
             Self::DuplicateName(_) => "server_name_duplicate",
             Self::BadAddress(_) => "server_bad_address",
+            Self::LongAddress(_) => "server_address_too_long",
             Self::MaskedValue(_) => "MCP_VALUE_NEEDED",
         }
     }
@@ -203,6 +209,7 @@ impl std::fmt::Display for BadServer {
             Self::LongName(n) => write!(f, "the name of the server '{n}…' is too long ({SERVER_NAME_MAX} characters at most)"),
             Self::DuplicateName(n) => write!(f, "there is already a tool server named '{n}'"),
             Self::BadAddress(n) => write!(f, "server '{n}': the address must start with https:// or http:// and name a host"),
+            Self::LongAddress(n) => write!(f, "server '{n}': the address is too long ({ADDRESS_MAX} characters at most)"),
             Self::MaskedValue(n) => write!(f, "server '{n}': a value is hidden ({MASK}); enter the real value"),
         }
     }
@@ -246,10 +253,44 @@ pub(crate) fn holds_mask(t: &McpTransport) -> bool {
     }
 }
 
-/// `http(s)://` with a host, and no space or hidden character.
+/// Whether an imported setting stands for a hidden value, in any way it is written ([`is_placeholder`]).
+fn holds_placeholder(t: &McpTransport) -> bool {
+    let values = match t {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::StreamableHttp { headers, .. } | McpTransport::Sse { headers, .. } => headers,
+    };
+    // (the saved list's own mark would take the stored secret of the server that is replaced)
+    holds_mask(t) || values.values().any(|v| is_placeholder(v) || v == crate::vault::SENTINEL)
+}
+
+/// `http(s)://` with a host (and a port that exists), and no space or hidden character.
 fn is_web_address(url: &str) -> bool {
-    let host = url.split_once("://").filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")).map(|(_, rest)| rest);
-    host.is_some_and(|h| !h.is_empty() && !h.starts_with(['/', '?', '#', ':'])) && !url.chars().any(|c| c.is_whitespace() || is_hidden_char(c))
+    let Some((_, rest)) = url.split_once("://").filter(|(s, _)| s.eq_ignore_ascii_case("http") || s.eq_ignore_ascii_case("https")) else { return false };
+    let authority = &rest[..rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len())];
+    let host = authority.rsplit_once('@').map_or(authority, |(_, h)| h);
+    let (known, port) = match host.strip_prefix('[') {
+        Some(v6) => match v6.split_once(']') {
+            Some((ip, port)) => (ip.parse::<std::net::Ipv6Addr>().is_ok(), port),
+            None => (false, ""),
+        },
+        None => {
+            let (name, port) = host.split_at(host.find(':').unwrap_or(host.len()));
+            (!name.is_empty() && !name.contains(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | '_')), port)
+        }
+    };
+    let port_ok = port.is_empty() || port.strip_prefix(':').is_some_and(|p| p.is_empty() || (p.bytes().all(|b| b.is_ascii_digit()) && p.parse::<u16>().is_ok()));
+    known && port_ok && !url.chars().any(|c| c.is_whitespace() || is_hidden_char(c))
+}
+
+/// Refuse an address no server can have. `name` is the server it is for.
+pub fn check_address(name: &str, url: &str) -> Result<(), BadServer> {
+    if url.len() > ADDRESS_MAX {
+        Err(BadServer::LongAddress(name.into()))
+    } else if !is_web_address(url) {
+        Err(BadServer::BadAddress(name.into()))
+    } else {
+        Ok(())
+    }
 }
 
 fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
@@ -302,13 +343,11 @@ fn parse_one(name: &str, v: &Value) -> Result<McpServerConfig, BadServer> {
             return Err(BadServer::NoCommandOrUrl(name.into()));
         }
     };
-    if holds_mask(&transport) {
+    if holds_placeholder(&transport) {
         return Err(BadServer::MaskedValue(name.into()));
     }
     if let McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } = &transport {
-        if !is_web_address(url) {
-            return Err(BadServer::BadAddress(name.into()));
-        }
+        check_address(name, url)?;
     }
 
     let disabled = obj.get("disabled").and_then(|d| d.as_bool()).unwrap_or(false);
@@ -452,11 +491,25 @@ mod tests {
             serde_json::json!({ "command": "x", "args": ["--token", MASK] }),
             serde_json::json!({ "command": "x", "env": { "K": &MASK[3..] } }),
             serde_json::json!({ "url": format!("https://{MASK}@h/") }),
+            // what the settings page and others write for a hidden value, and the mark of the saved list
+            serde_json::json!({ "command": "x", "env": { "K": "__OPENCLAW_REDACTED__" } }),
+            serde_json::json!({ "command": "x", "args": ["--token=__OPENCLAW_REDACTED__"] }),
+            serde_json::json!({ "command": "x", "env": { "K": "[redacted]" } }),
+            serde_json::json!({ "url": "https://h/", "headers": { "Authorization": "Bearer ***" } }),
+            serde_json::json!({ "command": "x", "env": { "API_KEY": "@keychain" } }),
         ] {
             assert_eq!(code(masked), "MCP_VALUE_NEEDED");
         }
-        for url in ["file:///etc/passwd", "junk", "https://", "http:///x", "https://a b/", "https://a\u{202E}b/"] {
+        for url in [
+            "file:///etc/passwd", "junk", "https://", "http:///x", "https://a b/", "https://a\u{202E}b/", "https://ex\u{AD}ample.test/", "https://:443/", "https://user@/x", "https://u:p@:1/", "https://x.test:99999/",
+            "https://x.test:a/", "https://[::1", "https://[zz]/", "https://%zz/", "https://{HOST}/",
+        ] {
             assert_eq!(code(serde_json::json!({ "url": url })), "server_bad_address", "{url}");
+        }
+        let long = format!("https://{}.test/", "a".repeat(ADDRESS_MAX));
+        assert_eq!(code(serde_json::json!({ "url": long })), "server_address_too_long");
+        for url in ["HTTPS://X.test/", "http://[::1]:80/x", "https://u:p@x.test:8443?a=1", "http://my_host:1", "https://örnek.test/", "https://x.test:/"] {
+            assert_eq!(check_address("a", url), Ok(()), "{url}");
         }
     }
 

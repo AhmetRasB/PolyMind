@@ -20,8 +20,8 @@ use pm_types::{
 };
 use rmcp::service::{Peer, RoleClient, RunningServiceCancellationToken};
 
-pub use config::{builtin_catalog_json, check_name, escape_hidden, is_hidden_char, parse_import, parse_import_each, BadServer, MASK, SERVER_NAME_MAX};
-pub use mask::{has_mask, is_secret_name, keep_args, mask_args, mask_command, mask_text, mask_url, mask_urls_in};
+pub use config::{builtin_catalog_json, check_address, check_name, escape_hidden, is_hidden_char, parse_import, parse_import_each, BadServer, ADDRESS_MAX, MASK, SERVER_NAME_MAX};
+pub use mask::{has_mask, is_placeholder, is_secret_name, keep_args, mask_args, mask_command, mask_setting, mask_text, mask_url, mask_urls_in};
 pub use naming::{sanitize_segment, tool_name};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
@@ -257,9 +257,20 @@ impl McpManager {
     }
 
     pub async fn save(self: &Arc<Self>, cfg: McpServerConfig) -> PmResult<McpServerStatus> {
-        let name = self.upsert(cfg).await?;
-        self.wait_settled(&name, INTERACTIVE_SETTLE).await;
-        self.status_of(&name).ok_or(PmError::NotFound(name))
+        let name = self.save_now(cfg).await?;
+        self.settled(&name).await
+    }
+
+    /// [`Self::save`] without waiting for the start: for a caller that holds a lock while it changes the list. Returns
+    /// the name for [`Self::settled`].
+    pub async fn save_now(self: &Arc<Self>, cfg: McpServerConfig) -> PmResult<String> {
+        self.upsert(cfg).await
+    }
+
+    /// The server once its start is over, or after a short wait when that takes longer.
+    pub async fn settled(&self, name: &str) -> PmResult<McpServerStatus> {
+        self.wait_settled(name, INTERACTIVE_SETTLE).await;
+        self.status_of(name).ok_or_else(|| PmError::NotFound(name.to_string()))
     }
 
     pub async fn delete(&self, name: &str) -> PmResult<()> {
@@ -292,6 +303,15 @@ impl McpManager {
     }
 
     pub async fn set_enabled(self: &Arc<Self>, name: &str, enabled: bool) -> PmResult<()> {
+        self.switch_now(name, enabled).await?;
+        if enabled {
+            self.wait_settled(name, INTERACTIVE_SETTLE).await;
+        }
+        Ok(())
+    }
+
+    /// [`Self::set_enabled`] without waiting for the start (see [`Self::save_now`]).
+    pub async fn switch_now(self: &Arc<Self>, name: &str, enabled: bool) -> PmResult<()> {
         {
             let mut g = self.lock();
             let e = g
@@ -302,9 +322,6 @@ impl McpManager {
         }
         self.persist().await?;
         self.begin(name);
-        if enabled {
-            self.wait_settled(name, INTERACTIVE_SETTLE).await;
-        }
         Ok(())
     }
 
@@ -323,12 +340,16 @@ impl McpManager {
     }
 
     pub async fn install_from_catalog(self: &Arc<Self>, catalog_id: &str, params: BTreeMap<String, String>) -> PmResult<McpServerStatus> {
+        self.save(Self::catalog_config(catalog_id, &params)?).await
+    }
+
+    /// The config [`Self::install_from_catalog`] saves.
+    pub fn catalog_config(catalog_id: &str, params: &BTreeMap<String, String>) -> PmResult<McpServerConfig> {
         let entry = Self::catalog()
             .into_iter()
             .find(|e| e.id == catalog_id)
             .ok_or_else(|| PmError::NotFound(format!("catalog entry '{catalog_id}'")))?;
-        let cfg = config::config_from_catalog(&entry, &params)?;
-        self.save(cfg).await
+        config::config_from_catalog(&entry, params)
     }
 
     /// Import Claude Desktop / Cursor / Cline / VS Code style JSON.
@@ -556,6 +577,13 @@ impl McpManager {
             // Every way to save ends here: the mask shown instead of a secret is never stored as the secret.
             if config::holds_mask(&cfg.transport) && current.as_ref().is_none_or(|e| e.cfg.transport != cfg.transport) {
                 return Err(config::BadServer::MaskedValue(name).into());
+            }
+            // (an address saved by an older version stays as long as nobody changes it)
+            if let McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } = &cfg.transport {
+                let kept = current.as_ref().is_some_and(|e| matches!(&e.cfg.transport, McpTransport::StreamableHttp { url: u, .. } | McpTransport::Sse { url: u, .. } if u == url));
+                if !kept {
+                    config::check_address(&name, url)?;
+                }
             }
             match current {
                 // (a server saved with such a name by an older version can still be edited and removed)
@@ -1205,6 +1233,9 @@ mod tests {
         let mut masked = stdio("fs", false, &[]);
         masked.transport = McpTransport::Stdio { command: "x".into(), args: vec!["--token".into(), MASK.into()], env: Default::default() };
         assert!(m.save(masked).await.is_err());
+        let mut nowhere = stdio("web", false, &[]);
+        nowhere.transport = McpTransport::Sse { url: "https://:443/".into(), headers: Default::default() };
+        assert!(m.save(nowhere).await.unwrap_err().to_string().contains("name a host"));
         assert_eq!(m.list().await[0].config, stdio("fs", false, &[]));
     }
 

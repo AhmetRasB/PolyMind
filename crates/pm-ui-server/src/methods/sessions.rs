@@ -17,6 +17,8 @@ const KV_CREATE_IDEM: &str = "oc/create-idem/";
 
 /// Longest chat title, category or group name kept (characters). A 100 KB title only makes a huge tooltip.
 const MAX_LABEL_CHARS: usize = 200;
+/// How often a delete starts again because a chat was made under the deleted one meanwhile.
+const MAX_DELETE_TRIES: usize = 10;
 /// Most chat groups kept.
 const MAX_GROUPS: usize = 200;
 
@@ -39,7 +41,7 @@ fn typed_label(ctx: &UiCtx, raw: &str) -> Result<String, RpcError> {
 }
 
 /// An error message in the language of the screen.
-fn say(ctx: &UiCtx, en: &str, tr: &str) -> String {
+pub(crate) fn say(ctx: &UiCtx, en: &str, tr: &str) -> String {
     if crate::translate::prefers_turkish(ctx) { tr.to_string() } else { en.to_string() }
 }
 
@@ -324,18 +326,17 @@ pub(crate) async fn subscribe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "subscribed": true }))
 }
 
-/// A `permissionMode` param, when there is one, that `apply_permission_mode` would refuse.
-fn check_permission_mode(p: &Value) -> Result<(), RpcError> {
-    match p_str(p, "permissionMode") {
-        Some(mode) if parse_permission_mode(mode).is_none() => Err(RpcError::invalid(format!("invalid permissionMode: {mode}"))),
-        _ => Ok(()),
-    }
-}
-
-async fn apply_permission_mode(ctx: &UiCtx, id: &str, mode: &str) -> Result<(), RpcError> {
-    let (agent_mode, aa) = parse_permission_mode(mode).ok_or_else(|| RpcError::invalid(format!("invalid permissionMode: {mode}")))?;
-    ctx.deps.engine.set_permissions(id, agent_mode, aa).await?;
-    Ok(())
+/// The `permissionMode` param, checked. `null` is the same as leaving it out (`policy::check_params` relies on that);
+/// a blank or a value of another type is refused, or the caller would believe the mode was set.
+fn permission_mode_param(ctx: &UiCtx, p: &Value) -> Result<Option<(AgentMode, AutoApprove)>, RpcError> {
+    let v = match p.get("permissionMode") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v) => v,
+    };
+    v.as_str().and_then(|s| parse_permission_mode(s.trim())).map(Some).ok_or_else(|| {
+        let shown: String = v.as_str().map(clean_label).unwrap_or_else(|| v.to_string()).chars().take(80).collect();
+        RpcError::invalid(say(ctx, &format!("invalid permissionMode: {shown}"), &format!("geçersiz izin modu: {shown}"))).with_detail_code("bad_permission_mode")
+    })
 }
 
 pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError> {
@@ -355,7 +356,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         }
     }
     // refuse a bad mode before anything is created: a half-made chat would stay in the list after the error
-    check_permission_mode(p)?;
+    let permissions = permission_mode_param(ctx, p)?;
     let agents = ctx.load_agents().await;
     let agent = sanitize_agent_id(p_str(p, "agentId").unwrap_or(MAIN_AGENT));
     let profile = if agent == MAIN_AGENT { None } else { ctx.find_profile(&agents, &agent) };
@@ -384,6 +385,15 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     if fork && parent.is_none() {
         return Err(RpcError::invalid(say(ctx, "A fork needs the chat it is made from.", "Çatal için kaynak sohbet belirtilmeli.")).with_detail_code("fork_needs_parent"));
     }
+    // A delete of the parent (or of a chat above it) holds this lock until the chats are gone. Held here until the new
+    // chat is announced: the delete then sees and announces it, or this call finds the parent gone.
+    let (parent, parent_lock) = match parent {
+        Some(par) => {
+            let (par, lock) = lock_parent(ctx, &par.id, p_str(p, "parentSessionKey").unwrap_or_default()).await?;
+            (Some(par), Some(lock))
+        }
+        None => (None, None),
+    };
     let title = p_str(p, "label").or_else(|| p_str(p, "displayName")).map(|t| typed_label(ctx, t)).transpose()?.filter(|t| !t.is_empty());
     let category = p_str(p, "category").map(|c| typed_label(ctx, c)).transpose()?.filter(|c| !c.is_empty());
     let kind = match (&parent, p_u64(p, "spawnDepth")) {
@@ -396,10 +406,6 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     let forked = if fork {
         match &parent {
             Some(par) => {
-                // a delete of the parent holds this until the chat is gone: no fork of a chat that is half deleted
-                let lock = session_lock(ctx, &par.id);
-                let _sends = lock.lock().await;
-                let par = &store.get_session(&par.id).await?.ok_or_else(|| crate::ctx::session_not_found(p_str(p, "parentSessionKey").unwrap_or_default()))?;
                 let msgs = store.list_messages(&par.id).await?;
                 // while a run is active, fork from the last completed message (not a half written answer)
                 let cut = if p_str(p, "forkFrom") == Some("last-completed") { msgs.iter().rev().find(|m| m.role == Role::Assistant || m.role == Role::User) } else { msgs.last() };
@@ -439,8 +445,8 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         })
         .await?,
     };
-    if let Some(mode) = p_str(p, "permissionMode") {
-        apply_permission_mode(ctx, &meta.id, mode).await?;
+    if let Some((mode, aa)) = permissions {
+        ctx.deps.engine.set_permissions(&meta.id, mode, Some(aa)).await?;
     }
     if let Some(c) = category {
         store.kv_set(&format!("{KV_CAT}{}", meta.id), &json!(c)).await?;
@@ -451,6 +457,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     drop(_create_guard);
     let meta = store.get_session(&meta.id).await?.unwrap_or(meta);
     ctx.emit_session_changed(&meta, "created").await;
+    drop(parent_lock);
     let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
     let mut out = json!({ "ok": true, "key": row["key"], "sessionId": row["sessionId"], "entry": row, "runStarted": false });
     let message = p.get("message").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -487,6 +494,14 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     Ok(out.into())
 }
 
+/// The parent of a chat that is about to be made, as it is stored now, with its send lock. While the lock is held no
+/// delete takes the parent away. `key` is what the caller named it by.
+pub(crate) async fn lock_parent(ctx: &UiCtx, id: &str, key: &str) -> Result<(SessionMeta, tokio::sync::OwnedMutexGuard<()>), RpcError> {
+    let lock = session_lock(ctx, id).lock_owned().await;
+    let meta = ctx.deps.store.get_session(id).await?.ok_or_else(|| crate::ctx::session_not_found(key))?;
+    Ok((meta, lock))
+}
+
 /// `sessions.patch {archived: true}` on the Main session.
 fn main_archive_refused(turkish: bool) -> RpcError {
     let msg = if turkish { "Ana oturum arşivlenemez." } else { "The Main session cannot be archived." };
@@ -503,7 +518,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let key = p_str(p, "key").ok_or_else(|| RpcError::invalid("key required"))?;
     let store = &ctx.deps.store;
     // checked first, so a refused mode does not leave the rest of the patch half applied
-    check_permission_mode(p)?;
+    let permissions = permission_mode_param(ctx, p)?;
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     // The pinned Main session is where new work lands: archiving it would hide it. Refused before anything changes.
     if p_bool(p, "archived") == Some(true) && ctx.is_main(&meta.id) {
@@ -540,8 +555,8 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         })
         .await?;
-    if let Some(mode) = p_str(p, "permissionMode") {
-        apply_permission_mode(ctx, &meta.id, mode).await?;
+    if let Some((mode, aa)) = permissions {
+        ctx.deps.engine.set_permissions(&meta.id, mode, Some(aa)).await?;
     }
     if p_has(p, "unread") || p_has(p, "category") {
         // kept apart from the record, and removed with the chat: not written for one that is gone
@@ -597,16 +612,25 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let agent = ctx.agent_id_of(&meta, &agents);
     // The store deletes the chats under this one too: stop their runs and drop their state as well, or a running
     // sub-chat keeps writing into a chat that no longer exists and the list keeps showing it.
-    let kids = descendants(ctx, &meta.id).await;
+    // `_locks`: held until the chats are gone, so nothing starts a run in them meanwhile. `rows`: no other window changes
+    // a record or adds a chat meanwhile, it would write the deleted chat back.
+    let mut tries = 0;
+    let (kids, _locks, rows) = loop {
+        let ids: Vec<String> = std::iter::once(meta.id.clone()).chain(descendants(ctx, &meta.id).await.into_iter().map(|k| k.id)).collect();
+        let locks = stop_and_wait(ctx, &ids).await;
+        let rows = ctx.deps.engine.lock_session_rows().await;
+        // A fork or sub-chat may have been made while this waited. Start again with it in the list: taking its lock on
+        // top of the held ones could block against another delete.
+        let kids = descendants(ctx, &meta.id).await;
+        if tries >= MAX_DELETE_TRIES || kids.iter().all(|k| ids.contains(&k.id)) {
+            break (kids, locks, rows);
+        }
+        tries += 1;
+    };
     let kid_keys: Vec<(String, String)> = kids.iter().map(|k| (ctx.key_of(k, &agents), ctx.agent_id_of(k, &agents))).collect();
     // The chats deleted with this one, named, so the UI can say which forks and sub-chats went too. Nothing is kept
     // as an archived copy: `archived` stays empty and the UI must not promise one.
     let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
-    let ids: Vec<String> = std::iter::once(&meta).chain(kids.iter()).map(|s| s.id.clone()).collect();
-    // held until the chats are gone, so nothing starts a run in them meanwhile
-    let _locks = stop_and_wait(ctx, &ids).await;
-    // and no other window changes a record meanwhile: it would write the deleted chat back
-    let rows = ctx.deps.engine.lock_session_rows().await;
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
         for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {

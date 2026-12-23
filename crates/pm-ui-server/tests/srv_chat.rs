@@ -919,6 +919,52 @@ async fn a_deleted_chat_stays_deleted_whatever_the_other_window_sends() {
     assert!(left.is_empty(), "{left:?}");
 }
 
+/// qa11 A 5: a fork or a sub-chat made while its parent is being deleted is either refused, or its end is announced
+/// after its start and named in the answer. It never just disappears.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_chat_made_under_a_chat_being_deleted_does_not_vanish_unseen() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    b.request("sessions.subscribe", json!({})).await;
+    for i in 0..10 {
+        let label = format!("Parent {i}");
+        let key = new_chat(&mut a, &label).await;
+        let sid = session_id_titled(&h.store, &label).await;
+        let q = Message::user_text("q");
+        let answer = Message::assistant_text("a");
+        for m in [&q, &answer] {
+            h.store.append_message(&sid, m).await.unwrap();
+        }
+        a.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": format!("p{i}") })).await;
+        let del = a.post("sessions.delete", json!({ "key": key })).await;
+        let made = [
+            b.post("sessions.create", json!({ "parentSessionKey": key, "fork": true })).await,
+            b.post("sessions.create", json!({ "parentSessionKey": key, "label": "sub" })).await,
+            b.post("sessions.fork", json!({ "sessionKey": key, "entryId": answer.id })).await,
+            b.post("sessions.fork", json!({ "sessionKey": key, "entryId": q.id })).await,
+        ];
+        let deleted = a.answer(&del).await["payload"].clone();
+        assert_eq!(deleted["deleted"], true);
+        for id in made {
+            let r = b.answer(&id).await;
+            if r["ok"] != true {
+                assert_eq!(r["error"]["details"]["code"], "session_not_found", "round {i}: {r}");
+                continue;
+            }
+            let child = r["payload"].get("key").or_else(|| r["payload"].get("sessionKey")).unwrap().clone();
+            assert!(deleted["removedChildren"].as_array().unwrap().iter().any(|k| k["key"] == child), "round {i}: {child} in {deleted}");
+            // a window that saw the chat appear also sees it go, in that order
+            for reason in ["created", "delete"] {
+                let ours = |e: &Value| e["event"] == "sessions.changed" && e["payload"]["sessionKey"] == child && matches!(e["payload"]["reason"].as_str(), Some("created" | "delete"));
+                let e = b.wait_event(ours).await.unwrap_or_else(|| panic!("round {i}: no {reason} event for {child}"));
+                assert_eq!(e["payload"]["reason"], reason, "round {i}: {child}");
+            }
+        }
+        assert!(h.store.child_sessions(&sid).await.unwrap().is_empty() && h.store.get_session(&sid).await.unwrap().is_none(), "round {i}");
+    }
+}
+
 /// qa9 A 4: forks made at the same moment get their own numbers.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn forks_made_at_once_get_distinct_names() {

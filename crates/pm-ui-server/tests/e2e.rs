@@ -610,3 +610,45 @@ async fn stop_closes_sockets_and_restart_keeps_translating() {
     assert!(evs.iter().any(|e| e["event"] == "chat" && e["payload"]["state"] == "final"), "{:?}", summarize(&evs));
     h.server.stop().await;
 }
+
+/// qa11 B 1: with YOLO on for every chat, a chat set to Guarded (or taken out of Plan again) still asks before a tool
+/// writes.
+#[tokio::test]
+async fn a_guarded_chat_asks_although_yolo_is_on_globally() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "acknowledgeYolo": true, "patch": { "yolo": true } })).await;
+    let ended = |evs: &[Value]| {
+        let r = evs.iter().find(|e| e["event"] == "agent" && e["payload"]["stream"] == "tool" && e["payload"]["data"]["phase"] == "result").expect("tool result");
+        r["payload"]["data"]["isError"] == true
+    };
+
+    // without a choice of its own a chat follows the global setting: nothing is asked
+    let free = c.request("sessions.create", json!({ "label": "free" })).await["key"].clone();
+    c.request("chat.send", json!({ "sessionKey": free, "message": "write the file", "idempotencyKey": "run-free" })).await;
+    let evs = c.collect_run("run-free").await;
+    assert!(!evs.iter().any(|e| e["event"] == "plugin.approval.requested") && !ended(&evs), "{:?}", summarize(&evs));
+
+    for (i, chosen) in ["guarded", "read-only"].into_iter().enumerate() {
+        // chosen at creation, and for a chat that exists
+        for at_create in [true, false] {
+            let mut p = json!({ "label": format!("{chosen} {at_create}") });
+            if at_create {
+                p["permissionMode"] = json!(chosen);
+            }
+            let key = c.request("sessions.create", p).await["key"].clone();
+            if !at_create {
+                c.request("sessions.patch", json!({ "key": key, "permissionMode": chosen })).await;
+            }
+            if chosen == "read-only" {
+                c.request("polymind.mode.set", json!({ "sessionKey": key, "mode": "act" })).await;
+            }
+            let run = format!("run-{i}-{at_create}");
+            c.request("chat.send", json!({ "sessionKey": key, "message": "write the file", "idempotencyKey": run })).await;
+            let req = c.next_event_where("plugin approval", |e| e["event"] == "plugin.approval.requested").await;
+            c.request("approval.resolve", json!({ "id": req["payload"]["id"], "decision": "deny" })).await;
+            assert!(ended(&c.collect_run(&run).await), "{run}: the denied tool did not run");
+        }
+    }
+    h.server.stop().await;
+}

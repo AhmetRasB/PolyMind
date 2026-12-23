@@ -24,6 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
+use super::sessions::{lock_parent, say};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -356,9 +357,47 @@ async fn auto_approve_revoke(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "ok": true, "removed": removed, "sessionGrants": grants }))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AaScope {
+    Session,
+    Global,
+}
+
+/// Which rules a call means: the named `scope`, else the chat's when a chat is named (`sessionKey`, or `key`), else the
+/// global ones. A chat that is named with a blank or a value that is no text is refused: it must not pass for "every
+/// chat".
+fn aa_scope(ctx: &UiCtx, p: &Value) -> Result<AaScope, RpcError> {
+    match p.get("scope") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.trim() == "session" => return Ok(AaScope::Session),
+        Some(Value::String(s)) if s.trim() == "global" => return Ok(AaScope::Global),
+        Some(other) => {
+            let shown = excerpt(&other.as_str().map(str::to_string).unwrap_or_else(|| other.to_string()), 80);
+            let msg = say(ctx, &format!("invalid scope: {shown} (session | global)"), &format!("geçersiz kapsam: {shown} (session | global)"));
+            return Err(RpcError::invalid(msg).with_detail_code("bad_scope"));
+        }
+    }
+    let mut scope = AaScope::Global;
+    for k in ["sessionKey", "key"] {
+        if p.get(k).is_some() {
+            if p_str(p, k).is_none() {
+                let msg = say(
+                    ctx,
+                    &format!("{k} must name a chat. To change the rules of every chat, send scope \"global\"."),
+                    &format!("{k} bir sohbeti göstermeli. Tüm sohbetlerin kurallarını değiştirmek için scope \"global\" gönderin."),
+                );
+                return Err(RpcError::invalid(msg).with_detail_code("bad_session_key"));
+            }
+            scope = AaScope::Session;
+        }
+    }
+    Ok(scope)
+}
+
 async fn auto_approve_get(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let global = ctx.deps.engine.config().auto_approve;
-    if p_str(p, "sessionKey").is_some() {
+    // a panel that names a chat gets both scopes, whichever it shows
+    if aa_scope(ctx, p)? == AaScope::Session || p_str(p, "sessionKey").is_some() {
         let meta = session_of(ctx, p).await?;
         let mut v = aa_payload("session", &global, meta.auto_approve.as_ref());
         v["sessionGrants"] = json!(ctx.deps.engine.session_grants(&meta.id).await.iter().map(|k| grant_json(k)).collect::<Vec<_>>());
@@ -379,8 +418,8 @@ pub(crate) fn check_allowlist(v: &Value) -> Result<(), RpcError> {
     if names.len() > MAX_ALLOWLIST {
         return Err(bad(format!("mcpToolAllowlist can hold at most {MAX_ALLOWLIST} tools")));
     }
-    if names.iter().any(|n| n.trim().is_empty() || n.chars().count() > MAX_ALLOWLIST_NAME || pm_remote_proto::names::has_hidden(n)) {
-        return Err(bad(format!("a tool name in mcpToolAllowlist is empty, longer than {MAX_ALLOWLIST_NAME} characters or has invisible characters")));
+    if names.iter().any(|n| n.chars().count() > MAX_ALLOWLIST_NAME || pm_remote_proto::names::valid_name(n, MAX_ALLOWLIST_NAME).is_none()) {
+        return Err(bad(format!("a tool name in mcpToolAllowlist has nothing visible, is longer than {MAX_ALLOWLIST_NAME} characters or has invisible characters")));
     }
     Ok(())
 }
@@ -415,9 +454,8 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if enabling_yolo && p_bool(p, "acknowledgeYolo") != Some(true) {
         return Err(RpcError::invalid("YOLO approves every action including dangerous ones; set acknowledgeYolo:true to confirm").with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
     }
-    let scope = p_str(p, "scope").unwrap_or(if p_str(p, "sessionKey").is_some() { "session" } else { "global" });
-    match scope {
-        "session" => {
+    match aa_scope(ctx, p)? {
+        AaScope::Session => {
             let id = session_of(ctx, p).await?.id;
             let global = ctx.deps.engine.config().auto_approve;
             // the patch goes onto what is stored now: another window may have changed a switch since this one read them
@@ -434,7 +472,7 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             ctx.emit_session_changed(&meta, "patch").await;
             Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
         }
-        "global" => {
+        AaScope::Global => {
             let _g = ctx.config_lock.lock().await;
             let mut cfg = ctx.deps.engine.config();
             cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch)? };
@@ -448,7 +486,6 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             ctx.emit_event("config.changed", json!({ "reason": "autoApprove" }));
             Ok(aa_payload("global", &cfg.auto_approve, None))
         }
-        other => Err(RpcError::invalid(format!("invalid scope: {other} (session | global)"))),
     }
 }
 
@@ -663,9 +700,12 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let entry = p_str(p, "entryId").ok_or_else(|| RpcError::invalid("entryId required"))?;
     // tool results of one message are exposed as "<id>:<n>"
     let entry = entry.split(':').next().unwrap_or(entry);
+    let _forking = FORKS.lock().await;
+    // Read again inside the lock: while this waited the chat may have been renamed (the numbers go by the name) or
+    // deleted. Held until the fork is announced, so a delete of the parent announces the fork's end after its start.
+    let (meta, _parent_lock) = lock_parent(ctx, &meta.id, key).await?;
     let msgs = ctx.deps.store.list_messages(&meta.id).await?;
     let idx = msgs.iter().position(|m| m.id == entry).ok_or_else(|| RpcError::invalid(format!("message not found: {entry}")))?;
-    let _forking = FORKS.lock().await;
     // computed before the fork exists (it counts the earlier forks of this chat)
     let wanted = fork_title(ctx, &meta).await;
     let (child, editor_text) = if msgs[idx].role == Role::User {
@@ -688,11 +728,9 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     } else {
         (ctx.deps.engine.fork(&meta.id, &msgs[idx].id).await?, None)
     };
-    // the engine names a fork "X (fork)" in English: give it the title in the user's language, numbered
-    let mut child = child;
-    if child.title != wanted && strip_fork_suffix(&child.title) == strip_fork_suffix(&meta.title) {
-        (child, ()) = ctx.deps.engine.update_session(&child.id, move |m| m.title = wanted).await?;
-    }
+    // The engine names a fork "X (fork)" in English: give it the title in the user's language, numbered. Always: a
+    // rename since `wanted` was made would leave the engine's name without a number.
+    let (child, ()) = ctx.deps.engine.update_session(&child.id, move |m| m.title = wanted).await?;
     let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
     ctx.emit_session_changed(&child, "created").await;
     let agents = ctx.load_agents().await;
@@ -922,7 +960,7 @@ mod tests {
         assert_eq!(list(json!(["srv__tool"])).unwrap().mcp_tool_allowlist, vec!["srv__tool".to_string()]);
         assert!(list(json!(vec!["t"; MAX_ALLOWLIST + 1])).is_err());
         assert!(list(json!(["x".repeat(MAX_ALLOWLIST_NAME + 1)])).is_err());
-        for bad in ["", " ", "srv__\u{202E}loot", "a\nb"] {
+        for bad in ["", " ", "srv__\u{202E}loot", "a\nb", "\u{301}", " \u{301}\u{301} "] {
             assert!(list(json!([bad])).is_err(), "{bad:?}");
         }
     }

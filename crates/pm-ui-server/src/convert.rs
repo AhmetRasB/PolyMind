@@ -150,16 +150,16 @@ pub fn permission_mode(meta: &SessionMeta, global: &AutoApprove) -> &'static str
     }
 }
 
-/// OpenClaw permissionMode -> (AgentMode, session auto-approve override).
-pub fn parse_permission_mode(s: &str) -> Option<(AgentMode, Option<AutoApprove>)> {
+/// OpenClaw permissionMode -> (AgentMode, the chat's own auto-approve rules). Every mode carries its rules: a chat
+/// without rules of its own follows the global ones, so "guarded" would run everything while YOLO is on there. Also
+/// for "read-only": the switch out of Plan mode asks, and the chat is guarded after it.
+pub fn parse_permission_mode(s: &str) -> Option<(AgentMode, AutoApprove)> {
+    let asks = AutoApprove::default();
     match s {
-        "read-only" => Some((AgentMode::Plan, None)),
-        "guarded" => Some((AgentMode::Act, None)),
-        "workspace" => Some((
-            AgentMode::Act,
-            Some(AutoApprove { read_project: true, edit_project: true, execute_safe: true, ..AutoApprove::default() }),
-        )),
-        "full" => Some((AgentMode::Act, Some(AutoApprove { yolo: true, ..AutoApprove::default() }))),
+        "read-only" => Some((AgentMode::Plan, asks)),
+        "guarded" => Some((AgentMode::Act, asks)),
+        "workspace" => Some((AgentMode::Act, AutoApprove { read_project: true, edit_project: true, execute_safe: true, ..asks })),
+        "full" => Some((AgentMode::Act, AutoApprove { yolo: true, ..asks })),
         _ => None,
     }
 }
@@ -683,8 +683,25 @@ mod tests {
     fn permission_modes() {
         let (m, aa) = parse_permission_mode("workspace").unwrap();
         assert_eq!(m, AgentMode::Act);
-        assert!(aa.unwrap().edit_project);
+        assert!(aa.edit_project);
         assert!(parse_permission_mode("bogus").is_none());
+    }
+
+    #[test]
+    fn a_permission_mode_of_a_chat_wins_over_the_global_rules() {
+        let v = json!({ "id": "s", "title": "t", "kind": SessionKind::Chat, "target": RouteTarget::Auto { tags: vec![] }, "createdAt": 1, "updatedAt": 1 });
+        let mut meta: SessionMeta = serde_json::from_value(v).unwrap();
+        let open = AutoApprove { yolo: true, mcp: true, network: true, mcp_tool_allowlist: vec!["mcp__a__b".into()], ..AutoApprove::default() };
+        for global in [open, AutoApprove::default()] {
+            for mode in ["read-only", "guarded", "workspace", "full"] {
+                let (m, aa) = parse_permission_mode(mode).unwrap();
+                (meta.mode, meta.auto_approve) = (m, Some(aa));
+                assert_eq!(permission_mode(&meta, &global), mode, "the row shows what was chosen");
+                let eff = effective_auto_approve(&meta, &global);
+                assert_eq!(eff.yolo, mode == "full");
+                assert!(!eff.mcp && !eff.network && eff.mcp_tool_allowlist.is_empty(), "{mode}");
+            }
+        }
     }
 
     #[test]

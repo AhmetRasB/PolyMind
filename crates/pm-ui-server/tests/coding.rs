@@ -365,6 +365,70 @@ async fn auto_approve_global_session_and_yolo_guard() {
     h.server.stop().await;
 }
 
+/// qa11 B 1: the mode chosen for a chat is stored and wins over the global rules, also when it is the stricter one.
+#[tokio::test]
+async fn a_permission_mode_chosen_for_a_chat_wins_over_global_yolo() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (key, meta) = new_session(&mut c, &h).await;
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "acknowledgeYolo": true, "patch": { "yolo": true, "mcp": true } })).await;
+    c.request("polymind.autoApprove.set", json!({ "sessionKey": key, "patch": { "yolo": false } })).await;
+    for mode in ["guarded", "read-only", "workspace", "full", "guarded"] {
+        let r = c.request("sessions.patch", json!({ "key": key, "permissionMode": mode })).await;
+        assert_eq!(r["entry"]["permissionMode"], mode, "{r}");
+        let got = c.request("polymind.autoApprove.get", json!({ "sessionKey": key })).await;
+        assert_eq!(got["session"], got["effective"], "the chat has rules of its own: {got}");
+        assert_eq!(got["effective"]["yolo"], mode == "full", "{mode}: {got}");
+        assert_eq!(got["effective"]["mcp"], false, "{mode}: {got}");
+        assert_eq!(got["global"]["yolo"], true);
+    }
+    // a value that is no mode is refused with a code and changes nothing; null is the same as leaving it out
+    for bad in [json!(""), json!(" "), json!(5), json!({ "mode": "full" }), json!("yolo")] {
+        for (method, p) in [("sessions.patch", json!({ "key": key, "permissionMode": bad })), ("sessions.create", json!({ "permissionMode": bad }))] {
+            let r = c.request_raw(method, p).await;
+            assert_eq!(r["error"]["details"]["code"], "bad_permission_mode", "{method} {bad}: {r}");
+        }
+    }
+    let before = h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve;
+    c.request("sessions.patch", json!({ "key": key, "permissionMode": null })).await;
+    assert_eq!(h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve, before);
+    h.server.stop().await;
+}
+
+/// qa11 B 2: a chat named by a blank or by a value that is no text does not turn a chat setting into a global one.
+#[tokio::test]
+async fn a_bad_session_key_never_changes_every_chat() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let (key, _) = new_session(&mut c, &h).await;
+    let before = h.engine.config().auto_approve;
+    for bad in [json!(""), json!(" "), json!(5), json!({}), json!([]), json!(true), json!(null)] {
+        for field in ["sessionKey", "key"] {
+            for p in [json!({ "patch": { "browser": true } }), json!({ "patch": { "yolo": true }, "acknowledgeYolo": true }), json!({ "reset": true })] {
+                let mut p = p;
+                p[field] = bad.clone();
+                let r = c.request_raw("polymind.autoApprove.set", p).await;
+                assert_eq!(r["error"]["details"]["code"], "bad_session_key", "{field} {bad}: {r}");
+            }
+            let r = c.request_raw("polymind.autoApprove.get", json!({ field: bad })).await;
+            assert_eq!(r["error"]["details"]["code"], "bad_session_key", "{field} {bad}: {r}");
+        }
+        c.error_of("polymind.autoApprove.set", json!({ "scope": "session", "sessionKey": bad, "patch": { "browser": true } })).await;
+    }
+    for bad in [json!(""), json!(5), json!("everything")] {
+        let r = c.request_raw("polymind.autoApprove.set", json!({ "scope": bad, "patch": { "browser": true } })).await;
+        assert_eq!(r["error"]["details"]["code"], "bad_scope", "{bad}: {r}");
+    }
+    assert_eq!(h.engine.config().auto_approve, before);
+    // `key` names a chat as everywhere else
+    let r = c.request("polymind.autoApprove.set", json!({ "key": key, "patch": { "browser": true } })).await;
+    assert_eq!((&r["scope"], &r["global"]["browser"]), (&json!("session"), &json!(false)));
+    // the panel sends the chat along when it changes the global rules
+    let r = c.request("polymind.autoApprove.set", json!({ "scope": "global", "sessionKey": key, "patch": { "browser": true } })).await;
+    assert_eq!((&r["scope"], &r["global"]["browser"]), (&json!("global"), &json!(true)));
+    h.server.stop().await;
+}
+
 /// Two windows change different switches of one chat at the same moment: a YOLO switched off stays off.
 #[tokio::test]
 async fn settings_of_one_chat_changed_from_two_windows_are_all_kept() {
@@ -410,6 +474,32 @@ async fn forks_made_at_the_same_moment_get_their_own_numbers() {
     let titles: Vec<String> = h.store.list_sessions(None, true).await.unwrap().into_iter().filter(|s| s.parent_id.as_deref() == Some(meta.id.as_str())).map(|s| s.title).collect();
     let distinct: std::collections::HashSet<&String> = titles.iter().collect();
     assert_eq!((titles.len(), distinct.len()), (10, 10), "{titles:?}");
+    h.server.stop().await;
+}
+
+/// qa11 B 3: a rename at the same moment does not give two forks one name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn forks_made_during_a_rename_get_their_own_numbers() {
+    let h = harness().await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let mut c = Client::open(&h).await;
+    let mut d = Client::open(&h).await;
+    for round in 0..15 {
+        let (key, meta) = new_session(&mut a, &h).await;
+        let m = Message::assistant_text("answer");
+        h.store.append_message(&meta.id, &m).await.unwrap();
+        let p = json!({ "sessionKey": key, "entryId": m.id });
+        tokio::join!(
+            a.request("sessions.fork", p.clone()),
+            b.request("sessions.fork", p.clone()),
+            c.request("sessions.fork", p.clone()),
+            d.request("sessions.patch", json!({ "key": key, "label": format!("Renamed {round}") })),
+        );
+        let titles: Vec<String> = h.store.child_sessions(&meta.id).await.unwrap().into_iter().map(|s| s.title).collect();
+        let distinct: std::collections::HashSet<&String> = titles.iter().collect();
+        assert_eq!((titles.len(), distinct.len()), (3, 3), "round {round}: {titles:?}");
+    }
     h.server.stop().await;
 }
 

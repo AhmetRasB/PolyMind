@@ -60,6 +60,10 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
     // Every connection issues a few ordinary calls first (`health`, `sessions.list`...), so this is where the
     // background pieces of this feature (saved Labs switches, role policy of new sessions) are started, once per server.
     ensure_background(ctx);
+    // Every method that no earlier area answers comes by here before it is handled, `chat.send` as well.
+    if method == "chat.send" {
+        return roles::before_send(ctx, p).await.err().map(Err);
+    }
     let r = match method {
         "polymind.access.get" => access::get(ctx).await,
         "polymind.access.token.reveal" => access::reveal(ctx),
@@ -127,6 +131,11 @@ fn ensure_background(ctx: &Arc<UiCtx>) {
                         continue;
                     }
                     let Some(ctx) = weak.upgrade() else { return };
+                    if frame.payload.get("reason").and_then(Value::as_str) == Some("run-start") {
+                        if let Some(key) = frame.payload.get("sessionKey").and_then(Value::as_str) {
+                            roles::on_run_started(&ctx, key).await;
+                        }
+                    }
                     if let Some(id) = frame.payload.get("sessionId").and_then(Value::as_str) {
                         let created = frame.payload.get("reason").and_then(Value::as_str) == Some("created");
                         roles::on_session_announced(&ctx, id, created).await;

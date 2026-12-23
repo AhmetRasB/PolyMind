@@ -304,6 +304,10 @@ const CODE_TEXT: Record<string, Text> = {
     "Use at most 80 characters, without line breaks or invisible characters.",
     "En çok 80 karakter kullanın; satır sonu ya da görünmeyen karakter olmasın.",
   ],
+  folder_not_found: [
+    "This folder does not exist right now. Check the path, or a drive or link that is not there.",
+    "Bu klasör şu anda yok. Yolu ya da yerinde olmayan bir sürücüyü veya bağlantıyı denetleyin.",
+  ],
   project_not_found: [
     "This project no longer exists. It may have been removed in another window.",
     "Bu proje artık yok. Başka bir pencerede kaldırılmış olabilir.",

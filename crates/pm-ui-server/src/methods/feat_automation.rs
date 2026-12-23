@@ -1567,6 +1567,12 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let hours = a.active_hours.as_deref().and_then(|h| active_hours_to_json(h, None));
         return Ok(json!({ "ok": true, "ran": false, "reason": "outside-active-hours", "activeHours": hours }));
     }
+    // Checked when it was saved, but it may be gone since: whose role the chat of this run would have could not be told.
+    if let Some(dir) = a.cwd.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+        if !tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()) {
+            return Err(RpcError::invalid(format!("the project folder '{}' does not exist", truncate_chars(dir, 200))).with_detail_code("folder_not_found"));
+        }
+    }
     match gw.start_automation_now(&id) {
         Ok(()) => Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() })),
         // started by the scheduler between the check above and this call

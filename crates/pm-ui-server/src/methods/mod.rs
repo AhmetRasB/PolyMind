@@ -22,7 +22,7 @@ mod feat_memory;
 mod feat_logs;
 mod feat_meetings;
 mod feat_talk;
-mod feat_access;
+pub(crate) mod feat_access;
 mod feat_system;
 mod feat_calendar;
 mod feat_ide;

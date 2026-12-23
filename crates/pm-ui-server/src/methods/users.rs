@@ -6,6 +6,7 @@ use std::sync::Arc;
 use pm_types::*;
 use serde_json::{json, Map, Value};
 
+use super::feat_access::roles::{say_project_role_went, ProjectsChange};
 use crate::ctx::{UiCtx, KV_PREFS};
 use crate::wire::*;
 
@@ -257,6 +258,7 @@ pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult 
         return Err(RpcError::invalid("path is not a directory"));
     }
     let _g = register_lock().lock().await;
+    let roles = ProjectsChange::begin(ctx).await?;
     let existing = ctx.deps.store.list_projects().await?;
     // The same folder written another way (letter case on macOS / Windows, a symlink, a stored path from an older
     // build) is the same project: compared by the folder itself, not by the text of the path.
@@ -271,25 +273,32 @@ pub(crate) async fn projects_register(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult 
             e.name = n;
         }
         ctx.deps.store.upsert_project(&e).await?;
+        roles.finish(ctx, None).await;
         projects_changed(ctx);
         return Ok(project_record(&e));
     }
     let name = given_name.or_else(|| canon.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_else(|| "project".into());
     let pr = Project { id: new_id(), name, path: canon, created_at: now(), last_opened_at: Some(now()) };
     ctx.deps.store.upsert_project(&pr).await?;
+    roles.finish(ctx, None).await;
     projects_changed(ctx);
     Ok(project_record(&pr))
 }
 
+/// The project's role goes with it: its chats get the role of the project around it, or none.
 pub(crate) async fn projects_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").or_else(|| p_str(p, "projectId")).ok_or_else(|| RpcError::invalid("id required"))?;
     let _g = register_lock().lock().await;
     let exists = ctx.deps.store.list_projects().await?.iter().any(|x| x.id == id);
+    let mut out = json!({ "removed": exists });
     if exists {
+        let roles = ProjectsChange::begin(ctx).await?;
         ctx.deps.store.delete_project(id).await?;
+        let done = roles.finish(ctx, Some(id)).await;
+        say_project_role_went(ctx, &mut out, &done);
         projects_changed(ctx);
     }
-    Ok(json!({ "removed": exists }))
+    Ok(out)
 }
 
 pub(crate) async fn projects_rename(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {

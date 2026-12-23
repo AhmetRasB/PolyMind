@@ -730,3 +730,29 @@ async fn a_failed_run_with_notification_delivery_sends_its_own_event() {
         assert!(!w.events.iter().any(|e| e["event"] == "polymind.automation.notice"), "announced once");
     }
 }
+
+/// QA16 B 4: the folder was there when the automation was saved and is gone now: "Run now" is refused and makes no chat.
+#[tokio::test]
+async fn an_automation_does_not_run_in_a_missing_folder() {
+    let h = harness().await;
+    let dir = h.project.path().join("work");
+    std::fs::create_dir(&dir).unwrap();
+    let (mut c, _) = Client::open(&h).await;
+    let job = c
+        .request(
+            "cron.add",
+            json!({ "name": "x", "enabled": false, "schedule": { "kind": "cron", "expr": "0 9 * * *" }, "sessionTarget": "isolated", "wakeMode": "now", "projectDir": dir, "payload": { "kind": "agentTurn", "message": "m" } }),
+        )
+        .await;
+    std::fs::remove_dir(&dir).unwrap();
+    let count = h._store.list_sessions(None, true).await.unwrap().len();
+    let r = c.request_raw("cron.run", json!({ "id": job["id"] })).await;
+    assert_eq!((&r["ok"], &r["error"]["details"]["code"]), (&json!(false), &json!("folder_not_found")), "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().ends_with("does not exist"), "{r}");
+    let (mut tr, _) = Client::open_in(&h, "tr-TR").await;
+    let r = tr.request_raw("cron.run", json!({ "id": job["id"] })).await;
+    assert!(r["error"]["message"].as_str().unwrap().ends_with("proje klasörü bulunamadı."), "{r}");
+    assert_eq!(h._store.list_sessions(None, true).await.unwrap().len(), count, "no chat was made");
+    std::fs::create_dir(&dir).unwrap();
+    assert_eq!(c.request("cron.run", json!({ "id": job["id"] })).await["enqueued"], true);
+}

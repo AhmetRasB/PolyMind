@@ -343,24 +343,26 @@ fn permission_mode_param(ctx: &UiCtx, p: &Value) -> Result<Option<(AgentMode, Au
 
 /// `access/rules-from/<chat id>`: whether the auto-approve rules stored on a chat were chosen for it or put there by a
 /// role. The rules alone do not tell: the read-only role has the same ones as Guarded.
-const KV_RULES_FROM: &str = "access/rules-from/";
+pub(crate) const KV_RULES_FROM: &str = "access/rules-from/";
+
+/// `access/home/<chat id>` = `{folder}`: where the folder of a chat was the last time it was found, links followed (`null`:
+/// never found). Its project role goes by it while the folder cannot be found.
+pub(crate) const KV_HOME: &str = "access/home/";
+
+/// Remove what is noted about the rules of a chat that is gone.
+pub(crate) async fn forget_chat(ctx: &UiCtx, id: &str) {
+    for kv in [KV_RULES_FROM, KV_HOME] {
+        let _ = ctx.deps.store.kv_delete(&format!("{kv}{id}")).await;
+    }
+}
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RulesFrom {
-    /// Chosen for this chat by the user.
+    /// Chosen for this chat by the user. On a chat without rules: the user took them off, it follows the global ones.
     User,
-    /// Put there by a role, with the rules it wrote and the project the chat belonged to then (`None`: no project, or a
-    /// note from before it was kept). A chat that has other rules now was changed after that.
-    Role(AutoApprove, Option<String>),
-}
-
-impl RulesFrom {
-    pub(crate) fn project(&self) -> Option<&str> {
-        match self {
-            RulesFrom::User => None,
-            RulesFrom::Role(_, project) => project.as_deref(),
-        }
-    }
+    /// Put there by a role, with the rules it wrote. `true`: the chat has that role. `false`: the role went and these stayed
+    /// (or a note from before this was kept). A chat that has other rules now was changed after that.
+    Role(AutoApprove, bool),
 }
 
 /// Held while the rules of a chat and the note about who set them change together. Taken after every other lock of this
@@ -371,23 +373,23 @@ pub(crate) fn rules_lock() -> &'static tokio::sync::Mutex<()> {
 }
 
 /// Who set the rules of a chat. `None`: not known (a chat from before this was noted, or one without own rules).
-pub(crate) async fn rules_from(ctx: &UiCtx, id: &str) -> Result<Option<RulesFrom>, RpcError> {
-    let v = ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{id}")).await?.unwrap_or(Value::Null);
-    Ok(match v.get("by").and_then(Value::as_str) {
-        Some("user") => Some(RulesFrom::User),
-        Some("role") => {
-            let rules = v.get("rules").and_then(|r| serde_json::from_value(r.clone()).ok());
-            rules.map(|r| RulesFrom::Role(r, p_str(&v, "project").map(str::to_string)))
-        }
+async fn rules_from(ctx: &UiCtx, id: &str) -> Result<Option<RulesFrom>, RpcError> {
+    Ok(ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{id}")).await?.as_ref().and_then(parse_rules_from))
+}
+
+pub(crate) fn parse_rules_from(v: &Value) -> Option<RulesFrom> {
+    match v.get("by").and_then(Value::as_str)? {
+        "user" => Some(RulesFrom::User),
+        "role" => Some(RulesFrom::Role(serde_json::from_value(v.get("rules")?.clone()).ok()?, p_bool(v, "on") == Some(true))),
         _ => None,
-    })
+    }
 }
 
 pub(crate) async fn set_rules_from(ctx: &UiCtx, id: &str, from: Option<&RulesFrom>) -> Result<(), RpcError> {
     let k = format!("{KV_RULES_FROM}{id}");
     match from {
         Some(RulesFrom::User) => ctx.deps.store.kv_set(&k, &json!({ "by": "user" })).await?,
-        Some(RulesFrom::Role(r, project)) => ctx.deps.store.kv_set(&k, &json!({ "by": "role", "rules": r, "project": project })).await?,
+        Some(RulesFrom::Role(r, on)) => ctx.deps.store.kv_set(&k, &json!({ "by": "role", "rules": r, "on": on })).await?,
         None => ctx.deps.store.kv_delete(&k).await?,
     }
     Ok(())
@@ -464,6 +466,17 @@ pub(crate) async fn project_param(ctx: &UiCtx, p: &Value) -> Result<Option<Strin
     Ok(Some(id.to_string()))
 }
 
+/// The folder of a call that makes a chat (`cwd`, or `workspaceDir`). One that is not there is refused: whose role the chat
+/// would have could not be told.
+pub(crate) async fn folder_param(ctx: &UiCtx, p: &Value) -> Result<Option<String>, RpcError> {
+    let Some(c) = p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::trim).filter(|c| !c.is_empty()) else { return Ok(None) };
+    if !tokio::fs::metadata(c).await.is_ok_and(|m| m.is_dir()) {
+        let msg = say(ctx, "The project folder does not exist or is not a folder.", "Proje klasörü yok ya da bir klasör değil.");
+        return Err(RpcError::invalid(msg).with_detail_code("folder_not_found"));
+    }
+    Ok(Some(c.to_string()))
+}
+
 /// Where a fork "from the last completed message" ends. While a run is active (`busy`) the question it answers is left
 /// out with everything after it: in the fork nothing would answer it. `None`: nothing is completed yet.
 fn last_completed(msgs: &[Message], busy: bool) -> Option<&Message> {
@@ -521,13 +534,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         Some(_) => return Err(RpcError::invalid(say(ctx, "model must be text", "model metin olmalı"))),
     };
     // a project folder that does not exist (or is a file) would give a chat whose tools all fail
-    let cwd = p_str(p, "cwd").or_else(|| p_str(p, "workspaceDir")).map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
-    if let Some(c) = &cwd {
-        let is_dir = tokio::fs::metadata(c).await.map(|m| m.is_dir()).unwrap_or(false);
-        if !is_dir {
-            return Err(RpcError::invalid(say(ctx, "The project folder does not exist or is not a folder.", "Proje klasörü yok ya da bir klasör değil.")));
-        }
-    }
+    let cwd = folder_param(ctx, p).await?;
     let parent = match p_str(p, "parentSessionKey") {
         Some(k) => Some(ctx.resolve_session(k, None, false).await?),
         None => None,
@@ -578,6 +585,8 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
     } else {
         None
     };
+    // a fork is the same chat again, also when there is no message to copy yet
+    let original = parent.as_ref().filter(|_| fork);
     let meta = match forked {
         Some(child) => child,
         None => ctx
@@ -588,8 +597,12 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
             parent_id: parent.as_ref().map(|m| m.id.clone()),
             title: title.or(fork_name),
             kind,
-            target: target.or_else(|| profile.map(|a| a.target.clone())),
-            agent_profile_id: profile.map(|a| a.id.clone()),
+            target: target.or_else(|| profile.filter(|_| original.is_none()).map(|a| a.target.clone())),
+            agent_profile_id: match original {
+                Some(o) => o.agent_profile_id.clone(),
+                None => profile.map(|a| a.id.clone()),
+            },
+            compare_models: original.map(|o| o.compare_models.clone()).unwrap_or_default(),
             cwd,
             ..Default::default()
         })
@@ -789,9 +802,10 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
-        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id), format!("{KV_RULES_FROM}{}", s.id)] {
+        for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {
             let _ = ctx.deps.store.kv_delete(&kv).await;
         }
+        forget_chat(ctx, &s.id).await;
         ctx.set_unread(&s.id, false).await;
         crate::ctx::lk(&ctx.status).remove(&s.id);
         crate::ctx::lk(&ctx.seq).remove(&s.id);

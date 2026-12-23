@@ -24,7 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
-use super::sessions::{inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom};
+use super::sessions::{folder_param, forget_chat, inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -497,7 +497,8 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             // stored on a chat when it was asked for and acknowledged there.
             let start = AutoApprove { yolo: false, ..global.clone() };
             let _rules = rules_lock().lock().await;
-            if !reset && !no_change {
+            // Also for a reset: that the chat follows the global rules is the user's choice, no role comes back by itself.
+            if !no_change {
                 set_rules_from(ctx, &id, Some(&RulesFrom::User)).await?;
             }
             // the patch goes onto what is stored now: another window may have changed a switch since this one read them
@@ -514,9 +515,6 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 })
                 .await?;
             changed?;
-            if reset {
-                set_rules_from(ctx, &id, None).await?;
-            }
             drop(_rules);
             ctx.emit_session_changed(&meta, "patch").await;
             Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
@@ -787,6 +785,8 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     parent_message_id: Some(entry.to_string()),
                     title: Some(wanted.clone()),
                     kind: Some(SessionKind::SubChat),
+                    agent_profile_id: meta.agent_profile_id.clone(),
+                    compare_models: meta.compare_models.clone(),
                     ..Default::default()
                 })
                 .await?
@@ -849,12 +849,17 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         return Err(RpcError::invalid("pick at least 2 different models"));
     }
     let project_id = project_param(ctx, p).await?;
+    if let Some(k) = ["cwd", "workspaceDir"].into_iter().find(|k| p.get(*k).is_some_and(|v| !v.is_null() && !v.is_string())) {
+        let msg = say(ctx, &format!("{k} has a value of the wrong type"), &format!("{k} türü yanlış bir değer içeriyor"));
+        return Err(RpcError::invalid(msg).with_detail_code(super::feat_channels::WRONG_TYPE));
+    }
+    let cwd = folder_param(ctx, p).await?;
     let meta = ctx
         .deps
         .engine
         .create_session(pm_engine::CreateSessionArgs {
             project_id,
-            cwd: p_str(p, "cwd").map(str::to_string),
+            cwd,
             title: compare_title(p_str(p, "title"), &prompt),
             kind: Some(SessionKind::Compare),
             compare_models: models,
@@ -870,7 +875,7 @@ async fn compare_start(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         if let Err(de) = ctx.deps.store.delete_session(&meta.id).await {
             tracing::warn!("could not remove the unused compare chat {}: {de}", meta.id);
         }
-        let _ = set_rules_from(ctx, &meta.id, None).await;
+        forget_chat(ctx, &meta.id).await;
         return Err(e);
     }
     ctx.emit_session_changed(&meta, "created").await;

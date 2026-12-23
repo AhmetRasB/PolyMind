@@ -303,6 +303,11 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
 }
 
 async fn dispatch(ctx: &Arc<UiCtx>, session_id: &str, run_id: String, args: SendArgs, temp_dirs: Vec<PathBuf>, hold: bool) -> Result<(), RpcError> {
+    // the chat's project role is settled before anything can run (a queued message and a meeting's action items too)
+    if let Err(e) = crate::methods::feat_access::roles::before_run(ctx, session_id).await {
+        remove_temp_dirs(temp_dirs).await;
+        return Err(e);
+    }
     if hold {
         ctx.hold(&run_id);
     }
@@ -471,6 +476,7 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
     ctx.bump_epoch(sid).await;
     ctx.emit_session_changed(session, "rewind").await;
 
+    crate::methods::feat_access::roles::before_run(ctx, sid).await?;
     let engine_run = ctx.deps.engine.regenerate(sid, None).await?;
     // The engine names this run itself, so its first event may have been seen already; then it keeps that id.
     // (runs before pending: the order `ensure_run` locks them in)

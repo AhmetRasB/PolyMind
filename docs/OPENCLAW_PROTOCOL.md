@@ -1782,10 +1782,16 @@ events are `EVENTS` in the same file. Remote access (`polymind.remote.*`) is in 
 | `polymind.window.setLanguage` | `{locale}` | `{locale}` | Changes the language of this connection only (`connect.locale` names the first one). Requests after it and events use the new language. No usable `locale`: code `locale_required`. Answered in `conn.rs`, so it is not in `METHODS`, but `hello-ok` lists it. |
 | `polymind.meetings.cancelSummary` | `{id}` | `{cancelled}` | `false` when no summary was being written. The waiting `polymind.meetings.summarize` call fails with `SUMMARY_CANCELLED`. A second `summarize` for the same meeting fails with `SUMMARY_RUNNING`. |
 | `polymind.meetings.transcribe` | adds `existingAudio: true`, `audioId?` | as before | Transcribes audio the meeting already keeps: the newest, or the recording named by `audioId`. Only the lines of that audio are replaced. An added file still replaces the whole transcript. |
-| `polymind.mcp.updatePreview` | `{name}` plus the edit: `command`, `args`, `env` (command server), `url`, `headers` (HTTP or SSE), or `params` (catalog server) | `{name, transport, commandLine, url, env, commandAvailable, changed, clearsAutoApprove, restarts}` | Saves nothing. Secret values come back masked; a masked value sent back keeps the saved one. `MCP_VALUE_NEEDED`: a hidden value must be typed again. |
-| `polymind.mcp.update` | the same, plus `confirmed: true` and `confirmedCommand` (the preview's `commandLine`) | `{server, changed}` | When what runs changes, the server's auto-approvals are cleared. |
-| `polymind.skills.uninstall` | `{name, removeServers?}` | `{ok, name, mcpServersLeft, mcpServersRemoved}` | MCP servers imported from the plugin stay unless `removeServers` is true. |
-| `polymind.skills.mcpImport` | `{plugin, names, confirmed: true, confirmedCommands?}` | the imported servers | `commands_changed` when `confirmedCommands` is not what would run. Auto-approvals in the plugin file are ignored. |
+| `polymind.mcp.updatePreview` | `{name}` plus the edit: `command`, `args`, `env` (command server), `url`, `headers` (HTTP or SSE), or `params` (catalog server) | `{name, transport, commandLine, url, env, commandAvailable, changed, clearsAutoApprove, restarts}` | Saves nothing. Secret values come back masked; a masked value sent back keeps the saved one. `MCP_VALUE_NEEDED`: a hidden value must be typed again. `clearsAutoApprove`: what runs changes, and a tool of the server is approved now: by the server's own approvals, an "Always allow" of any chat, the global list or the list of a chat. A name that is only in a saved role does not count here. |
+| `polymind.mcp.update` | the same, plus `confirmed: true` and `confirmedCommand` (the preview's `commandLine`) | `{server, changed, notices?}` | When what runs changes, the approvals of its tools are cleared, also those outside the server (see "Tool approvals" below the table). |
+| `polymind.mcp.delete` | `{name}` | `{ok, notices?}` | The approvals of its tools go with it. |
+| `polymind.mcp.install` | `{catalogId, params?, confirmed: true, confirmedCommand}` | `{server, notices?}` | Replaces a server of the same name (`replaces` in the preview); its approvals go. |
+| `polymind.mcp.import` | `{json, names?, confirmed: true, confirmedCommands}` | `{servers, errors, notices?}` | Replaces servers of the same name; their approvals go. Which list of `json` is read: see "Server lists" below the table. |
+| `polymind.autoApprove.set` | `{scope: "global"}` or `{sessionKey}`, plus `patch` or `reset: true` | the rules | `patch.mcpToolAllowlist` replaces the list of tools that never ask. A new name in it must be a tool that a saved server lists right now, else `MCP_UNKNOWN_TOOL` (see "Tool approvals"). |
+| `polymind.skills.uninstall` | `{name, removeServers?}` | `{ok, name, mcpServersLeft, mcpServersRemoved, notices?}` | MCP servers imported from the plugin stay unless `removeServers` is true. The approvals of removed ones go. When those cannot be removed, the call still succeeds, the servers are in `mcpServersLeft`, and `notices` has `{code: "approvals_not_removed", servers, message}`. |
+| `polymind.skills.mcpImport` | `{plugin, names, confirmed: true, confirmedCommands?, overwrite?}` | `{servers, errors, notices?}` | `commands_changed` when `confirmedCommands` is not what would run. Auto-approvals in the plugin file are ignored. Without `overwrite: true` a server that exists stays as it is, with its approvals, and is in `errors` with the code `exists`. |
+| `sessions.create`, `polymind.compare.start` | `projectId?`, `cwd?` (or `workspaceDir?`) | as before | The folder is `cwd`, or that of the project when no `cwd` is given. When it does not exist or is not a folder: `folder_not_found`, and no chat is made. A `cwd` that exists is enough, also when the project's folder is gone. Unknown `projectId`: `project_not_found`. |
+| `projects.register` | `{path, name?}` | the project | A folder that is registered already gives the project that is there, not a second one (see "Two projects in one folder" below the table). |
 | `polymind.routing.presets.delete` | `{slug}` | `{slug, deleted, defaultsReset}` | `defaultsReset` lists the settings that used the preset and were put back: `model` (now Auto), `planModel` (now the same as the default). Unknown slug: `not_found`. |
 | `approval.get` | `{id, includeReviewEvidence?}` | `{approval, canDecide?, reviewEvidence?}` | A waiting or an answered approval. `reviewEvidence` is the whole diff of a waiting edit, when asked for. |
 | `approval.resolve` | as in A.3.10 | | A decision the approval does not offer is refused with `APPROVAL_DECISION_NOT_OFFERED`; nothing changes. |
@@ -1802,6 +1808,52 @@ Retry in place (`chat.send` with `retryMessageId`):
   user, then repeat the call with `retryRemoves` set to that number. If the number changed in between, it is refused again.
 * Other refusals: `retry_message_gone` (no such user message in the chat), `retry_needs_new_message` (the text starts with `@` or
   `/`, or it is a Compare chat: send it as a new message), `session_active` (a reply is running or a message is waiting).
+
+Tool approvals of a tool server. When a server is new, replaced, renamed or deleted, or its program, arguments, variables,
+address or headers change, nothing the user allowed for the tools of that name counts any more:
+
+* Besides the server's own approvals this takes the "Always allow" grants of every chat, and the names (`mcp__<server>__<tool>`)
+  in the global list, in the list of every chat (archived ones too) and in the rules kept with the saved roles. It is done
+  before the new program can start. A change of only `enabled` or `timeoutSecs` takes nothing.
+* It is the same for `polymind.mcp.update`, `polymind.mcp.delete`, `polymind.mcp.import`, `polymind.mcp.install`,
+  `polymind.skills.mcpImport`, `polymind.skills.uninstall` (with `removeServers`), `config.patch` and `config.set`.
+* The answer then has `notices: [{code: "MCP_APPROVALS_CLEARED", servers, message}]`: `servers` are the names that lost
+  something, `message` is in the window's language. Without a loss there is no `notices`. Approvals that were only in the
+  entry of a server that is deleted or replaced are not reported; `polymind.mcp.update` does report them. `config.patch` and
+  `config.set` also report approvals that the document gives and that were not saved, and can add a second notice,
+  `MCP_SAVED_OFF`.
+* `approvals_not_removed`: a grant could not be removed, so the server was not changed. Approvals removed before that stay
+  removed. With `config.patch` and `config.set`, other settings of the document may be saved already.
+  `polymind.skills.uninstall` does not fail with it (see the table).
+* `MCP_UNKNOWN_TOOL`: only a tool that a saved server lists right now can be approved. This holds for
+  `polymind.mcp.setAutoApprove`, for `mcpToolAllowlist` in `polymind.autoApprove.set` (global or one chat) and for
+  `polymind.autoApprove` in the config document. `polymind.roles.save` refuses a new name no saved server lists in the same
+  way; a name already in the saved role may stay. A name that is in the list already may stay. A chat without rules of its own
+  is compared with the global list. Nothing of the list is saved when it is refused.
+* Two server names that give the same tool names (`my server` and `my_server`), or where one goes on with `__` after the other
+  (`a` and `a__b`), cannot be told apart: a change of one can take the approvals of the other outside its entry.
+
+Server lists (`json` of `polymind.mcp.importPreview` and `polymind.mcp.import`, and the `.mcp.json` of a plugin):
+
+* Read is the first of these that has something in it: `mcpServers`, `servers`, `mcp_servers`, `mcp.servers`,
+  `mcp.mcpServers`, `mcp`. An empty one, or one that is not an object, is passed over. `mcp.servers` with a `command` or an
+  address of its own is a server with that name, not a list.
+* Without any of these keys the whole JSON is the list. In a plugin's file `mcp` alone does not count as a list: there the
+  whole file is the list, and `mcp` is the name of a server.
+* Another filled list is not read. The preview names it with the code `server_list_ignored`: in `invalid` of
+  `polymind.mcp.importPreview`, as a row with `problemCode` in `servers` of `polymind.skills.mcpPreview`.
+
+Two projects in one folder. This happens when a registered folder is replaced by a link to the folder of another project:
+
+* A chat gets the role of the closest project around its folder that has one. When projects with a role are the same folder,
+  the stricter role counts: the one that approves nothing the other asks about, and asks about something the other approves.
+  When neither is stricter, the project registered first counts. Which was opened last does not matter. The role of the
+  chat's agent still comes before that of a project.
+* `projects.register` answers with the project registered at just the given path; else with the one at the real path (links
+  followed); else with the one registered first of those that lead to the same folder. A given `name` renames it.
+
+The chat that `/newtask` makes keeps the agent of the chat it comes from, with its tools and its role, as it keeps the
+project, the folder and the model.
 
 `device.pair.list`, `device.pair.remove` and `device.pair.rename` are advertised for the Devices page (connected screens). This
 replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
@@ -1820,7 +1872,7 @@ replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 | `polymind.update.progress` | `{reason}`, without `phase` | A check, a skip, a snooze, the automatic-check switch or closing the "updated" notice: read `polymind.update.status` again. With `phase` it is the progress of an install. |
 | `polymind.council.event` | `{kind: "agentsChanged", agentId, ts}` or `{kind: "rolesChanged", projectPath, ts}`, without `runId` | A pinned model or the roles of a project changed. |
 | `polymind.knowledge.ingest` | `{collection, name, state: "changed", reason, ts}` | A collection was created or deleted, or a document removed. Other `state` values are the progress of indexing. |
-| `polymind.grants.changed` | `{reason: "grant"\|"revoke"\|"session-delete"\|"session-reset", ts, ...}` | A standing "Always allow" was added or dropped. |
+| `polymind.grants.changed` | `{reason: "grant"\|"revoke"\|"session-delete"\|"session-reset"\|"mcp-server", ts, ...}` | A standing "Always allow" was added or dropped. `mcp-server`: those for the tools of a changed or deleted tool server went; it carries only `reason` and `ts`. If the global list lost names too, `config.changed` with `reason: "autoApprove"` is sent; each chat whose list lost names gets `sessions.changed` with `reason: "patch"`. |
 | `polymind.templates.changed` | `{reason: "save"\|"delete"\|"import", id, ts}` | A chat template changed. |
 | `polymind.worktrees.changed` | `{reason: "create"\|"remove"\|"prune", projectId, repoRoot, ts}` | A worktree changed. |
 

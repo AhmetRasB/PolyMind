@@ -56,6 +56,20 @@ const ABOUT_OPTIONS: &[&str] = &[
     "do", "does", "mean", "means", "option", "options", "flag", "flags", "argument", "switch", "is", "in", "and", "or", "for", "not", "fails", "works", "ne", "nedir", "secenegi", "parametresi", "ve", "ile", "icin",
 ];
 
+/// Fields of a user in code: `user.name`, `user_id`, `userId`.
+const USER_FIELDS: &[&str] = &["name", "id"];
+/// Words beside such a field that make a short line a question about it.
+const ABOUT_FIELDS: &[&str] = &["undefined", "null", "none", "empty", "missing", "vs", "or", "and", "field", "column", "nedir", "neden", "ne", "ve", "bos", "yok"];
+
+/// What stands for a value in an example (`key: value`).
+const EXAMPLE_VALUES: &[&str] = &["value", "values", "val", "placeholder", "deger"];
+
+/// First words of a number of tokens (`max_tokens`), and last words of a setting that holds a number (`session.timeout`).
+const TOKEN_COUNTS: &[&str] = &["max", "min", "num", "total", "input", "output", "prompt", "completion"];
+const MEASURES: &[&str] = &["size", "length", "len", "count", "limit", "limits", "timeout", "ttl", "rounds", "bits", "budget", "usage", "window", "age", "expiry", "lifetime"];
+/// Parts of a name that make even a number a secret.
+const STRONG_STEMS: &[&str] = &["passw", "passphrase", "passcode", "secret", "credential", "sifre", "parola"];
+
 /// Names of public licenses (`npm init --license MIT`).
 const PUBLIC_LICENSES: &[&str] = &["mit", "apache", "bsd", "gpl", "lgpl", "agpl", "mpl", "isc", "unlicense", "cc"];
 
@@ -121,9 +135,11 @@ pub(super) fn any(lines: &[String]) -> bool {
     {
         return true;
     }
-    if card_number(&text) || account_number(&lower) || sql_login(&lower) || pair_in_call(&text) || value_in_tags(&text) {
+    if card_number(&text) || account_number(&lower) || sql_login(&lower) || pair_in_call(&text) || value_in_tags(&text) || lines.iter().any(|l| long_dash_option(l)) {
         return true;
     }
+    // "-->" is an arrow too, but not at the end of a comment
+    let text = if text.contains("<!--") { text } else { text.replace("-->", "->").replace("==>", "=>") };
     let mut words = Vec::new();
     // a command may go on in the next line
     let mut goes_on = false;
@@ -143,10 +159,11 @@ pub(super) fn any(lines: &[String]) -> bool {
 /// all four Turkish i, wide letters and digits, long dashes, every kind of quotation mark (also `\"` and `&quot;`), arrows.
 /// Upper and lower case stay (they part "clientSecret").
 fn plain_letters(text: &str) -> String {
-    let text = QUOTE_ENTITIES.iter().fold(text.replace('→', "->").replace('←', "<-").replace('⇒', "=>"), |t, (entity, quote)| t.replace(entity, quote));
+    let arrows = text.replace(['→', '⟶', '➜', '➔', '➝', '➞', '➡', '⇨'], "->").replace(['←', '⟵', '⬅'], "<-").replace(['⇒', '⟹'], "=>");
+    let text = QUOTE_ENTITIES.iter().fold(arrows, |t, (entity, quote)| t.replace(entity, quote));
     let plain = text
         .chars()
-        .filter(|c| !matches!(c, '\u{300}'..='\u{36F}'))
+        .filter(|c| !matches!(c, '\u{300}'..='\u{36F}' | '\u{FE0E}' | '\u{FE0F}'))
         .map(|c| match c {
             '\u{FF01}'..='\u{FF5E}' => char::from_u32(c as u32 - 0xFEE0).unwrap_or(c),
             '\u{660}'..='\u{669}' => char::from(b'0' + (c as u32 - 0x660) as u8),
@@ -236,17 +253,163 @@ fn has_sign(words: &[Word], i: usize) -> bool {
     words[i].raw.trim_end_matches(quotes).ends_with([':', '=']) || words.get(i + 1).is_some_and(|n| n.raw.starts_with([':', '=']))
 }
 
+/// Whether the word at `i` is an arrow standing alone.
+fn is_arrow(words: &[Word], i: usize) -> bool {
+    words.get(i).is_some_and(|w| matches!(w.raw.as_str(), "->" | "<-" | "=>"))
+}
+
+/// Whether the word at `i` is one step of a way: "login -> session -> home".
+fn in_chain(words: &[Word], i: usize) -> bool {
+    is_arrow(words, i + 1) && (is_arrow(words, i + 3) || i.checked_sub(1).is_some_and(|b| is_arrow(words, b)))
+}
+
+/// What the word at `i` has after a sign at its start that sets a value (`=x`, `:`, `?=`, `->`); `None` when it starts
+/// with something else, also with `==` and `::`.
+fn after_sign(words: &[Word], i: usize) -> Option<&str> {
+    let raw = words.get(i)?.raw.as_str();
+    let rest = raw.trim_start_matches(|c: char| "=:?+-*/%|&^~.<>!".contains(c));
+    let sign = &raw[..raw.len() - rest.len()];
+    let sets = matches!(sign, "->" | "<-") || (sign.contains([':', '=']) && !["==", "===", "!=", "!==", "<=", ">=", "::"].contains(&sign));
+    sets.then_some(rest)
+}
+
+// ------------------------------------------------------------------------------------------------ names that are none
+
+/// The word at `i` in lower case without fields of a user in code (`user.name`, `{user.name}`, `user_id`, `userId`).
+/// `None` when it has none, or when one may be set or be a part of a login.
+fn without_user_field(words: &[Word], i: usize) -> Option<String> {
+    let w = &words[i];
+    let raw = w.raw.as_str();
+    // `DB_USER_ID x` is a setting
+    if (w.parts.len() > 2 && !raw.contains(char::is_lowercase)) || ["my", "benim"].contains(&before(words, i)) {
+        return None;
+    }
+    let lower = raw.to_ascii_lowercase();
+    let (mut rest, mut from) = (String::new(), 0);
+    for (at, user) in lower.match_indices("user") {
+        let tail = &lower[at + user.len()..];
+        let joint = ["?.", "->", "::", ".", "_", "-"].into_iter().find(|j| tail.starts_with(j)).unwrap_or_default();
+        let field_at = at + user.len() + joint.len();
+        let Some(field) = USER_FIELDS.iter().find(|f| lower[field_at..].starts_with(**f)) else { continue };
+        // "username" is the word of a login, "userName" a name in code
+        let bytes = raw.as_bytes();
+        if joint.is_empty() && !(bytes[field_at - 1].is_ascii_lowercase() && bytes[field_at].is_ascii_uppercase()) {
+            continue;
+        }
+        let end = field_at + field.len();
+        if field_is_set(words, i, at, end) {
+            return None;
+        }
+        rest.push_str(&lower[from..at]);
+        rest.push(' ');
+        from = end;
+    }
+    (from > 0).then(|| rest + &lower[from..]).map(|r| r.chars().filter(|c| c.is_alphanumeric() || *c == ' ').collect())
+}
+
+/// Whether a value may follow the field at `at..end` in the word at `i`: a sign, a call, a tag, or a line that is no more
+/// than the name and a login.
+fn field_is_set(words: &[Word], i: usize, at: usize, end: usize) -> bool {
+    let raw = words[i].raw.as_str();
+    let (head, tail) = (&raw[..at], &raw[end..]);
+    let quotes = ['"', '\''];
+    let in_tag = head.rfind("</").is_some_and(|p| head[p + 2..].chars().all(|c| c.is_alphanumeric() || matches!(c, '_' | '-' | ':')));
+    let in_call = (head.contains('(') || i.checked_sub(1).is_some_and(|b| words[b].raw.ends_with('('))) && !head.contains('[');
+    let comma = tail.trim_start_matches(quotes).starts_with(',') || words.get(i + 1).is_some_and(|w| w.raw.starts_with(','));
+    if in_tag || (in_call && head.contains(quotes) && comma) || tail.starts_with("->") {
+        return true;
+    }
+    let sign = tail.find([':', '=']).map(|p| (&tail[..p], &tail[p + 1..]));
+    if sign.is_some_and(|(head, tail)| !compares(head, tail) && !tail.starts_with(':')) || after_sign(words, i + 1).is_some() {
+        return true;
+    }
+    let line_end = (i + 1..words.len()).find(|j| words[*j].starts_line).unwrap_or(words.len());
+    let line = &words[i + 1..line_end];
+    // the field is all of the word
+    let alone = !head.contains(char::is_alphanumeric) && !tail.contains(char::is_alphanumeric);
+    words[i].starts_line
+        && alone
+        && match line.len() {
+            0 => line_end < words.len(),
+            1 | 2 => !line.iter().any(|w| w.raw.ends_with('?') || ABOUT_FIELDS.contains(&w.squash.as_str())),
+            _ => false,
+        }
+}
+
+/// Whether `text` is only a word that stands for a value: `"value");`.
+fn is_example(text: &str) -> bool {
+    EXAMPLE_VALUES.contains(&text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str())
+}
+
+/// Whether nothing after the example value at the end of the word at `i` says what the value is ("value: x", "value is x").
+fn example_ends(words: &[Word], i: usize) -> bool {
+    let sign = words[i].raw.trim_end_matches(['"', '\'', ')', ']', '*']).ends_with([':', '=']);
+    let told = !words[i].raw.ends_with(['}', ')', ']']) && words.get(i + 1).is_some_and(|w| ["is", "are", "was", "su"].contains(&w.squash.as_str()));
+    !sign && !told && after_sign(words, i + 1).is_none()
+}
+
+/// `key -> value`, `"key": "value"`, `map.set("key", "value")`, "for key, value in": the word at `i` ends with "key" alone
+/// and the word "value" follows.
+fn key_of_example(words: &[Word], i: usize) -> bool {
+    let raw = words[i].raw.as_str();
+    let name = raw.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let lower = name.to_ascii_lowercase();
+    let Some(head) = lower.strip_suffix("keys").or_else(|| lower.strip_suffix("key")) else { return false };
+    let alone = head.is_empty() || head.ends_with(['"', '\'', '(', '{', '[', '<', '*']);
+    let squash: String = head.chars().filter(|c| c.is_alphanumeric()).collect();
+    if !alone || is_setting(head) || NAME_STEMS.iter().any(|n| squash.contains(n)) {
+        return false;
+    }
+    let Some(at) = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()) else { return false };
+    // "the key value x" has nothing between the two words
+    (at > i + 1 || raw[name.len()..].contains([':', '=', ',', '>', '/'])) && is_example(&words[at].raw) && example_ends(words, at)
+}
+
+/// `--max-tokens 500`, `max_tokens: 500`, `session.timeout = 30`: a setting that holds a number, with a number or nothing
+/// after it.
+fn is_number_setting(words: &[Word], i: usize) -> bool {
+    let raw = words[i].raw.as_str();
+    let (left, value) = raw.split_once([':', '=']).map_or((raw, None), |(l, v)| (l, Some(v)));
+    let left = left.trim_end_matches(|c: char| !c.is_alphanumeric());
+    let start = left.rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))).map_or(0, |p| p + left[p..].chars().next().map_or(1, char::len_utf8));
+    let (head, name) = left.split_at(start);
+    let parts = parts(name);
+    let Some((first, last)) = parts.first().zip(parts.last()).filter(|_| parts.len() > 1) else { return false };
+    let tokens = TOKEN_COUNTS.contains(&first.as_str()) && parts.iter().any(|p| p == "tokens" || p == "token");
+    let strong = |p: &String| STRONG_STEMS.iter().any(|s| p.contains(s)) || NAMES.contains(&p.as_str()) || ["pin", "code"].contains(&p.as_str());
+    if !(tokens || MEASURES.contains(&last.as_str())) || parts.iter().any(strong) || is_setting(head) {
+        return false;
+    }
+    let next = (i + 1..words.len()).find(|j| !words[*j].squash.is_empty()).map(|j| &words[j]);
+    let next_fits = || next.is_none_or(|n| is_number(n.raw.trim_start_matches([':', '='])));
+    match value {
+        Some(v) if v.contains(char::is_alphanumeric) => is_number(v),
+        Some(_) => next_fits(),
+        None if after_sign(words, i + 1).is_some() => next_fits(),
+        None if name.starts_with('-') => next_fits() || next.is_some_and(|n| n.starts_line || n.raw.starts_with('-') || ABOUT_OPTIONS.contains(&n.squash.as_str())),
+        None => true,
+    }
+}
+
+/// `500`, `4_096,`, `"30s"`, `8k`: a number of at most seven digits, with a unit or not.
+fn is_number(text: &str) -> bool {
+    let text = text.trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase();
+    let unit = text.trim_start_matches(|c: char| c.is_ascii_digit() || matches!(c, '_' | '.'));
+    let digits = text[..text.len() - unit.len()].bytes().filter(u8::is_ascii_digit).count();
+    (1..=7).contains(&digits) && ["", "k", "m", "s", "h", "d", "ms", "min"].contains(&unit)
+}
+
 // ------------------------------------------------------------------------------------------------ names
 
 fn names_secret(words: &[Word], i: usize) -> bool {
     let w = &words[i];
-    if w.squash.is_empty() {
+    if w.squash.is_empty() || key_of_example(words, i) || is_number_setting(words, i) {
         return false;
     }
     let (prev, next) = (before(words, i), after(words, i));
     let sign = has_sign(words, i);
     let without_others = |w: &str| OTHER_WORDS.iter().fold(w.to_string(), |w, other| w.replace(other, " "));
-    let (rest, read_as_letters) = (without_others(&w.squash), without_others(&unleet(&w.lower)));
+    let (rest, read_as_letters) = (without_others(&without_user_field(words, i).unwrap_or_else(|| w.squash.clone())), without_others(&unleet(&w.lower)));
     if NAME_STEMS.iter().any(|n| rest.contains(n)) || ["password", "passwor", "sifre", "parola"].iter().any(|n| read_as_letters.contains(n)) {
         return sign || w.parts.len() > 1 || !everyday(&w.squash, prev, next);
     }
@@ -257,7 +420,9 @@ fn names_secret(words: &[Word], i: usize) -> bool {
     // "key", "pass" and "pin" alone are everyday words too; as a part of a name they are not
     let joined = w.parts.len() > 1;
     let key = |p: &str| (p.ends_with("key") || p.ends_with("keys")) && !["monkey", "turkey", "donkey", "hockey", "jockey", "whiskey", "hotkey", "turnkey", "mickey", "smokey"].contains(&p.trim_end_matches('s'));
-    if w.parts.iter().any(|p| key(p)) || key(&w.squash) {
+    // the method of a map: "dict.keys()"
+    let method = w.raw.trim_end_matches([',', '.', ';', ':', '?', '!', ')']).strip_suffix(".keys(").is_some_and(|map| !is_setting(map));
+    if !method && (w.parts.iter().any(|p| key(p)) || key(&w.squash)) {
         let plain = joined && w.parts.iter().any(|p| ["primary", "foreign", "composite", "partition", "sort", "arrow", "hot", "cache", "low", "off", "turn", "value", "on", "code", "event", "board", "word", "frame"].contains(&p.as_str()));
         return sign && !plain || !plain && (joined || !everyday(&w.squash, prev, next));
     }
@@ -292,7 +457,7 @@ fn names_secret(words: &[Word], i: usize) -> bool {
         "no" => ["card", "kart", "karti", "hesap", "kimlik"].contains(&prev),
         "yap" => prev == "giris" && sign,
         "dizesi" | "dizem" | "dizgisi" | "cumlesi" => prev == "baglanti",
-        "login" | "signin" | "logon" => ["as", "with", "is", "ile"].contains(&next) || words.get(i + 1).is_some_and(|n| n.raw.starts_with('-')),
+        "login" | "signin" | "logon" => ["as", "with", "is", "ile"].contains(&next) || (words.get(i + 1).is_some_and(|n| n.raw.starts_with('-')) && !in_chain(words, i)),
         "as" | "with" => prev == "in" && i >= 2 && ["log", "sign", "logged", "signed"].contains(&words[i - 2].squash.as_str()),
         _ => false,
     }
@@ -305,14 +470,14 @@ fn everyday(word: &str, prev: &str, next: &str) -> bool {
             [
                 "points", "point", "takeaways", "takeaway", "ideas", "idea", "differences", "difference", "features", "feature", "concepts", "concept", "metrics", "findings", "steps",
                 "events", "players", "role", "roles", "factors", "facts", "messages", "themes", "terms", "components", "benefits", "issues", "insights", "questions", "results", "trends",
-                "person", "bindings", "binding", "presses",
+                "person", "bindings", "binding", "presses", "prop", "props",
             ]
             .contains(&next)
                 || ["primary", "foreign", "composite", "arrow", "escape", "shift", "piano", "minor", "major", "shortcut", "partition", "sort"].contains(&prev)
         }
         "token" | "tokens" => {
             ["limit", "limits", "count", "counts", "usage", "bucket", "window", "budget", "budgets", "per", "counter", "counting", "sayisi", "siniri", "limiti", "kullanimi", "sayaci", "tuketimi"].contains(&next)
-                || ["many", "kac", "max", "maximum", "input", "output", "context", "fewer", "design", "milyon", "million", "bin"].contains(&prev)
+                || ["many", "kac", "max", "maximum", "input", "output", "context", "fewer", "design", "milyon", "million", "bin", "unexpected", "beklenmeyen"].contains(&prev)
                 || (word == "tokens" && prev.starts_with(|c: char| c.is_ascii_digit()))
         }
         "pass" => {
@@ -380,6 +545,16 @@ fn sets_value(words: &[Word], i: usize) -> bool {
         let quoted = written.ends_with(['"', '\'']);
         let written = if apart { written.trim_end_matches(|c: char| !c.is_alphanumeric()) } else { written.trim_end_matches(marks) };
         let full = written.rsplit(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-'))).next().unwrap_or_default();
+
+        // `key: value`, `key=value`, `max_tokens: 500`
+        let example = if tail.contains(char::is_alphanumeric) {
+            ["key", "keys"].contains(&path(written).trim_matches(|c: char| !c.is_alphanumeric()).to_lowercase().as_str()) && is_example(tail) && example_ends(words, i)
+        } else {
+            key_of_example(words, name_at)
+        };
+        if example || is_number_setting(words, name_at) {
+            return false;
+        }
 
         let heading = !quoted && is_heading(written);
         let ends = || value_ends(words, i, heading) || quoted_value(words, i, heading) || object_value(words, i, tail, heading);
@@ -559,7 +734,6 @@ fn object_value(words: &[Word], i: usize, tail: &str, heading: bool) -> bool {
 /// is a way, and `session->id` a part of an object.
 fn arrow(words: &[Word], i: usize) -> bool {
     let raw = words[i].raw.as_str();
-    let is_arrow = |w: Option<&Word>| w.is_some_and(|w| matches!(w.raw.as_str(), "->" | "<-" | "=>"));
     ["->", "<-"].iter().any(|sign| {
         raw.match_indices(sign).any(|(at, _)| {
             let (head, tail) = (&raw[..at], &raw[at + 2..]);
@@ -568,19 +742,19 @@ fn arrow(words: &[Word], i: usize) -> bool {
             let name = if head.is_empty() { words[name_at].raw.as_str() } else { head };
             // "(key: Key) -> Value" is a function
             let name = name.trim_end_matches(['"', '\'', ']', '*']);
-            if !is_setting(&path(name)) || is_arrow(name_at.checked_sub(1).and_then(|b| words.get(b))) {
+            if !is_setting(&path(name)) || name_at.checked_sub(1).is_some_and(|b| is_arrow(words, b)) || key_of_example(words, name_at) {
                 return false;
             }
             if !tail.is_empty() {
                 return tail.starts_with(['"', '\'']) && tail.contains(char::is_alphanumeric);
             }
-            !is_arrow(words.get(i + 2)) && (value_after(words, i, false) || value_ends(words, i, false) || quoted_value(words, i, false))
+            !is_arrow(words, i + 2) && (value_after(words, i, false) || value_ends(words, i, false) || quoted_value(words, i, false))
         })
     })
 }
 
 /// `config.set("salt", "x")`, `("salt", "x")`: the name of a setting in quotes and then a value in quotes, first in a
-/// bracket.
+/// bracket. The word "value" itself is an example.
 fn pair_in_call(text: &str) -> bool {
     let quoted = |text: &str| -> Option<(String, usize)> {
         let start = text.len() - text.trim_start().len();
@@ -592,7 +766,7 @@ fn pair_in_call(text: &str) -> bool {
         let rest = &text[at + 1..];
         let Some((name, end)) = quoted(rest) else { return false };
         let Some(rest) = rest[end..].trim_start().strip_prefix(',') else { return false };
-        !name.contains(' ') && is_setting(&name) && quoted(rest).is_some_and(|(value, _)| value.contains(char::is_alphanumeric))
+        !name.contains(' ') && is_setting(&name) && quoted(rest).is_some_and(|(value, end)| value.contains(char::is_alphanumeric) && !(is_example(&value) && rest[end..].trim_start().starts_with(')')))
     })
 }
 
@@ -625,7 +799,7 @@ fn value_ends(words: &[Word], i: usize, heading: bool) -> bool {
     }
     let is_key = |w: &Word| w.raw.contains([':', '=']) && !w.raw.contains("://");
     let next = words.get(last + 1);
-    next.is_none_or(|w| w.starts_line || w.raw.chars().all(closing) || w.raw.starts_with(['#', '}', ';']) || w.raw.starts_with("//") || (!heading && w.raw.starts_with("--")) || w.raw.starts_with("/*"))
+    next.is_none_or(|w| w.starts_line || w.raw.chars().all(closing) || w.raw.starts_with(['#', '}', ';']) || w.raw == "REM" || w.raw.starts_with("//") || w.raw.starts_with("<!--") || (!heading && w.raw.starts_with("--")) || w.raw.starts_with("/*"))
         || words[last].raw.ends_with('}')
         || (words[last].raw.ends_with([',', ';']) && (next.is_some_and(is_key) || words.get(last + 2).is_some_and(|w| w.raw.starts_with([':', '=']))))
 }
@@ -748,6 +922,24 @@ fn bot_token(word: &str) -> bool {
     })
 }
 
+/// Whether the word after the option `name` is no secret: a word of a question, or a public license.
+fn is_no_value(name: &str, next: &Word) -> bool {
+    ABOUT_OPTIONS.contains(&next.squash.as_str()) || (name.starts_with("licen") && next.parts.first().is_some_and(|p| PUBLIC_LICENSES.contains(&p.as_str())))
+}
+
+/// `run —salt x`: an editor made one long dash of the two. In a sentence such a dash stands before a word too, so the
+/// value must end the line or come before another option.
+fn long_dash_option(line: &str) -> bool {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    (1..words.len()).any(|i| {
+        let Some(name) = words[i].strip_prefix('—').map(plain_letters) else { return false };
+        let Some(value) = words.get(i + 1).map(|w| Word::new(&plain_letters(w), false)) else { return false };
+        let ends = words.get(i + 2).is_none_or(|w| w.starts_with(['-', '—']));
+        let is_name = name.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_')) && is_setting(&name);
+        ends && is_name && !value.squash.is_empty() && !value.raw.starts_with('-') && !value.raw.ends_with(['-', '?']) && !is_number(&value.raw) && !is_no_value(&name, &value)
+    })
+}
+
 /// An option of a command that takes a user name or a password.
 fn option(words: &[Word], i: usize) -> bool {
     let w = &words[i];
@@ -764,8 +956,9 @@ fn option(words: &[Word], i: usize) -> bool {
     if raw.starts_with("--") {
         // `--salt x`; `--no-session` switches something off
         let name = raw.trim_start_matches('-');
-        let no_secret = |n: &Word| ABOUT_OPTIONS.contains(&n.squash.as_str()) || (name.starts_with("licen") && n.parts.first().is_some_and(|p| PUBLIC_LICENSES.contains(&p.as_str())));
-        let takes_value = || words.get(i + 1).is_some_and(|n| !n.starts_line && !n.raw.starts_with('-') && !n.squash.is_empty() && !no_secret(n));
+        // the value may stand in the next line, after a "\\"
+        let value = words[i + 1..].iter().find(|n| n.raw != "\\");
+        let takes_value = || value.is_some_and(|n| !n.starts_line && !n.raw.starts_with('-') && !n.squash.is_empty() && !is_no_value(name, n)) && !is_number_setting(words, i);
         let sets = !name.starts_with("no-") && !name.contains(['=', '?', ',', ')']) && is_setting(name) && takes_value();
         return sets || w.parts.iter().take(3).any(|p| ["user", "login", "auth", "p", "u"].contains(&p.as_str()));
     }

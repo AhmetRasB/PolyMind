@@ -518,7 +518,7 @@ mod tests {
     #[test]
     fn a_long_line_of_signs_is_read_quickly() {
         let start = std::time::Instant::now();
-        for piece in ["a:b=", "a:b= ", "{ salt: ", "a.b[c]= ", "::=", "let x: y ", "salt: { a: ", "salt: {a:1 ", "salt:\na: b c\n", "salt -> a b ", "(\"salt\", ", "</salt>", "a</salt>", "salt: \"", "\\\""] {
+        for piece in ["a:b=", "a:b= ", "{ salt: ", "a.b[c]= ", "::=", "let x: y ", "salt: { a: ", "salt: {a:1 ", "salt:\na: b c\n", "salt -> a b ", "(\"salt\", ", "</salt>", "a</salt>", "salt: \"", "\\\"", "user_id ", "user.id", "\"key\", ", "max_tokens: ", "—salt "] {
             read(&piece.repeat(MAX_READ_CHARS));
         }
         // far above what it needs, also on a slow machine
@@ -696,16 +696,15 @@ mod tests {
         }
     }
 
-    /// QA17-C: 120 ordinary messages of developers and of an office. The ten in the first list have no title today, mostly
+    /// QA17-C: 120 ordinary messages of developers and of an office. The nine in the first list have no title today, mostly
     /// because of the word "key"; one that gets a title moves to the second list.
     #[test]
-    fn at_most_ten_of_120_ordinary_messages_have_no_title() {
+    fn at_most_nine_of_120_ordinary_messages_have_no_title() {
         gives_none([
             "My nginx returns 502 for location /api, here is the block: proxy_pass http://127.0.0.1:3000;",
             "const session = await getSession() returns null in Next.js, why?",
             "Sort a dict by key in Python",
             "How do I iterate over keys and values of a Map in Rust?",
-            "for (let i = 0; i < keys.length; i++) is this loop fine?",
             "Sözlükte anahtar yoksa varsayılan değer nasıl dönerim?",
             "=VLOOKUP(B2;Sheet2!A:C;3;FALSE) gives #N/A",
             "Answer key for a 10 question history quiz",
@@ -716,6 +715,7 @@ mod tests {
             "Why does `const x = arr.map(i => i * 2)` return undefined values?",
             "TypeError: Cannot read properties of undefined (reading 'map')",
             "What does the := operator do in Go?",
+            "for (let i = 0; i < keys.length; i++) is this loop fine?",
             "src/components/Header.tsx: the menu flickers on resize",
             "In Python, is `if x == None:` wrong?",
             "error[E0382]: borrow of moved value: `config`",
@@ -826,6 +826,157 @@ mod tests {
         ] {
             let title = t(s);
             assert!(title == s || title.strip_suffix('…').is_some_and(|head| s.starts_with(head)), "{s:?} -> {title:?}");
+        }
+    }
+
+    /// QA18-C, notes: common names in code, examples, numbers and ways are no secrets.
+    #[test]
+    fn names_in_code_without_a_value_keep_their_words() {
+        for s in [
+            "Why is user.name undefined in this component?",
+            "Why is {user.name} empty in my template?",
+            "<p>{user.name}</p> shows nothing",
+            "What does user.id return in Django?",
+            "user.id::text in Postgres, why?",
+            "if user.id == other.id is always false",
+            "if (user?.id === owner) never matches",
+            "SELECT user_id FROM orders",
+            "SELECT user_id, COUNT(*) FROM orders GROUP BY user_id",
+            "WHERE user_id IS NULL is slow",
+            "df.groupby(\"user_id\") is slow",
+            "Should userId be a string or a number?",
+            "Why does `userId` change on every render?",
+            "const { userId } = useParams() explain",
+            "userId undefined",
+            "user_id nedir?",
+            "user.name neden boş geliyor?",
+            "key -> value pairs in a Rust HashMap",
+            "key → value pairs in a Rust HashMap",
+            "key => value in a PHP array",
+            "key: value lines in YAML explained",
+            "Write a parser for key=value lines",
+            "{ \"key\": \"value\" } is this valid JSON?",
+            "{\"key\":\"value\"} is this valid JSON?",
+            "map.set(\"key\", \"value\") does not update the view",
+            "map.set(\"key\",\"value\") does not update the view",
+            "map.set(key, value) günceller mi?",
+            "map.put(\"key\", \"placeholder\") compiles",
+            "config.set(\"salt\", \"value\") as an example",
+            "for key, value in d.items(): explain",
+            "dict.items() vs dict.keys(), which is faster?",
+            "A list needs a unique \"key\" prop",
+            "SyntaxError: unexpected token in my Babel config",
+            "Beklenmeyen token hatası: JSON 0. karakter",
+            "--max-tokens 500 has no effect",
+            "--max-tokens=500 has no effect",
+            "What does --max-tokens do?",
+            "max_tokens: 500 is ignored",
+            "\"max_tokens\": 4096 gives an error",
+            "maxTokens = 500 in my config",
+            "config.session.timeout = 30 has no effect",
+            "run --session-timeout 30 fails",
+            "run --salt-rounds 10 is slow",
+            "login -> session -> home is the flow I want",
+            "login → session → home akışı doğru mu?",
+            "login ➜ session ➜ home",
+            "home -> login -> session is my flow",
+            "state: login --> session --> home",
+            "<!-- session --> what is this comment?",
+            "The workshop —session two— was great",
+            "We talked —license questions mostly— for an hour",
+        ] {
+            let title = t(s);
+            assert!(title == s || title.strip_suffix('…').is_some_and(|head| s.starts_with(head)), "{s:?} -> {title:?}");
+        }
+    }
+
+    /// The other side: the same names with a value.
+    #[test]
+    fn names_in_code_with_a_value_give_no_title() {
+        gives_none([
+            "user.name = \"swordfish\"",
+            "user.name=swordfish",
+            "user.name: swordfish",
+            "{user.name: \"swordfish\"}",
+            "user.name ?= swordfish",
+            "user.name :swordfish",
+            "user_id: swordfish fails",
+            "\"user_id\" : \"swordfish\"",
+            "userId=swordfish",
+            "userId -> swordfish",
+            "user_id swordfish",
+            "user_id ali swordfish",
+            "user_id\nswordfish",
+            "userName: ali, swordfish",
+            "username ali swordfish",
+            "my user_id is ali and swordfish",
+            "DB_USER_ID swordfish",
+            "config.set(\"user_id\", \"swordfish\")",
+            "config.set( \"app.user_id\" , \"swordfish\" )",
+            "<userId>swordfish</userId>",
+            "<appUserId>swordfish</appUserId>",
+            "user.id->swordfish",
+            "user_name/password ali/swordfish",
+            "user.name token swordfish",
+            "key -> swordfish",
+            "key: \"swordfish\"",
+            "key: value: swordfish",
+            "key: value is swordfish",
+            "key: value = swordfish",
+            "key -> value -> swordfish",
+            "key value swordfish",
+            "the key value is swordfish",
+            "key.value=swordfish",
+            "API_KEY=value swordfish",
+            "{ \"key\": \"value\", \"salt\": \"swordfish\" }",
+            "key=value,salt=swordfish",
+            "key=value&token=swordfish",
+            "let key: value = \"swordfish\"",
+            "map.set(\"key\", \"swordfish\")",
+            "map.set(\"token\", \"swordfish\")",
+            "map.set(\"apiKey\", \"value\", \"swordfish\")",
+            "map.set(\"salt\", \"value\", \"swordfish\")",
+            "unexpected token: swordfish",
+            "--max-tokens swordfish",
+            "--max-tokens=swordfish",
+            "max_tokens=swordfish",
+            "max_tokens: swordfish",
+            "max_tokens = swordfish",
+            "max_tokens =swordfish",
+            "max_tokens=500,api_key=swordfish",
+            "max_tokens=500&salt=swordfish",
+            "max_tokens: 500, salt: swordfish",
+            "--max-tokens 500 --salt swordfish",
+            "access_tokens swordfish",
+            "MAX_SECRET=swordfish",
+            "session.timeout: swordfish",
+            "SESSION_TIMEOUT=swordfish",
+            "--session-timeout swordfish",
+            "key_size=swordfish",
+            "password.max=4821",
+            "login -> swordfish",
+            "login --> swordfish",
+        ]);
+    }
+
+    /// QA18-C, notes: the cheap ones of the forms that still leaked.
+    #[test]
+    fn a_setting_before_a_comment_beside_a_long_arrow_or_after_a_long_dash_gives_no_title() {
+        for name in ["salt", "sess", "csrf", "nonce", "dsn", "license", "lisans", "oturum", "auth", "key", "token", "pass"] {
+            gives_none([
+                format!("{name}: swordfish <!-- prod -->"),
+                format!("{name}: swordfish REM prod"),
+                format!("{name} --> swordfish"),
+                format!("{name} ==> swordfish"),
+                format!("{name} ➜ swordfish"),
+                format!("{name} ➔ swordfish"),
+                format!("{name} ➡\u{FE0F} swordfish"),
+                format!("{name} ⟶ \"swordfish\" fails"),
+                format!("{name} ⟵ \"swordfish\""),
+                format!("run —{name} swordfish"),
+                format!("run —app-{name} swordfish —port 80"),
+                format!("run --{name} \\\n swordfish"),
+            ]);
         }
     }
 

@@ -254,6 +254,7 @@ fn engine_notice_text(msg: &str) -> Option<String> {
             return Some(format!("'{name}' otomasyonunun sonucu iletilemedi: {e}"));
         }
         if let Some((name, e)) = rest.split_once("' failed: ") {
+            let e = pm_gateway::Gateway::run_refusal(e, true).map_or_else(|| e.to_string(), |(_, text)| text);
             return Some(format!("'{name}' otomasyonu başarısız oldu: {e}"));
         }
     }
@@ -1974,6 +1975,9 @@ mod tests {
         assert_eq!(friendly_error(limit, false), limit);
         assert_eq!(turn_limit_of("Stopped after many turns (limit reached)."), None);
         assert_eq!(slash_notice_text("Automation 'Günlük özet' failed: timeout", true), "'Günlük özet' otomasyonu başarısız oldu: timeout");
+        let refused = "Automation 'x' failed: the project folder '/work/a' does not exist";
+        assert_eq!(slash_notice_text(refused, true), "'x' otomasyonu başarısız oldu: '/work/a' proje klasörü bulunamadı.");
+        assert_eq!(slash_notice_text(refused, false), refused);
         assert_eq!(
             slash_notice_text("Automation 'x' delivery failed: webhook 'y' failed: 500", true),
             "'x' otomasyonunun sonucu iletilemedi: webhook 'y' failed: 500"

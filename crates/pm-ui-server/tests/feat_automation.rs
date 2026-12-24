@@ -502,7 +502,7 @@ async fn the_token_of_a_webhook_address_is_masked_and_kept() {
     let h = harness().await;
     let (mut c, _) = Client::open(&h).await;
     let (mut tr, _) = Client::open_in(&h, "tr").await;
-    let url = "https://hooks.example.org/in?room=1&token=abc";
+    let url = "https://hooks.example.org/in?room=1&token=xyzxyz";
     let job = c
         .request("cron.add", json!({ "name": "x", "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" }, "delivery": { "mode": "webhook", "to": url } }))
         .await;
@@ -512,7 +512,7 @@ async fn the_token_of_a_webhook_address_is_masked_and_kept() {
     let key = format!("gateway/automations/{id}");
     c.request("cron.update", json!({ "id": id, "patch": { "name": "y", "delivery": { "mode": "webhook", "to": shown } } })).await;
     assert!(h._store.kv_get(&key).await.unwrap().unwrap().to_string().contains(url));
-    assert!(!c.request("cron.list", json!({})).await.to_string().contains("abc"));
+    assert!(!c.request("cron.list", json!({})).await.to_string().contains("xyzxyz"));
     // the same for a name in Turkish capitals and for a secret inside a JSON value
     for (url, shown) in [("https://hooks.example.org/in?ŞİFRE=gizli1", "https://hooks.example.org/in?ŞİFRE=••••••"), (r#"https://hooks.example.org/in?q={"token":"gizli1"}"#, "https://hooks.example.org/in?q=••••••")] {
         let u = c.request("cron.update", json!({ "id": id, "patch": { "delivery": { "mode": "webhook", "to": url } } })).await;
@@ -728,6 +728,35 @@ async fn a_failed_run_with_notification_delivery_sends_its_own_event() {
         let in_chat: Vec<&Value> = w.events.iter().filter(|e| ["chat", "agent"].contains(&e["event"].as_str().unwrap())).collect();
         assert!(in_chat.is_empty(), "{in_chat:?}");
         assert!(!w.events.iter().any(|e| e["event"] == "polymind.automation.notice"), "announced once");
+    }
+}
+
+/// S2-270: a scheduled run whose folder is gone is refused, and each window reads why in its own language.
+#[tokio::test]
+async fn a_scheduled_run_in_a_missing_folder_says_why_in_each_language() {
+    let h = harness().await;
+    let dir = h.project.path().join("work");
+    std::fs::create_dir(&dir).unwrap();
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr-TR").await;
+    let at = (chrono::Utc::now() + chrono::Duration::milliseconds(1500)).to_rfc3339();
+    let job = c
+        .request(
+            "cron.add",
+            json!({ "name": "x", "schedule": { "kind": "at", "at": at }, "sessionTarget": "isolated", "wakeMode": "now", "projectDir": dir, "payload": { "kind": "agentTurn", "message": "m" }, "delivery": { "mode": "announce", "channel": "last" } }),
+        )
+        .await;
+    std::fs::remove_dir(&dir).unwrap();
+    let id = job["id"].as_str().unwrap();
+    for (w, end) in [(&mut c, "' does not exist"), (&mut tr, "' proje klasörü bulunamadı.")] {
+        let run = wait_runs(w, id, 1).await["entries"][0].clone();
+        assert_eq!(run["status"], "error", "{run}");
+        let text = run["error"].as_str().unwrap();
+        assert!(text.ends_with(end) && text.contains("work"), "{run}");
+        let notice = w.event("polymind.automation.notice").await;
+        assert_eq!(notice["payload"]["text"], text, "{notice}");
+        let state = w.request("cron.get", json!({ "id": id })).await["state"].clone();
+        assert_eq!(state["lastError"], text, "{state}");
     }
 }
 

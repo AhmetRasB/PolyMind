@@ -587,6 +587,9 @@ fn next_run_in_hours(a: &Automation) -> Option<i64> {
 
 /// Why a run failed, worded as in the chat (the scheduler keeps the router's own text).
 fn run_error_text(e: &str, turkish: bool) -> String {
+    if let Some((_, text)) = pm_gateway::Gateway::run_refusal(e, turkish) {
+        return text;
+    }
     crate::translate::friendly_error(e, turkish)
 }
 

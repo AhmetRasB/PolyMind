@@ -291,11 +291,17 @@ async fn mcp_catalog_preview_confirm_and_import() {
     let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "brave-search", "params": { "BRAVE_API_KEY": "sk-very-secret" } })).await;
     assert_eq!((&pv["env"][0]["value"], &pv["env"][0]["masked"]), (&json!("sk-very-secret"), &json!(false)));
 
-    // install is refused without confirmation and with a stale command line (nothing is spawned)
-    let r = c.request_raw("polymind.mcp.install", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" } })).await;
-    assert_eq!(r["ok"], false);
-    let r = c.request_raw("polymind.mcp.install", json!({ "catalogId": "filesystem", "params": { "ROOT_DIR": "/tmp" }, "confirmed": true, "confirmedCommand": "npx evil" })).await;
-    assert_eq!(r["ok"], false);
+    // install is refused without confirmation and with a stale command line. The entry is one on the loopback address:
+    // should a check ever be missing, no program is downloaded or started (S2-253). A whole install: t19a_start_to_finish.rs
+    let pv = c.request("polymind.mcp.installPreview", json!({ "catalogId": "polymind-self" })).await;
+    let address = pv["url"].as_str().unwrap();
+    assert!(address.starts_with("http://127.0.0.1:") && pv["runsProgram"] == false, "{pv}");
+    for wrong in [json!({}), json!({ "confirmed": false, "confirmedCommand": address }), json!({ "confirmed": true }), json!({ "confirmed": true, "confirmedCommand": "http://127.0.0.1:9/other" })] {
+        let mut p = json!({ "catalogId": "polymind-self" });
+        p.as_object_mut().unwrap().extend(wrong.as_object().unwrap().clone());
+        assert_eq!(c.request_raw("polymind.mcp.install", p).await["ok"], false, "{wrong}");
+    }
+    assert_eq!(c.request("polymind.mcp.list", json!({})).await["servers"], json!([]));
 
     // import: preview, then confirm (disabled servers are stored without starting anything)
     let doc = r#"{"mcpServers":{"alpha":{"command":"definitely-not-installed","args":["--x"],"env":{"API_KEY":"top-secret"},"disabled":true,"autoApprove":["t1"]},"beta":{"url":"https://example.invalid/mcp?token=abc","disabled":true}}}"#;
@@ -351,7 +357,7 @@ async fn one_bad_server_does_not_block_an_import_and_addresses_hide_their_passwo
     let (mut c, _) = Client::open(&h).await;
     let doc = json!({ "mcpServers": {
         "good": { "url": "https://me:hunter2@example.invalid/mcp?token=abc", "disabled": true },
-        "b\u{202E}d": { "command": "echo" },
+        "b\u{202E}d": { "command": "definitely-not-installed" },
         "empty": {},
     } }).to_string();
     let pv = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;

@@ -114,7 +114,7 @@ async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let plugin = home.path().join("pack");
     std::fs::create_dir_all(&plugin).unwrap();
-    let servers = json!({ "mcpServers": { "web": { "url": format!("{base}/mcp") }, "off": { "url": format!("{base}/off"), "disabled": true }, "cmd": { "command": "echo" } } });
+    let servers = json!({ "mcpServers": { "web": { "url": format!("{base}/mcp") }, "off": { "url": format!("{base}/off"), "disabled": true }, "cmd": { "command": "definitely-not-installed" } } });
     std::fs::write(plugin.join(".mcp.json"), servers.to_string()).unwrap();
     let r = request(&mut ws, "p1", "polymind.skills.install", json!({ "path": plugin.to_string_lossy() })).await;
     assert_eq!(r["ok"], true, "{r}");
@@ -122,14 +122,14 @@ async fn demo_opens_no_program_no_connection_and_checks_no_cli() {
     let r = request(&mut ws, "p1b", "polymind.skills.mcpPreview", json!({ "plugin": "pack" })).await;
     let shown = r["payload"]["servers"].as_array().unwrap();
     assert!(shown.len() == 3 && shown.iter().all(|s| s["enabled"] == false), "{r}");
-    let r = request(&mut ws, "p2", "polymind.skills.mcpImport", json!({ "plugin": "pack", "names": ["web", "off", "cmd"], "confirmed": true, "confirmedCommands": ["echo"] })).await;
+    let r = request(&mut ws, "p2", "polymind.skills.mcpImport", json!({ "plugin": "pack", "names": ["web", "off", "cmd"], "confirmed": true, "confirmedCommands": ["definitely-not-installed"] })).await;
     assert_eq!(r["payload"]["servers"].as_array().unwrap().len(), 3, "{r}");
     let r = request(&mut ws, "p3", "polymind.mcp.list", json!({})).await;
     for s in r["payload"]["servers"].as_array().unwrap() {
         assert_eq!((s["enabled"].as_bool(), s["state"].as_str()), (Some(false), Some("disabled")), "{s}");
     }
     // the settings document too: new and changed servers are saved switched off, switching one on is refused
-    let doc = json!({ "mcp": { "servers": { "doc-web": { "url": format!("{base}/doc") }, "doc-cmd": { "command": "echo" }, "web": { "url": format!("{base}/changed"), "enabled": true } } } });
+    let doc = json!({ "mcp": { "servers": { "doc-web": { "url": format!("{base}/doc") }, "doc-cmd": { "command": "definitely-not-installed" }, "web": { "url": format!("{base}/changed"), "enabled": true } } } });
     let r = request(&mut ws, "d1", "config.patch", json!({ "raw": doc.to_string() })).await;
     assert_eq!(r["ok"], true, "{r}");
     let switch = |on: Value| json!({ "raw": json!({ "mcp": { "servers": { "doc-cmd": { "enabled": on } } } }).to_string() });

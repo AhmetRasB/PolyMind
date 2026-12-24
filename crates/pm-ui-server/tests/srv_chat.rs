@@ -1064,13 +1064,21 @@ async fn retry_in_place_is_refused_with_a_code_when_it_cannot_be_done() {
 
     let r = c.request_raw("chat.send", retry("nope", "a")).await;
     assert_eq!((&r["error"]["details"]["code"], &r["error"]["message"]), (&json!("retry_message_gone"), &json!("Bu mesaj artık sohbette yok.")));
+    // a message to a chosen model is answered in place too (S2-29)
     let r = c.request_raw("chat.send", retry(&picked.id, "b")).await;
-    assert_eq!(r["error"]["details"]["code"], "retry_needs_new_message", "the chosen model would not be asked: {r}");
+    assert_eq!((&r["error"]["details"]["code"], &r["error"]["details"]["removes"]), (&json!("retry_removes_messages"), &json!(1)), "{r}");
 
     let r = c.request("chat.send", retry(&last.id, "c")).await;
     chat_end(&mut c, r["runId"].as_str().unwrap()).await;
     wait_idle(&mut c, &key).await;
     assert_eq!(user_texts(&h, &sid).await, ["@groq hello", "unanswered"]);
+    let mut again = retry(&picked.id, "c2");
+    again["retryRemoves"] = json!(2);
+    let r = c.request("chat.send", again).await;
+    chat_end(&mut c, r["runId"].as_str().unwrap()).await;
+    wait_idle(&mut c, &key).await;
+    let left = h.store.list_messages(&sid).await.unwrap();
+    assert_eq!((left.len(), &left[0].id, left[1].role), (2, &picked.id, Role::Assistant), "answered where it stands");
 
     c.request("chat.send", json!({ "sessionKey": key, "message": "take your time", "idempotencyKey": "busy" })).await;
     let r = c.request_raw("chat.send", retry(&last.id, "d")).await;

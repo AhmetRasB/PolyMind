@@ -99,8 +99,9 @@ fn modality_names(m: &[Modality]) -> Vec<&'static str> {
 
 /// `ModelChoice[]` + `providerPresentations` for `models.list` / `chat.metadata`.
 pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
-    let providers = ctx.deps.router.list_providers().await;
-    let by_id: HashMap<&str, &ProviderStatus> = providers.iter().map(|s| (s.config.id.as_str(), s)).collect();
+    // (the state and the sign-in problem of one moment: a check may end while this list is made)
+    let providers = ctx.deps.router.providers_with_problems();
+    let by_id: HashMap<&str, &(ProviderStatus, Option<&'static str>)> = providers.iter().map(|p| (p.0.config.id.as_str(), p)).collect();
     let models = ctx.deps.router.list_models().await;
     let mut out = vec![json!({
         "id": AUTO_MODEL,
@@ -137,7 +138,8 @@ pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
     // models that answered 404 / 410 (retired, unknown id), until when they are not offered
     let gone: HashMap<String, i64> = ctx.deps.router.unavailable_models().into_iter().collect();
     for m in &models {
-        let st = by_id.get(m.provider.as_str());
+        let known = by_id.get(m.provider.as_str());
+        let st = known.map(|(s, _)| s);
         if st.is_some_and(|s| !s.enabled) {
             continue;
         }
@@ -151,7 +153,7 @@ pub(crate) async fn model_choices(ctx: &Arc<UiCtx>) -> (Vec<Value>, Value) {
         };
         // A sign-in CLI whose login expired or whose account may not use it: shown with the reason, not pickable.
         // (the router only keeps a problem for an installed CLI; it is more precise than a generic sign-in failure)
-        let cli_problem = if reason == Some("unsupported-runtime") { None } else { ctx.deps.router.cli_problem(&m.provider) };
+        let cli_problem = if reason == Some("unsupported-runtime") { None } else { known.and_then(|(_, p)| *p) };
         let (available, reason) = match cli_problem {
             Some("sign_in_again") => (false, Some("auth-failed")),
             Some(_) => (false, Some("not-eligible")),

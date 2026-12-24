@@ -227,6 +227,57 @@ pub(super) fn scripted_line(source: Source, seq: u64, language: Option<&str>) ->
 mod tests {
     use super::*;
 
+    /// Takes the place of the local whisper server. `a` is always refused, `b` answers when `b_works`.
+    struct Fake {
+        b_works: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl MediaProvider for Fake {
+        fn id(&self) -> &str {
+            "local"
+        }
+        async fn models(&self) -> Vec<MediaModelInfo> {
+            let one = |m: &str| MediaModelInfo { model: format!("local/{m}").parse().unwrap(), kind: MediaKind::Transcription, display_name: m.into(), description: None, free: true, needs_key: false, local: true, voices: vec![], sizes: vec![], price_hint: None };
+            vec![one("a"), one("b")]
+        }
+        async fn generate(&self, model: &str, _req: &MediaRequest, _out: &Path, _c: CancellationToken) -> Result<Vec<MediaAsset>, ProviderError> {
+            if model == "b" && self.b_works {
+                return Ok(vec![MediaAsset { path: String::new(), mime: "text/plain".into(), width: None, height: None, duration_secs: None, text: Some(" hello ".into()) }]);
+            }
+            Err(ProviderError::bad_request("WORDS OF THE PROVIDER"))
+        }
+    }
+
+    /// S2-305: a model that fails while a recording runs. The next one is tried, and when none is left the error has the
+    /// model and a plain reason, never what the provider wrote.
+    #[tokio::test]
+    async fn a_model_that_fails_during_a_recording_is_followed_by_the_next() {
+        let dir = tempfile::tempdir().unwrap();
+        let chunk = SpeechChunk { source: Source::Mic, seq: 0, start_ms: 0, end_ms: 100, overlap_ms: 0, samples: (0..1600).map(|i| if i % 40 < 20 { 0.3 } else { -0.3 }).collect() };
+        for b_works in [true, false] {
+            let ctx = super::super::super::polymind_studio::tests::test_ctx_with(|store, events| {
+                let media = pm_media::MediaHub::new(store, Arc::new(pm_router::MemorySecrets::new()), dir.path().join("media"), events);
+                media.register(Arc::new(Fake { b_works }));
+                crate::UiExtras { media: Some(media), ..Default::default() }
+            })
+            .await;
+            let engine = Engine::new(ctx, String::new(), None, false);
+            // (only the models of the fake: a real local server of the machine is never asked)
+            *engine.cache.lock().unwrap() = Some((Instant::now(), Fake { b_works }.models().await));
+            let r = engine.transcribe(&chunk, &dir.path().join("tmp")).await;
+            if b_works {
+                let heard = r.unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!((heard.text.as_str(), heard.model.as_str()), ("hello", "local/b"));
+                // and it is asked first from now on
+                assert_eq!(engine.order(engine.models(false).await)[0].model.to_string(), "local/b");
+            } else {
+                let e = r.err().expect("no model is left");
+                assert!(e.ends_with(": it refused the request") && e.starts_with("local/") && !e.contains("WORDS"), "{e}");
+            }
+        }
+    }
+
     #[test]
     fn overlap_words_are_removed() {
         let (t, k) = merge_overlap("so we agreed the beta goes out on the fifteenth", "on the fifteenth and the public release follows");

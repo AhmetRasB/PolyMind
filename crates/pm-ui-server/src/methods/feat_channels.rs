@@ -1053,9 +1053,13 @@ async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         Some(id) => Some(find_row(ctx, id).await.ok_or_else(|| RpcError::invalid("That channel no longer exists."))?),
         None => None,
     };
+    // From the check of the model to the save: a provider deleted now is gone before the check, or its delete names this
+    // channel (S2-252).
+    let config = ctx.config_lock.lock().await;
     let args = build_cfg(ctx, p, existing.as_ref()).await?;
     let warnings = save_warnings(ctx, &args.cfg).await;
     let (row, generated) = persist(ctx, args).await?;
+    drop(config);
     let (base, _) = gateway_base(ctx).await;
     Ok(json!({ "channel": row_json(ctx, &row, base.as_deref()), "generatedSecret": generated, "created": existing.is_none(), "warnings": warnings }))
 }

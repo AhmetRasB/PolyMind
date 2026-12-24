@@ -680,15 +680,19 @@ async fn the_chat_picker_marks_retired_models_and_cli_sign_in_problems() {
     let prefs = RoutingPrefs { allow_fallbacks: false, ..serde_json::from_str("{}").unwrap() };
     let req = ChatRequest { messages: vec![], ..Default::default() };
     assert!(h.router.chat_stream(&t, &prefs, req, CancellationToken::new()).await.is_err());
-    // The router's first background listing may still be running; its own CLI check would then replace what is noted
-    // here, so note it again until the listing shows it.
+    // The router's first background listing may still be running. Its own CLI check replaces what is noted here, also
+    // between the two things one answer is made of (the state of the provider, then the problem of its sign-in): note it
+    // again until an answer shows both problems, not only "not available".
     let mut models = Value::Null;
-    for _ in 0..200 {
+    for _ in 0..800 {
         h.router.note_cli_detection("claude-cli", Some(true), Some(false), Some("sign_in_again"), None);
         h.router.note_cli_detection("codex-cli", Some(true), Some(false), Some("not_eligible"), None);
         models = c.request("models.list", json!({})).await;
-        let settled = models["models"].as_array().unwrap().iter().filter(|m| m["provider"] == "claude-cli" || m["provider"] == "codex-cli").all(|m| m["available"] == false);
-        if settled {
+        let shows = |cli: &str, problem: &str| {
+            let mut of = models["models"].as_array().unwrap().iter().filter(|m| m["provider"] == cli).peekable();
+            of.peek().is_some() && of.all(|m| m["cliProblem"] == problem)
+        };
+        if shows("claude-cli", "sign_in_again") && shows("codex-cli", "not_eligible") {
             break;
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

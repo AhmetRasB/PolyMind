@@ -549,15 +549,19 @@ pub fn fallback_chain_notice(to: &str, hops: &[(String, String, String)], tr: bo
 }
 
 /// A 402 (Payment Required) answer: the model is not usable for free on this account. `l` is lowercase.
-fn needs_payment(l: &str) -> bool {
-    l.contains("http 402") || l.contains("payment required") || l.contains("payment_required")
+pub(crate) fn needs_payment(l: &str) -> bool {
+    // one provider answers an empty account with a plain 400 (pm-providers http.rs)
+    l.contains("http 402") || l.contains("payment required") || l.contains("payment_required") || l.contains("credit balance is too low")
 }
 
 /// Map an engine error string to a `chat.error` kind. A 402 is `payment_required` (the model is not free on this
 /// account: waiting does not help), not `rate_limit`.
 pub fn error_kind(msg: &str) -> &'static str {
     let l = msg.to_lowercase();
-    if needs_payment(&l) {
+    if l.starts_with("rate limited: ") {
+        // the last model tried is only busy, whatever an earlier one of the same run answered: waiting helps
+        "rate_limit"
+    } else if needs_payment(&l) {
         "payment_required"
     } else if l.contains("rate limit") || l.contains("rate-limit") || l.contains("429") || l.contains("quota") {
         "rate_limit"
@@ -902,6 +906,9 @@ mod tests {
         // a 402 is "not free on this account", never a rate limit (the router wraps it as a quota error)
         assert_eq!(error_kind("quota exhausted: 1 attempt: a/x: quota exhausted: HTTP 402: Payment Required"), "payment_required");
         assert_eq!(error_kind("quota exhausted: insufficient_quota"), "rate_limit");
+        assert_eq!(error_kind("quota exhausted: HTTP 400: Your credit balance is too low"), "payment_required");
+        // a run that tried a 402 model first and a busy one last: waiting helps
+        assert_eq!(error_kind("rate limited: all 2 attempt(s) failed: a/x: quota exhausted: HTTP 402: x; b/y: rate limited: HTTP 429: x"), "rate_limit");
         assert_eq!(error_kind("server error (413): HTTP 413: Request too large"), "context_length");
         assert_eq!(fallback_reason_code("quota exhausted: HTTP 402: x"), "payment_required");
         assert_eq!(fallback_reason_code("context too long: HTTP 413: x"), "context_too_long");

@@ -39,7 +39,7 @@ mod polymind_coding;
 mod polymind_council;
 mod polymind_local; // POLYMIND: local
 mod polymind_skills; // POLYMIND: skills
-mod polymind_studio;
+pub(crate) mod polymind_studio;
 pub(crate) use polymind_studio::KV_LIBRARY_SESSION; // POLYMIND: studio
 
 #[allow(unused_imports)]
@@ -241,7 +241,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: Value) -> Result<Reply,
 /// every denial is written to the audit log, and `approval.resolve` takes the dangerous-approval path.
 pub async fn dispatch_as(ctx: &Arc<UiCtx>, principal: &Principal, method: &str, p: Value) -> Result<Reply, RpcError> {
     if let Principal::Device { id, name, .. } = principal {
-        if let Err(e) = policy::authorize(principal, method, &p) {
+        if let Err(e) = policy::authorize_in(principal, method, &p, crate::translate::prefers_turkish(ctx)) {
             ctx.remote().record_audit(AuditRecord { device_id: Some(id.clone()), device_name: Some(name.clone()), event: "method_denied", method: Some(method.to_string()), approval_id: None });
             return Err(e);
         }

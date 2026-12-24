@@ -203,7 +203,6 @@ pub const TABLE: &[(&str, Class)] = &[
     ("sessions.abort", Chat),
     ("sessions.create", Chat),
     ("sessions.patch", Chat), // `permissionMode` is refused by `check_params`
-    ("sessions.reset", Chat),
     ("sessions.fork", Chat),
     ("users.prefs.set", Chat),
     ("users.setDisplayName", Chat),
@@ -213,6 +212,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("polymind.workers.stop", StopRuns),
     // ---- full: runs and organisation
     ("sessions.delete", WriteRuns),
+    // A reset clears the whole transcript for good, so it needs the scope that may delete the chat. With `chat` a phone
+    // only adds messages: a retry in place, which removes less, is refused too (`check_params`).
+    ("sessions.reset", WriteRuns),
     ("sessions.groups.create", WriteRuns),
     ("sessions.groups.rename", WriteRuns),
     ("sessions.groups.delete", WriteRuns),
@@ -342,7 +344,7 @@ fn scope_allows(scope: Scope, class: Class) -> bool {
     class.min_scope().is_some_and(|min| scope.allows(min))
 }
 
-fn denied(method: &str, reason: &str, class: Option<Class>) -> RpcError {
+fn denied(method: &str, reason: &str, class: Option<Class>, turkish: bool) -> RpcError {
     let mut d = json!({ "code": "REMOTE_METHOD_DENIED", "reason": reason, "method": method });
     if let Some(c) = class {
         d["class"] = json!(c.name());
@@ -350,50 +352,60 @@ fn denied(method: &str, reason: &str, class: Option<Class>) -> RpcError {
             d["requiredScope"] = json!(s.as_str());
         }
     }
-    let message = match reason {
-        "unclassified" => format!("{method} is not available from a remote device"),
-        "never_remote" => format!("{method} can only be used on the computer itself"),
-        "scope" => format!("{method} needs a higher scope than this device has"),
-        "param_permission_mode" => format!("{method}: the permission mode can only be changed on the computer itself"),
-        "param_retry" => format!("{method}: a message can only be answered again in its place on the computer itself"),
-        "param_cwd" => format!("{method}: a remote device can only start sessions in a registered project"),
-        _ => format!("{method} was refused for this remote device"),
+    let (en, tr) = match reason {
+        "unclassified" => (" is not available from a remote device", " uzak bir cihazdan kullanılamaz"),
+        "never_remote" => (" can only be used on the computer itself", " yalnızca bilgisayarın kendisinde kullanılabilir"),
+        "scope" => (" needs a higher scope than this device has", " için bu cihazın izni yeterli değil"),
+        "param_permission_mode" => (": the permission mode can only be changed on the computer itself", ": izin modu yalnızca bilgisayarın kendisinde değiştirilebilir"),
+        "param_retry" => (": a message can only be answered again in its place on the computer itself", ": bir mesaj yalnızca bilgisayarın kendisinde yerinde yeniden yanıtlanabilir"),
+        "param_cwd" => (": a remote device can only start sessions in a registered project", ": uzak bir cihaz yalnızca kayıtlı bir projede oturum başlatabilir"),
+        _ => (" was refused for this remote device", " bu uzak cihaz için reddedildi"),
     };
-    RpcError::new("REMOTE_METHOD_DENIED", message).with_details(d)
+    RpcError::new("REMOTE_METHOD_DENIED", format!("{method}{}", if turkish { tr } else { en })).with_details(d)
 }
 
-/// Is `principal` allowed to call `method` with `params`? Local callers always are.
+/// Is `principal` allowed to call `method` with `params`? Local callers always are. A refusal is worded in English.
 pub fn authorize(principal: &Principal, method: &str, params: &Value) -> Result<(), RpcError> {
+    authorize_in(principal, method, params, false)
+}
+
+/// [`authorize`] with the refusal in the language of the connection. The decision and the codes are the same in both.
+pub fn authorize_in(principal: &Principal, method: &str, params: &Value, turkish: bool) -> Result<(), RpcError> {
     let Principal::Device { scope, .. } = principal else { return Ok(()) };
-    let Some(class) = classify(method) else { return Err(denied(method, "unclassified", None)) };
+    let Some(class) = classify(method) else { return Err(denied(method, "unclassified", None, turkish)) };
     if class == NeverRemote {
-        return Err(denied(method, "never_remote", Some(class)));
+        return Err(denied(method, "never_remote", Some(class), turkish));
     }
     if !scope_allows(*scope, class) {
-        return Err(denied(method, "scope", Some(class)));
+        return Err(denied(method, "scope", Some(class), turkish));
     }
-    check_params(method, params)
+    check_params(method, params, turkish)
 }
 
 /// Parameter-level rules for methods that are allowed in general.
-fn check_params(method: &str, p: &Value) -> Result<(), RpcError> {
+fn check_params(method: &str, p: &Value, turkish: bool) -> Result<(), RpcError> {
     // Where the handler reads `null` as "left out", it is allowed; anything else counts as set.
     let set = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     match method {
         // A session's permission mode is the approval policy: it is changed on the computer, never from a phone.
         // In a patch `null` is a change too: it takes the chat's own rules off, and the global ones may allow more.
-        "sessions.patch" if p.get("permissionMode").is_some() => Err(denied(method, "param_permission_mode", None)),
-        "sessions.create" if set("permissionMode") => Err(denied(method, "param_permission_mode", None)),
+        "sessions.patch" if p.get("permissionMode").is_some() => Err(denied(method, "param_permission_mode", None, turkish)),
+        "sessions.create" if set("permissionMode") => Err(denied(method, "param_permission_mode", None, turkish)),
         // A retry in place removes every later message of the chat for good. The phone client has no such button and
         // does not ask first, so it is refused here; a phone sends the text as a new message instead.
-        "chat.send" if set("retryMessageId") => Err(denied(method, "param_retry", None)),
+        "chat.send" if set("retryMessageId") => Err(denied(method, "param_retry", None, turkish)),
         // A free working folder would let a phone point an agent (and its "read in the project" auto-approval) at any
         // folder of this computer. Phones start sessions in registered projects (`projectId`) or the default place.
-        "sessions.create" if set("cwd") || set("workspaceDir") => Err(denied(method, "param_cwd", None)),
+        "sessions.create" if set("cwd") || set("workspaceDir") => Err(denied(method, "param_cwd", None, turkish)),
         "polymind.ide.file.write" | "polymind.ide.file.create" => {
             let n = p.get("content").and_then(Value::as_str).map(str::len).unwrap_or(0);
             if n > MAX_REMOTE_WRITE_BYTES {
-                Err(RpcError::invalid(format!("content is larger than {MAX_REMOTE_WRITE_BYTES} bytes, the limit for a remote device")).with_detail_code("REMOTE_WRITE_TOO_LARGE"))
+                let message = if turkish {
+                    format!("içerik, uzak bir cihaz için sınır olan {MAX_REMOTE_WRITE_BYTES} bayttan büyük")
+                } else {
+                    format!("content is larger than {MAX_REMOTE_WRITE_BYTES} bytes, the limit for a remote device")
+                };
+                Err(RpcError::invalid(message).with_detail_code("REMOTE_WRITE_TOO_LARGE"))
             } else {
                 Ok(())
             }
@@ -592,6 +604,43 @@ mod tests {
             assert!(authorize(&dev(s), "chat.send", &json!({ "sessionKey": "main", "message": "hi", "retryMessageId": null })).is_ok());
         }
         assert!(authorize(&Principal::Local, "chat.send", &json!({ "sessionKey": "main", "retryMessageId": "m1" })).is_ok());
+    }
+
+    #[test]
+    fn a_reset_needs_the_scope_that_may_delete_the_chat() {
+        for s in [Scope::Read, Scope::Chat, Scope::Approve] {
+            let e = authorize(&dev(s), "sessions.reset", &json!({ "key": "main" })).unwrap_err();
+            let d = e.details.unwrap();
+            assert_eq!((e.code.as_str(), &d["reason"], &d["requiredScope"]), ("REMOTE_METHOD_DENIED", &json!("scope"), &json!("full")), "{s:?}");
+        }
+        assert!(authorize(&dev(Scope::Full), "sessions.reset", &json!({ "key": "main" })).is_ok());
+        assert_eq!(classify("sessions.reset"), classify("sessions.delete"));
+    }
+
+    #[test]
+    fn every_refusal_is_worded_in_the_language_of_the_connection() {
+        let (chat, full) = (dev(Scope::Chat), dev(Scope::Full));
+        let big = "x".repeat(MAX_REMOTE_WRITE_BYTES + 1);
+        for (who, method, params, reason, tr) in [
+            (&full, "polymind.brand.new", json!({}), json!("unclassified"), "polymind.brand.new uzak bir cihazdan kullanılamaz"),
+            (&full, "config.get", json!({}), json!("never_remote"), "config.get yalnızca bilgisayarın kendisinde kullanılabilir"),
+            (&chat, "cron.run", json!({}), json!("scope"), "cron.run için bu cihazın izni yeterli değil"),
+            (&full, "sessions.patch", json!({ "permissionMode": null }), json!("param_permission_mode"), "sessions.patch: izin modu yalnızca bilgisayarın kendisinde değiştirilebilir"),
+            (&full, "sessions.create", json!({ "permissionMode": "full" }), json!("param_permission_mode"), "sessions.create: izin modu yalnızca bilgisayarın kendisinde değiştirilebilir"),
+            (&full, "chat.send", json!({ "retryMessageId": "m1" }), json!("param_retry"), "chat.send: bir mesaj yalnızca bilgisayarın kendisinde yerinde yeniden yanıtlanabilir"),
+            (&full, "sessions.create", json!({ "cwd": "/tmp/x" }), json!("param_cwd"), "sessions.create: uzak bir cihaz yalnızca kayıtlı bir projede oturum başlatabilir"),
+            (&full, "polymind.ide.file.write", json!({ "content": big }), json!("REMOTE_WRITE_TOO_LARGE"), "içerik, uzak bir cihaz için sınır olan 2097152 bayttan büyük"),
+        ] {
+            let e = authorize_in(who, method, &params, true).unwrap_err();
+            assert_eq!(e.message, tr);
+            let en = authorize_in(who, method, &params, false).unwrap_err();
+            assert_eq!(en.message, authorize(who, method, &params).unwrap_err().message);
+            assert!(en.message.is_ascii() && en.message != e.message, "{}", en.message);
+            // the codes a client reads do not depend on the language
+            assert_eq!((&e.code, &e.details), (&en.code, &en.details));
+            assert_eq!(e.details.unwrap()["reason"], reason, "{method}");
+        }
+        assert!(authorize_in(&full, "chat.send", &json!({}), true).is_ok());
     }
 
     #[test]

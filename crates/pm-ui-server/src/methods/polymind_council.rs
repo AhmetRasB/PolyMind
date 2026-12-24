@@ -464,7 +464,46 @@ fn check_project_dir(path: &str) -> Result<PathBuf, RpcError> {
     if is_whole_disk(&p) {
         return Err(RpcError::invalid("The whole disk cannot be a project. Choose a folder in it.").with_detail_code("COUNCIL_PROJECT_IS_ROOT"));
     }
+    if is_too_broad(&p) {
+        return Err(RpcError::invalid("This folder is too broad for a project. Choose a folder in it.").with_detail_code("COUNCIL_PROJECT_TOO_BROAD"));
+    }
     Ok(p)
+}
+
+/// Folders of the system that hold everybody's files, every drive or every program. Only the folder itself is too broad:
+/// a project below it is fine.
+#[cfg(unix)]
+const SYSTEM_FOLDERS: &[&str] = &[
+    "/Applications", "/Library", "/Users", "/Volumes", "/bin", "/boot", "/cores", "/dev", "/etc", "/home", "/lib", "/lib64", "/media", "/mnt", "/opt", "/private", "/proc", "/run",
+    "/sbin", "/sys", "/usr", "/var",
+];
+const WINDOWS_FOLDERS: &[&str] = &["Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData"];
+
+/// Whether `p` is one of those folders (also through a link or `..`, or where the system disk shows up a second time).
+/// See [`is_whole_disk`] for the disk itself.
+pub(super) fn is_too_broad(p: &Path) -> bool {
+    let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    is_system_folder(&p) || is_windows_folder(&p)
+}
+
+/// The same folder as one of the list, not only one with its name.
+#[cfg(unix)]
+fn is_system_folder(p: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let id = |p: &Path| std::fs::metadata(p).ok().filter(|m| m.is_dir()).map(|m| (m.dev(), m.ino()));
+    let Some(here) = id(p) else { return false };
+    SYSTEM_FOLDERS.iter().any(|d| p == Path::new(d) || id(Path::new(d)) == Some(here))
+}
+
+#[cfg(not(unix))]
+fn is_system_folder(_: &Path) -> bool {
+    false
+}
+
+/// `Users` and the like on a drive, or on a Windows system disk mounted in a folder (`/mnt/c` in WSL).
+fn is_windows_folder(p: &Path) -> bool {
+    let (Some(name), Some(on)) = (p.file_name().and_then(|n| n.to_str()), p.parent()) else { return false };
+    WINDOWS_FOLDERS.iter().any(|d| name.eq_ignore_ascii_case(d)) && ((cfg!(windows) && on.parent().is_none()) || on.join("Windows").join("System32").is_dir())
 }
 
 /// Whether `p` holds a whole disk (also through a link or `..`): whoever may work there may write to everything. That is
@@ -839,6 +878,7 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("sourceDir must be a folder", "sourceDir bir klasör olmalı."),
     ("folder not found: {}", "Klasör bulunamadı: {}"),
     ("The whole disk cannot be a project. Choose a folder in it.", "Diskin tamamı proje olamaz. İçinden bir klasör seçin."),
+    ("This folder is too broad for a project. Choose a folder in it.", "Bu klasör bir proje için fazla geniş. İçinden bir klasör seçin."),
     ("The whole disk cannot be scanned for projects. Choose a folder in it.", "Diskin tamamı projeler için taranamaz. İçinden bir klasör seçin."),
     ("invalid member id", "Üye kimliği geçerli değil."),
     ("unknown agent: {}", "Bilinmeyen ajan: {}"),
@@ -1853,6 +1893,39 @@ mod tests {
         #[cfg(target_os = "macos")]
         for d in ["/System/Volumes/Data", "/System/Volumes/Data/", "/System/Volumes", "/System"] {
             assert!(is_whole_disk(Path::new(d)), "{d}");
+        }
+    }
+
+    /// S2-236: whoever may work in the folder of all users or all programs may write to all of them.
+    #[test]
+    fn a_folder_of_the_system_is_too_broad_and_a_project_below_it_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(!is_too_broad(dir.path()));
+        // the names alone say nothing
+        for d in ["Users", "home", "usr", "Program Files"] {
+            std::fs::create_dir_all(dir.path().join(d)).unwrap();
+            assert!(!is_too_broad(&dir.path().join(d)), "{d}");
+        }
+        std::fs::create_dir_all(dir.path().join("c/Windows/System32")).unwrap();
+        std::fs::create_dir_all(dir.path().join("c/Users/ada/app")).unwrap();
+        for (d, broad) in [("c/Users", true), ("c/Windows", true), ("c/Users/ada", false), ("c/Users/ada/app", false)] {
+            assert_eq!(is_too_broad(&dir.path().join(d)), broad, "{d}");
+        }
+        #[cfg(unix)]
+        {
+            for d in SYSTEM_FOLDERS.iter().map(Path::new).filter(|d| d.is_dir()) {
+                assert!(is_too_broad(d), "{}", d.display());
+            }
+            assert!(is_too_broad(Path::new("/usr/")) && is_too_broad(Path::new("/usr/bin/..")));
+            assert!(!is_too_broad(Path::new("/usr/share")));
+            std::os::unix::fs::symlink("/usr", dir.path().join("link")).unwrap();
+            assert!(is_too_broad(&dir.path().join("link")));
+        }
+        #[cfg(target_os = "macos")]
+        assert!(is_too_broad(Path::new("/System/Volumes/Data/Users")));
+        #[cfg(windows)]
+        for d in ["C:\\Users", "c:\\windows", "C:\\Program Files"] {
+            assert!(is_too_broad(Path::new(d)), "{d}");
         }
     }
 

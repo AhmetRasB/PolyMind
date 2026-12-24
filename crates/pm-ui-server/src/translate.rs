@@ -106,6 +106,20 @@ pub(crate) fn prefers_turkish(ctx: &UiCtx) -> bool {
 
 /// A slash command's English notice, in the user's language.
 pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
+    notice_text(msg, tr, &LimitInfo::from_text(msg))
+}
+
+/// [`slash_notice_text`] with what is known about the rate limit the notice reports.
+fn notice_text(msg: &str, tr: bool, limit: &LimitInfo) -> String {
+    // S1-29: a failed model call reads as a plain sentence in every language, without the provider's own text
+    if let Some(rest) = msg.strip_prefix("Model error: ") {
+        if let Some(f) = provider_failure(rest) {
+            return f.text(tr, limit);
+        }
+    }
+    if let Some(f) = msg.strip_prefix("Compaction failed: ").and_then(provider_failure) {
+        return format!("{}{}", if tr { "Özetleme başarısız oldu: " } else { "Compaction failed: " }, f.text(tr, limit));
+    }
     // failures quote the provider: redact them whatever the language
     let scrubbed;
     let msg = if ["Model error: ", "Compaction failed: ", "Automation '", "Could not restore files"].iter().any(|p| msg.starts_with(p)) {
@@ -115,6 +129,12 @@ pub(crate) fn slash_notice_text(msg: &str, tr: bool) -> String {
         msg
     };
     if !tr {
+        // "Automation '<name>' failed: <e>": the error may be a provider's
+        if let Some((head, e)) = msg.split_once("' failed: ").filter(|(h, _)| h.starts_with("Automation '") && !h.contains("' delivery")) {
+            if let Some(f) = provider_failure(e) {
+                return format!("{head}' failed: {}", f.text(false, limit));
+            }
+        }
         return msg.to_string();
     }
     let exact = [
@@ -254,7 +274,7 @@ fn engine_notice_text(msg: &str) -> Option<String> {
             return Some(format!("'{name}' otomasyonunun sonucu iletilemedi: {e}"));
         }
         if let Some((name, e)) = rest.split_once("' failed: ") {
-            let e = pm_gateway::Gateway::run_refusal(e, true).map_or_else(|| e.to_string(), |(_, text)| text);
+            let e = pm_gateway::Gateway::run_refusal(e, true).map_or_else(|| friendly_error(e, true), |(_, text)| text);
             return Some(format!("'{name}' otomasyonu başarısız oldu: {e}"));
         }
     }
@@ -495,7 +515,236 @@ fn blocking_filter_text(msg: &str, tr: bool) -> String {
 /// Engine / router error text without internal jargon, with a hint on what to do. Provider text that did not pass
 /// through the router (a CLI agent, a local runtime, a compaction call) is redacted here too: no account ids, e-mails,
 /// key fragments or billing links reach a screen or the history.
+/// The time a limit ends is not told here: this text is also shown long after the failure (automations). The chat's
+/// live events use [`friendly_error_with`].
 pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
+    friendly_error_with(msg, tr, &LimitInfo::default())
+}
+
+/// What is known about a rate limit: whose it is, and how long until one of the tried providers is usable again.
+#[derive(Debug, Clone, Default, PartialEq)]
+struct LimitInfo {
+    provider: Option<String>,
+    wait_ms: Option<u64>,
+}
+
+impl LimitInfo {
+    /// Only what the error text says ("usable again in about 45 seconds", "try again in 10.86s").
+    fn from_text(msg: &str) -> Self {
+        let wait_ms = match provider_failure(msg.strip_prefix("Model error: ").unwrap_or(msg)) {
+            Some(Failure::Limit) => router_wait(msg).or_else(|| pm_providers::http::retry_after_from_text(msg)),
+            _ => None,
+        };
+        Self { provider: None, wait_ms: wait_ms.filter(|w| *w > 0) }
+    }
+
+    /// The text's facts plus the state of the providers it names: the router parks a rate-limited key, also when the
+    /// provider named no delay. `answering` is the provider of the run, for an error that names none.
+    fn new(msg: &str, answering: Option<&str>, providers: &[ProviderStatus], now: i64) -> Self {
+        let mut info = Self::from_text(msg);
+        if !matches!(provider_failure(msg.strip_prefix("Model error: ").unwrap_or(msg)), Some(Failure::Limit)) {
+            return info;
+        }
+        let attempts = msg.split_once(ATTEMPTS_FAILED).map(|(_, r)| r);
+        let named: Vec<&ProviderStatus> = match attempts {
+            Some(r) => {
+                let list = r.strip_prefix(": ").unwrap_or("");
+                providers.iter().filter(|p| list.split("; ").any(|a| a.strip_prefix(p.config.id.as_str()).is_some_and(|x| x.starts_with('/')))).collect()
+            }
+            None => providers.iter().filter(|p| answering == Some(p.config.id.as_str())).collect(),
+        };
+        // the router names the first three failures only ("; +2 more"): then more providers may be busy
+        if let ([one], false) = (named.as_slice(), attempts.is_some_and(|r| r.contains("; +"))) {
+            info.provider = Some(one.config.display_name.clone()).filter(|n| !n.trim().is_empty());
+        }
+        let parked = named.iter().filter_map(|p| {
+            // a key that is not parked: the limit is not the key's, so its end is not known here
+            let ends: Option<Vec<i64>> = p.keys.iter().filter(|k| k.enabled).map(|k| k.cooldown_until.filter(|t| *t > now)).collect();
+            ends.and_then(|e| e.into_iter().min())
+        });
+        if let Some(t) = parked.min() {
+            info.wait_ms = Some((t - now) as u64);
+        }
+        info
+    }
+}
+
+/// [`LimitInfo`] of an error of a live run.
+async fn limit_info(ctx: &UiCtx, run_id: &str, msg: &str) -> LimitInfo {
+    if !matches!(provider_failure(msg.strip_prefix("Model error: ").unwrap_or(msg)), Some(Failure::Limit)) {
+        return LimitInfo::default();
+    }
+    let answering = lk(&ctx.runs).get(run_id).and_then(|r| r.model.as_ref().map(|m| m.provider.clone()));
+    LimitInfo::new(msg, answering.as_deref(), &ctx.deps.router.list_providers().await, now())
+}
+
+/// pm-router's "all 2 attempt(s) failed: groq/x: ...; cerebras/y: ..." (routing.rs summarize_attempts).
+const ATTEMPTS_FAILED: &str = " attempt(s) failed";
+
+/// The wait in pm-router's "usable again in about 45 seconds" (routing.rs human_wait).
+fn router_wait(msg: &str) -> Option<u64> {
+    let (_, rest) = msg.split_once("usable again in about ")?;
+    let mut words = rest.split_whitespace();
+    let n: u64 = words.next()?.parse().ok()?;
+    let unit = match words.next()?.trim_end_matches(['.', ',']) {
+        "seconds" => 1_000,
+        "minutes" => 60_000,
+        "hours" => 3_600_000,
+        _ => return None,
+    };
+    n.checked_mul(unit)
+}
+
+/// "11 s", "12 min", "3 h", rounded up like pm-router's own text.
+fn wait_text(ms: u64, tr: bool) -> String {
+    let secs = ms.div_ceil(1000);
+    let (n, en, trk) = if secs < 90 {
+        (secs, "s", "sn")
+    } else if secs < 90 * 60 {
+        (secs.div_ceil(60), "min", "dk")
+    } else {
+        (secs.div_ceil(3600), "h", "sa")
+    };
+    format!("{n} {}", if tr { trk } else { en })
+}
+
+/// What went wrong with a model call, without the provider's own words (S1-16, S1-29).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Failure {
+    NotFree,
+    Limit,
+    NoKey,
+    Auth,
+    Context,
+    BadRequest,
+    NoModel,
+    Network,
+    Server,
+    AppMissing,
+    Unsupported,
+    Other,
+}
+
+/// The failure an error text reports, when it is a `ProviderError` as text (pm-types error.rs writes the prefixes) or
+/// a bare HTTP error. `None`: some other error, or one that cannot be told apart from it.
+fn provider_failure(msg: &str) -> Option<Failure> {
+    let l = msg.trim_start().to_lowercase();
+    let is = |p: &str| l.starts_with(p);
+    let f = if is("rate limited: ") {
+        Failure::Limit
+    } else if is("quota exhausted: ") {
+        if needs_payment(&l) { Failure::NotFree } else { Failure::Limit }
+    } else if is("authentication failed: ") {
+        let none = l.contains("add an api key for one of these providers") || l.contains("no provider had usable credentials") || l == "authentication failed: no key";
+        if none { Failure::NoKey } else { Failure::Auth }
+    } else if is("context too long: ") {
+        Failure::Context
+    } else if is("bad request: ") {
+        Failure::BadRequest
+    } else if is("model not found: ") {
+        Failure::NoModel
+    } else if is("network error: ") {
+        Failure::Network
+    } else if is("server error (") {
+        if l.contains("http 413") { Failure::Context } else { Failure::Server }
+    } else if is("unsupported: ") {
+        let app = ["cli not found in path", "cli is not installed", "unsupported: cannot start ", "enoent"].iter().any(|n| l.contains(n));
+        if app { Failure::AppMissing } else { Failure::Unsupported }
+    } else if let Some(status) = l.strip_prefix("http ").and_then(|r| r.get(..3)).and_then(|c| c.parse::<u16>().ok()) {
+        match status {
+            401 | 403 => Failure::Auth,
+            402 => Failure::NotFree,
+            404 | 410 => Failure::NoModel,
+            408 | 504 => Failure::Network,
+            413 => Failure::Context,
+            429 => Failure::Limit,
+            500..=599 => Failure::Server,
+            _ => Failure::Other,
+        }
+    } else if l.starts_with("all ") && l.contains(ATTEMPTS_FAILED) {
+        Failure::Other
+    } else if l.contains("{\"") || l.contains("<html") || l.contains("<!doctype") {
+        // a response body, whoever sent it
+        Failure::Other
+    } else {
+        return None;
+    };
+    Some(f)
+}
+
+impl Failure {
+    fn text(self, tr: bool, limit: &LimitInfo) -> String {
+        let (en, trk) = match self {
+            Failure::Limit => return limit_text(tr, limit),
+            Failure::NotFree => (
+                "This model is not free on your account. Pick another model, or switch back to Auto (free first).",
+                "Bu model hesabınızda ücretsiz değil. Başka bir model seçin ya da Otomatik'e (önce ücretsiz) dönün.",
+            ),
+            Failure::NoKey => (
+                "No key is added for this model yet. Add one under Accounts & models.",
+                "Bu model için henüz anahtar eklenmemiş. Hesaplar ve modeller'den ekleyin.",
+            ),
+            Failure::Auth => (
+                "The provider did not accept the key or the sign-in. Check it under Accounts & models.",
+                "Sağlayıcı anahtarı ya da oturumu kabul etmedi. Hesaplar ve modeller'den kontrol edin.",
+            ),
+            Failure::Context => (
+                "This chat is too long for the model. Shorten it with /compact, or pick a model with a larger limit.",
+                "Bu sohbet model için fazla uzun. /compact ile kısaltın ya da sınırı daha büyük bir model seçin.",
+            ),
+            Failure::BadRequest => (
+                "The model did not accept this request. Try again, or pick another model.",
+                "Model bu isteği kabul etmedi. Yeniden deneyin ya da başka bir model seçin.",
+            ),
+            Failure::NoModel => (
+                "The provider does not offer this model right now. Pick another model.",
+                "Sağlayıcı bu modeli şu an sunmuyor. Başka bir model seçin.",
+            ),
+            Failure::Network => (
+                "The provider could not be reached in time. Check your connection and try again, or pick another model.",
+                "Sağlayıcıya zamanında ulaşılamadı. Bağlantınızı kontrol edip yeniden deneyin ya da başka bir model seçin.",
+            ),
+            Failure::Server => (
+                "The provider had a server error. Try again in a moment, or pick another model.",
+                "Sağlayıcıda bir sunucu hatası oluştu. Biraz sonra yeniden deneyin ya da başka bir model seçin.",
+            ),
+            Failure::AppMissing => (
+                "The app of this model could not be started, or it is not installed on this computer. Check it under Accounts & models, or pick another model.",
+                "Bu modelin uygulaması başlatılamadı ya da bu bilgisayarda kurulu değil. Hesaplar ve modeller'den kontrol edin ya da başka bir model seçin.",
+            ),
+            Failure::Unsupported => (
+                "This model cannot handle this request. Pick another model.",
+                "Bu model bu isteği işleyemiyor. Başka bir model seçin.",
+            ),
+            Failure::Other => (
+                "The provider returned an error. Try again, or pick another model.",
+                "Sağlayıcı bir hata döndürdü. Yeniden deneyin ya da başka bir model seçin.",
+            ),
+        };
+        if tr { trk } else { en }.to_string()
+    }
+}
+
+/// "Busy: Groq limit reached. Usable again in about 11 s, or pick another model." Nothing retries a failed run, so the
+/// text does not say so. The chat keeps a text that starts with "Busy: " / "Meşgul: " as it is (polymind/chat/run-errors.ts).
+fn limit_text(tr: bool, limit: &LimitInfo) -> String {
+    let wait = limit.wait_ms.map(|w| wait_text(w, tr));
+    if tr {
+        let who = limit.provider.as_deref().map_or_else(|| "sağlayıcının sınırına ulaşıldı".to_string(), |p| format!("{p} sınırına ulaşıldı"));
+        match wait {
+            Some(w) => format!("Meşgul: {who}. Yaklaşık {w} sonra yeniden kullanılabilir ya da başka bir model seçin."),
+            None => format!("Meşgul: {who}. Biraz sonra yeniden deneyin ya da başka bir model seçin."),
+        }
+    } else {
+        let who = limit.provider.as_deref().map_or_else(|| "the provider's limit is reached".to_string(), |p| format!("{p} limit reached"));
+        match wait {
+            Some(w) => format!("Busy: {who}. Usable again in about {w}, or pick another model."),
+            None => format!("Busy: {who}. Try again in a moment, or pick another model."),
+        }
+    }
+}
+
+fn friendly_error_with(msg: &str, tr: bool, limit: &LimitInfo) -> String {
     let scrubbed = pm_types::scrub_account_ids(msg);
     let msg = scrubbed.as_str();
     if tr {
@@ -592,7 +841,7 @@ pub(crate) fn friendly_error(msg: &str, tr: bool) -> String {
             }
         };
     }
-    msg.to_string()
+    provider_failure(msg).map_or_else(|| msg.to_string(), |f| f.text(tr, limit))
 }
 
 #[derive(Debug, Clone)]
@@ -1082,6 +1331,11 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
             // POLYMIND: studio (live MCP server status / media job progress for the Studio page)
             if topic.starts_with("mcp") {
                 // never forward the config (env values / headers are secrets): the UI re-reads `polymind.mcp.list`
+                // a list that changed while its server runs may give an approved tool another name
+                if payload["state"] == "running" {
+                    let ctx = ctx.clone();
+                    tokio::spawn(async move { crate::methods::polymind_studio::refresh_after_start(&ctx).await });
+                }
                 ctx.emit_event("polymind.mcp.status", json!({ "name": payload["config"]["name"], "state": payload["state"], "ts": now() }));
             } else if topic == "media_job" {
                 ctx.emit_event("polymind.media.job", payload.clone());
@@ -1131,17 +1385,18 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 },
             };
             let tr = prefers_turkish(ctx);
+            let limit = limit_info(ctx, &run, &message).await;
             let mut out = None;
             {
                 let mut runs = lk(&ctx.runs);
                 match runs.get_mut(&run) {
                     Some(r) if lk(slash_runs()).contains(&run) => append_note(r, &message),
                     Some(r) => {
-                        let shown = slash_notice_text(&message, tr);
+                        let shown = notice_text(&message, tr, &limit);
                         let code = notice_code(&message);
                         let (stream, phase) = notice_stream(level, code);
                         let f = r.agent(stream, json!({ "phase": phase, "message": shown, "code": code }));
-                        out = Some(in_both(f, tr, |p| p["data"]["message"] = json!(slash_notice_text(&message, !tr))));
+                        out = Some(in_both(f, tr, |p| p["data"]["message"] = json!(notice_text(&message, !tr, &limit))));
                     }
                     // raised before its run started
                     None => lk(pending_notices()).entry(run).or_default().push((now(), level, message)),
@@ -1742,8 +1997,14 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
     // nobody can act on. It was stopped, nothing failed.
     let gone = error.is_some() && matches!(ctx.deps.store.get_session(&session_id).await, Ok(None));
     let (stop, error) = if gone { (StopReason::Cancelled, None) } else { (stop, error) };
-    let other_error = error.as_deref().map(|e| friendly_error(e, !tr));
-    let error = error.map(|e| friendly_error(&e, tr));
+    let limit = match &error {
+        Some(e) => limit_info(ctx, &run_id, e).await,
+        None => LimitInfo::default(),
+    };
+    // the kind comes from the raw text: the sentence shown is in the window's language
+    let kind = error.as_deref().map_or("unknown", error_kind);
+    let other_error = error.as_deref().map(|e| friendly_error_with(e, !tr, &limit));
+    let error = error.map(|e| friendly_error_with(&e, tr, &limit));
     // a delete or reset that waits for this run also waits for the events below
     let finishing = Finishing::new(ctx, &session_id);
     let mut frames = Vec::new();
@@ -1799,7 +2060,10 @@ async fn on_run_finished(ctx: &Arc<UiCtx>, run_id: String, session_id: String, s
                 p["data"]["message"] = json!(other);
                 p["data"]["error"] = json!(other);
             }));
-            let mut extra = json!({ "errorMessage": e, "errorKind": error_kind(e), "stopReason": "error" });
+            let mut extra = json!({ "errorMessage": e, "errorKind": kind, "stopReason": "error" });
+            if let Some(w) = limit.wait_ms {
+                extra["retryAfterMs"] = json!(w);
+            }
             let text = with_note(&r.text, &unsent_note, tr);
             if !text.is_empty() {
                 extra["message"] = live_assistant(&text, now());
@@ -2148,6 +2412,94 @@ mod tests {
         assert!(!friendly_error("model not found: no usable model matches tags [] + tool support.", false).contains("routing filter"));
         // an unknown name is left out, not shown raw
         assert_eq!(blocking_filter_text("x Blocking routing filter: price-cap.", false), "");
+    }
+
+    fn provider_status(id: &str, name: &str, cooldowns: &[Option<i64>]) -> ProviderStatus {
+        let all: Vec<ProviderConfig> = serde_json::from_str(pm_router::Router::builtin_catalog()).unwrap();
+        let mut config = all.into_iter().next().unwrap();
+        config.id = id.into();
+        config.display_name = name.into();
+        let key = |c: &Option<i64>| KeyInfo { provider_id: id.into(), label: "k".into(), masked: String::new(), priority: 0, enabled: true, cooldown_until: *c, last_error: None };
+        ProviderStatus {
+            config,
+            enabled: true,
+            health: ProviderHealth::RateLimited,
+            keys: cooldowns.iter().map(key).collect(),
+            model_count: 1,
+            requests_today: 0,
+            tokens_today: 0,
+            last_error: None,
+        }
+    }
+
+    #[test]
+    fn a_rate_limit_names_the_provider_and_the_wait() {
+        // S1-29: Groq's key is parked for 10.86 s (it named the delay), or for the router's default time
+        let t = 1_000_000;
+        let ps = [provider_status("groq", "Groq", &[Some(t + 10_860)]), provider_status("cerebras", "Cerebras", &[Some(t + 5_000), None])];
+        let raw = "rate limited: all 1 attempt(s) failed: groq/llama [key k]: rate limited: HTTP 429: SECRET BODY";
+        let l = LimitInfo::new(raw, None, &ps, t);
+        assert_eq!(friendly_error_with(raw, false, &l), "Busy: Groq limit reached. Usable again in about 11 s, or pick another model.");
+        assert_eq!(friendly_error_with(raw, true, &l), "Meşgul: Groq sınırına ulaşıldı. Yaklaşık 11 sn sonra yeniden kullanılabilir ya da başka bir model seçin.");
+        // the notice reads the same as the run's error
+        let notice = format!("Model error: {raw}");
+        for tr in [false, true] {
+            assert_eq!(notice_text(&notice, tr, &LimitInfo::new(&notice, None, &ps, t)), friendly_error_with(raw, tr, &l));
+        }
+        // two providers: neither is blamed alone; a provider with a free key says nothing about the wait
+        let two = "rate limited: all 2 attempt(s) failed: groq/a: rate limited: x; cerebras/b: rate limited: y";
+        assert_eq!(LimitInfo::new(two, None, &ps, t), LimitInfo { provider: None, wait_ms: Some(10_860) });
+        let free_key = "rate limited: all 1 attempt(s) failed: cerebras/b: rate limited: y";
+        assert_eq!(LimitInfo::new(free_key, None, &ps, t), LimitInfo { provider: Some("Cerebras".into()), wait_ms: None });
+        let more = "rate limited: all 4 attempt(s) failed: groq/a: x; groq/b: x; groq/c: x; +1 more";
+        assert_eq!(LimitInfo::new(more, None, &ps, t).provider, None);
+        // an answer that broke off names no model: the run's own provider
+        assert_eq!(LimitInfo::new("rate limited: x", Some("groq"), &ps, t).provider.as_deref(), Some("Groq"));
+        // nothing was tried: the router's own wait
+        let parked = "rate limited: all 0 attempt(s) failed. Skipped 1 model(s) (cooling down: 1). Keys are cooling down after earlier rate limits; the first one is usable again in about 12 minutes.";
+        assert_eq!(friendly_error_with(parked, false, &LimitInfo::new(parked, None, &ps, t)), "Busy: the provider's limit is reached. Usable again in about 12 min, or pick another model.");
+        assert_eq!(LimitInfo::from_text("rate limited: HTTP 429: Please try again in 10.86s.").wait_ms, Some(10_860));
+        // only a rate limit has a wait, and a text shown later (automations) tells none
+        assert_eq!(LimitInfo::new("server error (503): all 1 attempt(s) failed: groq/a: try again in 5s", None, &ps, t), LimitInfo::default());
+        assert_eq!(friendly_error(parked, false), "Busy: the provider's limit is reached. Try again in a moment, or pick another model.");
+        assert_eq!([wait_text(88_001, false), wait_text(89_001, false), wait_text(90_000, true), wait_text(7_200_000, true)], ["89 s", "2 min", "2 dk", "2 sa"]);
+    }
+
+    #[test]
+    fn no_provider_text_is_shown_in_any_language() {
+        let body = "SECRET BODY {\"error\":1}";
+        let errors = [
+            ProviderError::Auth { message: body.into() },
+            ProviderError::RateLimited { retry_after_ms: None, message: body.into() },
+            ProviderError::QuotaExhausted { message: format!("HTTP 402: {body}") },
+            ProviderError::QuotaExhausted { message: body.into() },
+            ProviderError::ContextTooLong { message: body.into() },
+            ProviderError::BadRequest { message: body.into() },
+            ProviderError::ModelNotFound { message: body.into() },
+            ProviderError::Network { message: body.into() },
+            ProviderError::Server { status: 503, message: body.into() },
+            ProviderError::Unsupported { message: body.into() },
+            ProviderError::Other { message: format!("HTTP 418: {body}") },
+            ProviderError::Other { message: "all 1 attempt(s) failed: a/x: SECRET BODY".into() },
+            ProviderError::Other { message: body.into() },
+        ];
+        for e in errors {
+            let raw = e.to_string();
+            let (en, tr) = (friendly_error(&raw, false), friendly_error(&raw, true));
+            assert!(!en.contains("SECRET") && !tr.contains("SECRET") && en != tr, "{raw}: {en} / {tr}");
+            for prefix in ["Model error: ", "Compaction failed: ", "Automation 'x' failed: "] {
+                for turkish in [false, true] {
+                    let n = slash_notice_text(&format!("{prefix}{raw}"), turkish);
+                    assert!(!n.contains("SECRET"), "{n}");
+                }
+            }
+        }
+        // a 402 is not a rate limit, in either language
+        let paid = "quota exhausted: all 1 attempt(s) failed: a/x: quota exhausted: HTTP 402: x";
+        assert!(friendly_error(paid, false).starts_with("This model is not free on your account"));
+        assert!(friendly_error(paid, true).starts_with("Bu model hesabınızda ücretsiz değil"));
+        assert!(friendly_error("authentication failed: no model could be tried (no provider had usable credentials). Add an API key for one of these providers in Settings.", false).starts_with("No key is added"));
+        assert!(friendly_error("unsupported: 'codex' CLI not found in PATH (install it and log in)", true).starts_with("Bu modelin uygulaması başlatılamadı"));
     }
 
     #[test]

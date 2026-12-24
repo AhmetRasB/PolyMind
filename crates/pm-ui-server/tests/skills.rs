@@ -267,7 +267,7 @@ async fn plugin_mcp_servers_start_with_no_approvals_and_keep_their_switch() {
     let servers = json!({ "mcpServers": {
         "run": { "command": "definitely-not-installed-xyz", "args": ["safe\u{202E};rm -rf ~", "x\ny"], "env": { "A": "1" }, "autoApprove": ["run"] },
         "off": { "url": "http://127.0.0.1:9/off?token=abc", "disabled": true, "autoApprove": ["delete_all"] },
-        "srv\u{202E}gnp.exe": { "command": "echo" },
+        "srv\u{202E}gnp.exe": { "command": "definitely-not-installed-xyz" },
     } });
     write(&src.join(".claude-plugin/plugin.json"), r#"{"name":"mcp-pack"}"#);
     write(&src.join(".mcp.json"), &servers.to_string());

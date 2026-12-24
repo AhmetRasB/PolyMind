@@ -189,7 +189,7 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
         "modelProvider": row["modelProvider"],
         "totalTokens": session.total_tokens,
     });
-    for k in ["status", "lastRunId", "permissionMode"] {
+    for k in ["status", "lastRunId", "permissionMode", "permissionModeInherited"] {
         if !row[k].is_null() {
             info[k] = row[k].clone();
         }
@@ -221,14 +221,14 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
             out["completeSnapshot"] = json!(true);
         }
     }
-    // A run in progress: the streaming bubble is seeded from here after a reconnect.
-    let (known, in_flight) = {
+    // A run in progress: the streaming bubble is seeded from here after a reconnect. In the chat of a sub-agent or a team
+    // member that is the run another run started; elsewhere the run the user started comes first.
+    let in_flight = {
         let runs = lk(&ctx.runs);
-        let known = runs.values().any(|r| r.session_id == session.id && !r.terminal_sent);
         let seeded = runs
             .values()
-            .filter(|r| r.session_id == session.id && !r.terminal_sent && r.parent.is_none())
-            .min_by_key(|r| r.started_at)
+            .filter(|r| r.session_id == session.id && !r.terminal_sent)
+            .min_by_key(|r| (r.parent.is_some(), r.started_at))
             .map(|r| {
                 let sent_len = r.text.len().saturating_sub(r.pending_text.len());
                 let mut text_end = sent_len;
@@ -241,12 +241,12 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
                 }
                 v
             });
-        (known, seeded)
+        seeded
     };
     // The engine has started a run whose first event was not handled yet: it has no text so far. `hasActiveRun` already
     // counts it, and the two belong together.
     let in_flight = match in_flight {
-        None if !known && row["hasActiveRun"] == true => ctx.active_runs_of(&session.id).first().map(|id| json!({ "runId": id, "text": "", "startedAt": now() })),
+        None if row["hasActiveRun"] == true => ctx.active_runs_of(&session.id).first().map(|id| json!({ "runId": id, "text": "", "startedAt": now() })),
         f => f,
     };
     if let Some(f) = in_flight {

@@ -446,7 +446,8 @@ pub(crate) async fn serve_io(ctx: Arc<UiCtx>, mut io: Box<dyn FrameIo>, principa
                         // session is closed
                         if let Principal::Device { id: device_id, .. } = &principal {
                             if ctx.remote().device_revoked(device_id) {
-                                let e = RpcError::new(codes::METHOD_DENIED, "this device was removed on the computer").with_detail_code("device_revoked");
+                                let text = if turkish { "bu cihaz bilgisayarda kaldırıldı" } else { "this device was removed on the computer" };
+                                let e = RpcError::new(codes::METHOD_DENIED, text).with_detail_code("device_revoked");
                                 let _ = send_text(io, res_err(&id, &e)).await;
                                 audit(&ctx, &principal, "method_denied");
                                 close(io, 1008, "device revoked").await;

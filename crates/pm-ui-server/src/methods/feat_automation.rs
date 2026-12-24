@@ -15,7 +15,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local, TimeZone, Utc};
-use pm_gateway::Gateway;
+use pm_gateway::{FolderState, Gateway};
 use pm_types::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
@@ -131,6 +131,8 @@ const TR_MESSAGES: &[(&str, &str)] = &[
     ("active hours must look like 09:00 to 18:00", "Etkin saatler 09:00 - 18:00 biçiminde olmalı."),
     ("the project folder must be an absolute path", "Proje klasörü tam (mutlak) bir yol olmalı."),
     ("the whole disk cannot be the project folder; choose a folder in it", "Diskin tamamı proje klasörü olamaz; içinden bir klasör seçin."),
+    ("this folder is too broad for the project folder; choose a folder in it", "Bu klasör proje klasörü olamayacak kadar geniş; içinden bir klasör seçin."),
+    ("the project folder '{}' did not answer in time", "'{}' proje klasörü zamanında yanıt vermedi."),
     ("the permissions are not valid", "İzinler geçerli değil."),
     ("an automation cannot be given the permission '{}'", "Bir otomasyona '{}' izni verilemez."),
     ("the permission name is not valid", "İzin adı geçerli değil."),
@@ -503,7 +505,8 @@ fn permissions_to_json(p: &Option<AutoApprove>) -> Value {
     }
 }
 
-fn project_dir_from(v: &Value) -> Result<Option<String>, String> {
+/// Call it without a lock held: a folder on a drive that hangs is waited for (with a limit).
+async fn project_dir_from(gw: &Gateway, v: &Value) -> Result<Option<String>, String> {
     if !v.is_null() && !v.is_string() {
         return Err("projectDir must be text".into());
     }
@@ -515,11 +518,19 @@ fn project_dir_from(v: &Value) -> Result<Option<String>, String> {
     if !p.is_absolute() {
         return Err("the project folder must be an absolute path".into());
     }
-    if !p.is_dir() {
-        return Err(format!("the project folder '{}' does not exist", truncate_chars(s, 200)));
+    let no_answer = || format!("the project folder '{}' did not answer in time", truncate_chars(s, 200));
+    match gw.folder_state(p).await {
+        FolderState::There => {}
+        FolderState::Missing => return Err(format!("the project folder '{}' does not exist", truncate_chars(s, 200))),
+        FolderState::NoAnswer => return Err(no_answer()),
     }
-    if super::polymind_council::is_whole_disk(p) {
-        return Err("the whole disk cannot be the project folder; choose a folder in it".into());
+    let dir = p.to_path_buf();
+    let look = tokio::task::spawn_blocking(move || (super::polymind_council::is_whole_disk(&dir), super::polymind_council::is_too_broad(&dir)));
+    match tokio::time::timeout(Duration::from_secs(5), look).await {
+        Ok(Ok((true, _))) => return Err("the whole disk cannot be the project folder; choose a folder in it".into()),
+        Ok(Ok((_, true))) => return Err("this folder is too broad for the project folder; choose a folder in it".into()),
+        Ok(Ok(_)) => {}
+        _ => return Err(no_answer()),
     }
     Ok(Some(s.to_string()))
 }
@@ -1325,7 +1336,7 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         prompt: String::new(),
         agent_profile_id: agent_profile(p)?,
         target: None,
-        cwd: project_dir_from(p.get("projectDir").unwrap_or(&Value::Null)).map_err(bad_field)?,
+        cwd: project_dir_from(&gw, p.get("projectDir").unwrap_or(&Value::Null)).await.map_err(bad_field)?,
         delivery: Delivery::None,
         active_hours: None,
         allow_silent: true,
@@ -1343,11 +1354,15 @@ async fn add(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         a.active_hours = active_hours_from_json(h).map_err(bad_field)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
-    check_known(ctx, &a, None).await?;
     let session_target = text_param(p, "sessionTarget")?.filter(|s| !s.is_empty()).unwrap_or("isolated");
     a.delivery = resolve_delivery(ctx, session_target, text_param(p, "sessionKey")?, p.get("delivery")).await?;
     let _writing = WRITES.lock().await;
+    // from the check of the model to the save: a provider deleted now is gone before the check, or its delete names this
+    // automation (S2-252)
+    let config = ctx.config_lock.lock().await;
+    check_known(ctx, &a, None).await?;
     let saved = gw.save_automation(a).await?;
+    drop(config);
     if let Err(e) = save_meta(ctx, &saved.id, &meta).await {
         // half a job (no side record) would lose its description and "delete after run": take it back
         let _ = gw.delete_automation(&saved.id).await;
@@ -1361,6 +1376,10 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let gw = gateway(ctx)?;
     let id = id_param(p)?;
     let patch = p.get("patch").filter(|v| v.is_object()).ok_or_else(|| RpcError::invalid("patch required"))?;
+    let project_dir = match patch.get("projectDir") {
+        Some(v) => Some(project_dir_from(&gw, v).await),
+        None => None,
+    };
     let _writing = WRITES.lock().await;
     let mut a = gw.get_automation(&id).filter(is_scheduled).ok_or_else(|| not_found(&id))?;
     let before = a.clone();
@@ -1426,8 +1445,8 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         a.active_hours = active_hours_from_json(h).map_err(bad_field)?;
         meta.active_hours_timezone = h.get("timezone").and_then(|t| t.as_str()).map(str::to_string);
     }
-    if let Some(v) = patch.get("projectDir") {
-        a.cwd = project_dir_from(v).map_err(bad_field)?;
+    if let Some(dir) = project_dir {
+        a.cwd = dir.map_err(bad_field)?;
     }
     if let Some(v) = patch.get("permissions") {
         a.permissions = permissions_from_json(v).map_err(bad_field)?;
@@ -1436,7 +1455,6 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         apply_payload(pl, &mut a, &mut meta, true)?;
         // `model: null` clears the model (handled above through opt_str); nothing else to do
     }
-    check_known(ctx, &a, Some(&before)).await?;
     // before it is merged: the merge drops what it cannot read
     check_delivery(patch.get("delivery"))?;
     if patch.get("sessionTarget").is_some() || patch.get("delivery").is_some() || patch.get("sessionKey").is_some() {
@@ -1448,7 +1466,11 @@ async fn update(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         a.delivery = resolve_delivery(ctx, &target, key.as_deref(), Some(&delivery_in)).await?;
     }
     meta.updated_at_ms = now_ms().max(meta.updated_at_ms + 1);
+    // as in `add`
+    let config = ctx.config_lock.lock().await;
+    check_known(ctx, &a, Some(&before)).await?;
     let saved = gw.save_automation(a).await?;
+    drop(config);
     save_meta(ctx, &saved.id, &meta).await?;
     changed(ctx);
     one(ctx, &gw, &saved.id).await
@@ -1572,11 +1594,8 @@ async fn run(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         let hours = a.active_hours.as_deref().and_then(|h| active_hours_to_json(h, None));
         return Ok(json!({ "ok": true, "ran": false, "reason": "outside-active-hours", "activeHours": hours }));
     }
-    // Checked when it was saved, but it may be gone since: whose role the chat of this run would have could not be told.
-    if let Some(dir) = a.cwd.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
-        if !tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()) {
-            return Err(RpcError::invalid(format!("the project folder '{}' does not exist", truncate_chars(dir, 200))).with_detail_code("folder_not_found"));
-        }
+    if let Some((code, text)) = gw.folder_refusal(&a).await.and_then(|e| Gateway::run_refusal(&e, false)) {
+        return Err(RpcError::invalid(text).with_detail_code(code));
     }
     match gw.start_automation_now(&id) {
         Ok(()) => Ok(json!({ "ok": true, "enqueued": true, "runId": new_id() })),

@@ -892,6 +892,7 @@ async fn revoking_a_phone_closes_its_live_session_and_refuses_its_calls() {
     let (mut again, _) = Phone::open(&h, Principal::device(id.clone(), "Lost phone", grant(Scope::Chat, false))).await;
     let r = again.request_raw("health", json!({})).await;
     assert_eq!((error_code(&r), detail_code(&r)), ("REMOTE_METHOD_DENIED".to_string(), "device_revoked".to_string()), "{r}");
+    assert_eq!(r["error"]["message"], "this device was removed on the computer");
     assert_eq!(again.closed_with().await.map(|c| c.0), Some(1008));
 }
 

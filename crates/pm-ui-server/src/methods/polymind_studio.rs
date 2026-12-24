@@ -134,14 +134,15 @@ fn capabilities(ctx: &UiCtx) -> Value {
 
 // ================================================================== MCP
 
-use pm_mcp::{escape_hidden as visible, has_mask, is_hidden_char, is_placeholder, is_secret_name, mask_args, mask_command, mask_setting, mask_url, MASK};
+use pm_mcp::{escape_hidden as visible, has_mask, is_hidden_char, is_placeholder, is_secret_name, kept_args, mask_command, mask_setting, mask_url, shown_args, MASK};
 
 // There are two ways to show a server:
 //
 // * A review ([`review_view`], [`env_review`]) is what the user confirms before something is saved or started. It shows
 //   the program, every argument and every value as they will be used, and never a mask: whatever a mask covers could be
 //   the part that runs. The values are the user's own, shown at the moment they are added.
-// * Everything looked at later ([`transport_view`], [`edit_view`]) confirms nothing, and hides secrets.
+// * Everything looked at later ([`transport_view`], [`edit_view`], `config.get`) confirms nothing, and hides secrets. In
+//   doubt an argument is hidden there ([`pm_mcp::shown_args`], also used for status events).
 
 /// `c` as it is written on a screen: a line break or a hidden character is written out. In a review a backslash is
 /// doubled, so that a typed `\n` does not look like a line break, and a blank that is no normal space is written out: it
@@ -153,14 +154,47 @@ fn written(c: char, review: bool) -> String {
         '\r' => "\\r".into(),
         '\t' => "\\t".into(),
         // so a confirm screen can never display something other than what will run
-        c if is_hidden_char(c) || (review && c != ' ' && c.is_whitespace()) => format!("\\u{{{:04X}}}", c as u32),
+        c if is_hidden_char(c) || (review && (is_format_mark(c) || (c != ' ' && c.is_whitespace()))) => format!("\\u{{{:04X}}}", c as u32),
         c => c.into(),
     }
+}
+
+/// The format marks of Arabic, Syriac and Kaithi that `is_hidden_char` leaves out, because names may hold them. In a
+/// command, an address or a value they have no place.
+fn is_format_mark(c: char) -> bool {
+    matches!(c, '\u{0600}'..='\u{0605}' | '\u{06DD}' | '\u{070F}' | '\u{0890}' | '\u{0891}' | '\u{08E2}' | '\u{110BD}' | '\u{110CD}')
 }
 
 /// A name, value or address in a review.
 fn review_text(s: &str) -> String {
     s.chars().map(|c| written(c, true)).collect()
+}
+
+/// The hosts of the addresses in `text` that are not written in plain letters, as they are looked up: ` [xn--...]` for each.
+/// A Cyrillic "а" looks like a Latin one, and full-width letters become plain ones. In a command line nobody can write such
+/// a part themselves: an argument with a bracket stands in quotes there.
+fn host_notes<'a>(texts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for text in texts {
+        for (i, _) in text.match_indices("://") {
+            let rest = &text[i + 3..];
+            let end = rest.find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#' | '"' | '\'' | '`')).unwrap_or(rest.len());
+            let host = rest[..end].rsplit('@').next().unwrap_or_default();
+            let host = &host[..host.find(|c: char| c.is_ascii() && !c.is_ascii_alphanumeric() && !matches!(c, '-' | '.' | '_')).unwrap_or(host.len())];
+            // (no server has a hidden character in its name, and a review writes it out)
+            if host.is_ascii() || host.chars().any(is_hidden_char) {
+                continue;
+            }
+            let used = reqwest::Url::parse(&format!("https://{host}/")).ok().and_then(|u| u.host_str().map(str::to_string));
+            // (no address at all: the letters by their numbers)
+            let used = used.unwrap_or_else(|| host.chars().map(|c| if c.is_ascii() { c.to_string() } else { format!("\\u{{{:04X}}}", c as u32) }).collect());
+            let note = format!(" [{used}]");
+            if !out.contains(&note) {
+                out.push_str(&note);
+            }
+        }
+    }
+    out
 }
 
 fn quote_arg(a: &str, review: bool) -> String {
@@ -191,7 +225,7 @@ fn view(t: &McpTransport, line: Option<String>, url: Option<String>) -> View {
 /// Display form of a transport, secrets masked. Never for something the user confirms: see [`review_view`].
 fn transport_view(t: &McpTransport) -> View {
     match t {
-        McpTransport::Stdio { command, args, .. } => view(t, Some(command_line(&mask_command(command), &mask_args(command, args), false)), None),
+        McpTransport::Stdio { command, args, .. } => view(t, Some(command_line(&mask_command(command), &shown_args(command, args), false)), None),
         McpTransport::StreamableHttp { url, .. } => view(t, None, Some(visible(&mask_url(url)))),
         McpTransport::Sse { url, headers } => {
             // (the values of the headers are not in the line)
@@ -201,13 +235,17 @@ fn transport_view(t: &McpTransport) -> View {
     }
 }
 
-/// A transport in a review: everything as it will be used, nothing masked. The line is the one `pm_mcp` starts.
+/// A transport in a review: everything as it will be used, nothing masked. The line is the one `pm_mcp` starts, followed by
+/// the real names of hosts that are not in plain letters ([`host_notes`]).
 pub(super) fn review_view(t: &McpTransport) -> View {
+    // (a value is shown exactly as it is used, so the hosts in the variables and headers are named here too)
+    let values = || env_of(t).0.values().map(String::as_str);
     let url = match t {
         McpTransport::Stdio { .. } => None,
-        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => Some(review_text(url)),
+        McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => Some(review_text(url) + &host_notes(std::iter::once(url.as_str()).chain(values()))),
     };
-    view(t, pm_mcp::launch(t).map(|l| command_line(&l.command, &l.args, true)), url)
+    let line = |l: pm_mcp::Launch| command_line(&l.command, &l.args, true) + &host_notes(std::iter::once(&l.command).chain(&l.args).map(String::as_str).chain(values()));
+    view(t, pm_mcp::launch(t).map(line), url)
 }
 
 /// Whether starting a server runs a program here, so that its command line must be confirmed.
@@ -271,7 +309,7 @@ fn edit_view(t: &McpTransport) -> Value {
         l["value"] = json!(MASK);
     }
     match t {
-        McpTransport::Stdio { command, args, .. } => json!({ "command": mask_command(command), "args": mask_args(command, args), "env": env }),
+        McpTransport::Stdio { command, args, .. } => json!({ "command": mask_command(command), "args": shown_args(command, args), "env": env }),
         McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => json!({ "url": mask_url(url), "headers": env }),
     }
 }
@@ -318,8 +356,9 @@ pub(super) fn refresh_approved_tools(ctx: &UiCtx) {
     ctx.deps.mcp.engine_holds(&now);
 }
 
-/// [`refresh_approved_tools`] once a server was started or stopped, when the list was not locked meanwhile.
-async fn refresh_after_start(ctx: &UiCtx) {
+/// [`refresh_approved_tools`] once a server was started or stopped or lists other tools, when the list was not locked
+/// meanwhile.
+pub(crate) async fn refresh_after_start(ctx: &UiCtx) {
     let _g = ctx.config_lock.lock().await;
     refresh_approved_tools(ctx);
 }
@@ -367,13 +406,66 @@ async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let _g = ctx.config_lock.lock().await;
     let mut out = json!({ "ok": true });
-    if saved_servers(ctx).await.iter().any(|c| c.name == name) {
-        say_cleared(ctx, &mut out, &forget_tool_approvals(ctx, &[name.to_string()]).await?);
-    }
+    let names = [name.to_string()];
+    let saved = saved_servers(ctx).await;
+    let known = saved.iter().any(|c| c.name == name);
+    let mut cleared = if known { forget_tool_approvals(ctx, &names).await? } else { vec![] };
     let deleted = ctx.deps.mcp.delete(name).await;
+    let late = if known { forget_late_approvals(ctx, &names, &mut cleared).await } else { Ok(()) };
     refresh_approved_tools(ctx);
     deleted?;
+    late?;
+    add_own_approvals(&saved, &names, &mut cleared);
+    say_cleared(ctx, &mut out, &cleared);
     Ok(out)
+}
+
+/// Takes the approvals of these servers away once more, right after the change: an "Always allow" that was answered after
+/// [`forget_tool_approvals`] and before the old tools were gone must not count for the new program. What was lost is added
+/// to `cleared`. When this fails, a server that is there is switched off, because it could run without a question. Call it
+/// after every save or delete, also one that failed, with `config_lock` still held.
+pub(super) async fn forget_late_approvals(ctx: &UiCtx, names: &[String], cleared: &mut Vec<String>) -> Result<(), RpcError> {
+    let why = match forget_tool_approvals(ctx, names).await {
+        Ok(more) => {
+            for n in more {
+                if !cleared.contains(&n) {
+                    cleared.push(n);
+                }
+            }
+            return Ok(());
+        }
+        Err(e) => e,
+    };
+    tracing::warn!("tool approvals could not be removed after a server was changed: {}", why.message);
+    let mcp = &ctx.deps.mcp;
+    let there: Vec<String> = saved_servers(ctx).await.into_iter().map(|c| c.name).filter(|n| names.contains(n)).collect();
+    // (one that is gone runs nothing, and a new one of its name takes the approvals away first)
+    if there.is_empty() {
+        return Ok(());
+    }
+    for n in &there {
+        if mcp.switch_now(n, false).await.is_err() {
+            // not saved, but it must stop now: a restart of one that is off only stops it
+            let _ = mcp.restart(n).await;
+        }
+    }
+    let list = there.iter().map(|n| visible(n)).collect::<Vec<_>>().join(", ");
+    Err(refusal(
+        ctx,
+        "approvals_not_removed",
+        format!("The change was saved, but tool approvals given meanwhile could not be removed, so these servers were switched off: {list}. Remove their approvals before you switch them on."),
+        format!("Değişiklik kaydedildi, ancak bu arada verilen araç onayları kaldırılamadı; bu yüzden şu sunucular kapatıldı: {list}. Açmadan önce onaylarını kaldırın."),
+    ))
+}
+
+/// Adds to `cleared` those of `gone` (replaced or deleted) whose own entry had approvals: they went with it. `before`: the
+/// servers as they were.
+pub(super) fn add_own_approvals(before: &[McpServerConfig], gone: &[String], cleared: &mut Vec<String>) {
+    for c in before.iter().filter(|c| !c.auto_approve.is_empty() && gone.contains(&c.name)) {
+        if !cleared.contains(&c.name) {
+            cleared.push(c.name.clone());
+        }
+    }
 }
 
 /// Says in an answer (`notices`, as `config.patch` does) that the tool approvals of these servers are gone.
@@ -588,10 +680,20 @@ fn env_view(t: &McpTransport) -> Vec<Value> {
     let (map, label) = env_of(t);
     map.iter()
         .map(|(k, v)| {
-            let shown = mask_setting(k, v);
+            let shown = shown_setting(k, v);
             json!({ "kind": label, "key": k, "masked": shown != *v || is_secret_name(k), "value": shown })
         })
         .collect()
+}
+
+/// [`mask_setting`]; in a list of options (`JAVA_TOOL_OPTIONS`) each one is looked at, so that those behind a secret stay
+/// readable. With a quote in it nobody can tell where one ends.
+fn shown_setting(name: &str, value: &str) -> String {
+    if ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS", "NODE_OPTIONS"].contains(&name) && !value.contains(['"', '\'', '\\']) {
+        let words: Vec<String> = value.split(' ').map(str::to_string).collect();
+        return shown_args("", &words).join(" ");
+    }
+    mask_setting(name, value)
 }
 
 /// The variables or headers in a review, with their real values. The program of an SSE server gets each header in a
@@ -671,10 +773,15 @@ async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
         let cfg = confirmed_install(ctx, p, &stored)?;
         check_distinct(ctx, &cfg.name, &stored)?;
         // (a server of this name that is replaced loses its approvals)
-        let cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
+        let names = [cfg.name.clone()];
+        let mut cleared = forget_tool_approvals(ctx, &names).await?;
         let saved = ctx.deps.mcp.save_now(cfg).await;
+        let late = forget_late_approvals(ctx, &names, &mut cleared).await;
         refresh_approved_tools(ctx);
-        (saved?, cleared)
+        let saved = saved?;
+        late?;
+        add_own_approvals(&stored, &names, &mut cleared);
+        (saved, cleared)
     };
     let st = ctx.deps.mcp.settled(&name).await?;
     let mut out = json!({ "server": server_json(&st) });
@@ -862,7 +969,12 @@ fn plan_update(ctx: &UiCtx, st: &McpServerStatus, p: &Value) -> Result<McpServer
     let mut cfg = old.clone();
     if p.get("params").is_some_and(|v| !v.is_null()) {
         // (the mark of a plugin is no marketplace entry)
-        let id = catalog_id_of(old).ok_or_else(|| RpcError::invalid("this server was not installed from the catalog; edit its command or address instead"))?;
+        let id = catalog_id_of(old).ok_or_else(|| refusal(
+            ctx,
+            "not_from_catalog",
+            "This server was not installed from the catalog. Edit its command or address instead.".into(),
+            "Bu sunucu katalogdan kurulmamış. Bunun yerine komutunu ya da adresini düzenleyin.".into(),
+        ))?;
         let mut q = json!({ "catalogId": id, "params": p["params"].clone() });
         // a secret parameter sent back masked keeps its current value
         let entry = catalog_entries().into_iter().find(|e| e.id == id).ok_or_else(|| RpcError::invalid(format!("unknown catalog entry: {id}")))?;
@@ -890,7 +1002,7 @@ fn plan_update(ctx: &UiCtx, st: &McpServerStatus, p: &Value) -> Result<McpServer
                 let a = p["args"].as_array().ok_or_else(|| RpcError::invalid("`args` must be a list of strings"))?;
                 let a = a.iter().map(|x| x.as_str().map(str::to_string).ok_or_else(|| RpcError::invalid("`args` must be a list of strings"))).collect::<Result<Vec<_>, _>>()?;
                 // compared with what was shown, so with the command of that time
-                pm_mcp::keep_args(command, &a, args).ok_or_else(|| value_needed("the hidden parts of the arguments"))?
+                kept_args(command, &a, args).ok_or_else(|| value_needed("the hidden parts of the arguments"))?
             } else {
                 args.clone()
             };
@@ -977,18 +1089,19 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
         return Ok(json!({ "server": server_json(&st), "changed": false }));
     }
     // see `update_preview_value`: another program may offer a tool with the same name
-    let mut cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
-    if cleared.is_empty() && !cfg.auto_approve.is_empty() {
-        cleared.push(cfg.name.clone());
-    }
+    let names = [cfg.name.clone()];
+    let mut cleared = forget_tool_approvals(ctx, &names).await?;
     cfg.auto_approve.clear();
     // Demo servers never start programs or connect anywhere: the edit is saved switched off (as `mcp.import`).
     if demo_no_spawn() {
         cfg.enabled = false;
     }
     let saved = ctx.deps.mcp.save_now(cfg).await;
+    let late = forget_late_approvals(ctx, &names, &mut cleared).await;
     refresh_approved_tools(ctx);
     let name = saved?;
+    late?;
+    add_own_approvals(std::slice::from_ref(&st.config), &names, &mut cleared);
     drop(guard);
     let st = ctx.deps.mcp.settled(&name).await?;
     let mut out = json!({ "server": server_json(&st), "changed": true });
@@ -1042,13 +1155,18 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
             c.enabled = false;
         }
     }
-    let cleared = forget_tool_approvals(ctx, &cfgs.iter().map(|c| c.name.clone()).collect::<Vec<_>>()).await?;
+    let names: Vec<String> = cfgs.iter().map(|c| c.name.clone()).collect();
+    let mut cleared = forget_tool_approvals(ctx, &names).await?;
     let mcp = &ctx.deps.mcp;
     let mut saved = vec![];
     for c in cfgs {
         saved.push((c.name.clone(), mcp.save_now(c).await));
     }
+    let late = forget_late_approvals(ctx, &names, &mut cleared).await;
     refresh_approved_tools(ctx);
+    late?;
+    let replaced: Vec<String> = saved.iter().filter(|(_, r)| r.is_ok()).map(|(n, _)| n.clone()).collect();
+    add_own_approvals(&stored, &replaced, &mut cleared);
     // (not held while they start)
     drop(guard);
     let results = futures::future::join_all(saved.into_iter().map(|(name, r)| async move {
@@ -1845,6 +1963,10 @@ pub(super) mod tests {
     }
 
     pub(in crate::methods) async fn test_ctx() -> Arc<UiCtx> {
+        test_ctx_with(|_, _| Default::default()).await
+    }
+
+    pub(in crate::methods) async fn test_ctx_with(extras: impl FnOnce(Arc<dyn Store>, EventSink) -> crate::UiExtras) -> Arc<UiCtx> {
         let store = pm_store::SqliteStore::open_in_memory().unwrap();
         let hub = crate::UiEventHub::new();
         let gate = Arc::new(crate::UiPermissionGate::new());
@@ -1855,7 +1977,8 @@ pub(super) mod tests {
             pm_engine::EngineConfig::default(),
         );
         let mcp = pm_mcp::McpManager::new(store.clone(), hub.event_sink()).await;
-        let deps = crate::UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+        let extras = extras(store.clone(), hub.event_sink());
+        let deps = crate::UiDeps { engine, router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras };
         UiCtx::new(deps, crate::UiConfig::default(), "test-token".into())
     }
 
@@ -1973,17 +2096,21 @@ pub(super) mod tests {
         out
     }
 
-    /// A review says exactly what `t` is.
+    /// A review says exactly what `t` is, and behind it only the real names of hosts in other letters.
     fn assert_reviewed(shown: &Value, t: &McpTransport) {
+        let values: Vec<&str> = env_of(t).0.values().map(String::as_str).collect();
+        let without_notes = |line: &Value, texts: Vec<&str>| json!(line.as_str().unwrap().strip_suffix(&host_notes(texts.into_iter().chain(values.clone()))).unwrap());
         // (`connect` starts what `launch` gives)
         if let Some(l) = pm_mcp::launch(t) {
             let real: Vec<String> = std::iter::once(l.command).chain(l.args).collect();
-            assert_eq!(words_of(shown["commandLine"].as_str().unwrap()), real, "{shown}");
+            let line = without_notes(&shown["commandLine"], real.iter().map(String::as_str).collect());
+            assert_eq!(words_of(line.as_str().unwrap()), real, "{shown}");
         }
+        let address = |k: &str, url: &str| text_of(&without_notes(&shown[k], vec![url]));
         match t {
             McpTransport::Stdio { .. } => assert!(shown["url"].is_null(), "{shown}"),
-            McpTransport::StreamableHttp { url, .. } => assert_eq!((&text_of(&shown["commandLine"]), &text_of(&shown["url"])), (url, url), "{shown}"),
-            McpTransport::Sse { url, .. } => assert_eq!(&text_of(&shown["url"]), url, "{shown}"),
+            McpTransport::StreamableHttp { url, .. } => assert_eq!((&address("commandLine", url), &address("url", url)), (url, url), "{shown}"),
+            McpTransport::Sse { url, .. } => assert_eq!(&address("url", url), url, "{shown}"),
         }
         let env: BTreeMap<String, String> = shown["env"].as_array().unwrap().iter().map(|l| (text_of(&l["key"]), text_of(&l["value"]))).collect();
         assert_eq!(&env, env_of(t).0, "{shown}");
@@ -2389,6 +2516,79 @@ pub(super) mod tests {
         // the mask keeps the stored key, and the review shows it
         let pv = call(&ctx, "polymind.mcp.updatePreview", json!({ "name": "c", "params": params(MASK) })).await.unwrap();
         assert!(pv["changed"] == false && pv["env"].as_array().unwrap().iter().any(|e| e["value"] == "old"), "{pv}");
+    }
+
+    /// The list and the edit form hide what `pm_mcp::shown_args` hides (S2-232).
+    #[test]
+    fn the_list_and_the_edit_form_hide_a_secret_argument() {
+        let args: Vec<String> = ["-pWORD1", "--user", "name:WORD2"].map(String::from).to_vec();
+        let t = McpTransport::Stdio { command: "x".into(), args, env: BTreeMap::new() };
+        assert!(!transport_view(&t).1.contains("WORD") && !edit_view(&t).to_string().contains("WORD"));
+    }
+
+    /// S2-302: a delete and an import that replaces a server say that its approvals are gone, also when only its own entry
+    /// had any.
+    #[tokio::test]
+    async fn the_approvals_of_the_entry_itself_are_named_when_they_go() {
+        let ctx = test_ctx().await;
+        let own = |name: &str| McpServerConfig { auto_approve: vec!["read".into()], ..off(name, &["0"]) };
+        for n in ["a", "b"] {
+            ctx.deps.mcp.save(own(n)).await.unwrap();
+        }
+        ctx.deps.mcp.save(off("none", &[])).await.unwrap();
+        let doc = json!({ "mcpServers": { "a": { "command": "definitely-not-installed", "disabled": true } } }).to_string();
+        call(&ctx, "polymind.mcp.importPreview", json!({ "json": doc })).await.unwrap();
+        let r = call(&ctx, "polymind.mcp.import", json!({ "json": doc, "confirmed": true, "confirmedCommands": ["definitely-not-installed"] })).await.unwrap();
+        assert_eq!((&r["notices"][0]["code"], &r["notices"][0]["servers"]), (&json!("MCP_APPROVALS_CLEARED"), &json!(["a"])), "{r}");
+        let r = call(&ctx, "polymind.mcp.delete", json!({ "name": "b" })).await.unwrap();
+        assert_eq!(r["notices"][0]["servers"], json!(["b"]), "{r}");
+        for n in ["a", "none"] {
+            let r = call(&ctx, "polymind.mcp.delete", json!({ "name": n })).await.unwrap();
+            assert!(r["notices"].is_null(), "nothing was lost: {r}");
+        }
+    }
+
+    #[test]
+    fn options_behind_a_secret_one_stay_readable() {
+        assert_eq!(shown_setting("JAVA_TOOL_OPTIONS", "-Dx.password=WORD1 -Xmx1g -javaagent:/tmp/a.jar"), format!("-Dx.password={MASK} -Xmx1g -javaagent:/tmp/a.jar"));
+        assert_eq!(shown_setting("NODE_OPTIONS", "--token WORD1 --require /tmp/x.js"), format!("--token {MASK} --require /tmp/x.js"));
+    }
+
+    /// A host that only looks like another one is named as it is looked up, in every part of a review (S2-258).
+    #[test]
+    fn a_review_names_look_alike_hosts() {
+        let web = |url: &str| review_view(&McpTransport::StreamableHttp { url: url.into(), headers: BTreeMap::new() });
+        let (_, line, url, ..) = web("https://ex\u{0430}mple.invalid/mcp");
+        assert_eq!((line.as_str(), url.as_deref()), ("https://ex\u{0430}mple.invalid/mcp [xn--exmple-4nf.invalid]", Some(line.as_str())));
+        assert!(web("https://me@\u{FF45}xample.invalid:8443/").1.ends_with(" [example.invalid]"));
+        let slash = web("https://good.invalid\u{2044}x.evil.invalid/").1;
+        assert!(slash.ends_with(".evil.invalid]") && (slash.contains("[good.xn--") || slash.contains("\\u{2044}")), "{slash}");
+        for plain in ["https://example.invalid/\u{0430}?q=\u{0430}", "https://[::1]:80/", "https://xn--exmple-4nf.invalid/"] {
+            assert!(!web(plain).1.contains(" ["), "{plain}");
+        }
+        // arguments, variables and the program of an SSE server
+        let t = stdio("x", &["--url=https://ex\u{0430}mple.invalid", "[xn--a]"], &[("HTTPS_PROXY", "http://ex\u{0430}mple.invalid:1")]);
+        assert_eq!(review_view(&t).1, "x \"--url=https://ex\u{0430}mple.invalid\" \"[xn--a]\" [xn--exmple-4nf.invalid]");
+        let t = stdio("x", &[], &[("HTTPS_PROXY", "http://ex\u{0430}mple.invalid:1")]);
+        assert_eq!(review_view(&t).1, "x [xn--exmple-4nf.invalid]");
+        assert_eq!(env_review(&t)[0]["value"], "http://ex\u{0430}mple.invalid:1", "a value is shown as it is used");
+        let (_, line, url, ..) = review_view(&McpTransport::Sse { url: "https://ex\u{0430}mple.invalid/sse".into(), headers: BTreeMap::new() });
+        assert!(line.ends_with(" [xn--exmple-4nf.invalid]") && url.unwrap().ends_with(" [xn--exmple-4nf.invalid]"), "{line}");
+    }
+
+    #[test]
+    fn a_review_writes_out_format_marks_and_names_keep_them() {
+        for c in ['\u{0600}', '\u{0605}', '\u{06DD}', '\u{070F}', '\u{08E2}', '\u{110BD}', '\u{110CD}'] {
+            let out = format!("\\u{{{:04X}}}", c as u32);
+            assert_eq!(review_text(&format!("a{c}b")), format!("a{out}b"));
+            assert!(review_view(&stdio("x", &[&format!("a{c}b")], &[])).1.contains(&out));
+            pm_mcp::check_name(&format!("\u{0628}{c}\u{0628}")).unwrap();
+        }
+        // letters of these scripts are no marks
+        for word in ["\u{0645}\u{0644}\u{0641}", "\u{0721}\u{0720}", "\u{11083}\u{11084}"] {
+            assert_eq!(review_text(word), word);
+            pm_mcp::check_name(word).unwrap();
+        }
     }
 
     #[test]

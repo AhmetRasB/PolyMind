@@ -195,8 +195,10 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if p_bool(p, "excludeSubagents").unwrap_or(false) {
         sessions.retain(|s| s.kind != SessionKind::SubAgent);
     }
+    let tr = crate::translate::prefers_turkish(ctx);
     if let Some(q) = p_str(p, "search") {
-        sessions.retain(|s| loose_contains(&s.title, q));
+        // the name as stored, or as this window shows it
+        sessions.retain(|s| loose_contains(&s.title, q) || loose_contains(&ctx.shown_title(s, tr), q));
     }
     if let Some(pin) = p_bool(p, "pinned") {
         sessions.retain(|s| s.pinned == pin);
@@ -205,7 +207,7 @@ pub(crate) async fn list(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         sessions.retain(|s| s.cwd.as_ref().is_some_and(|c| c.display().to_string() == w));
     }
     if let Some(l) = p_str(p, "label") {
-        sessions.retain(|s| s.title == l);
+        sessions.retain(|s| s.title == l || ctx.shown_title(s, tr) == l);
     }
     if let Some(g) = p_str(p, "group") {
         let mut keep = Vec::new();
@@ -306,7 +308,7 @@ pub(crate) async fn describe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                     .filter(|k| k.kind == SessionKind::SubAgent)
                     .map(|k| {
                         let st = ctx.session_status_of(&k.id).0.unwrap_or("done");
-                        json!({ "id": ctx.key_of(k, &agents), "label": k.title, "status": st })
+                        json!({ "id": ctx.key_of(k, &agents), "label": ctx.shown_title(k, crate::translate::prefers_turkish(ctx)), "status": st })
                     })
                     .collect();
                 out["nativeSubagents"] = json!({ "coverage": "live", "children": children, "truncated": false });
@@ -771,10 +773,7 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let meta = store.get_session(&meta.id).await?.ok_or_else(|| crate::ctx::session_not_found(key))?;
     let agents = ctx.load_agents().await;
     let row = row_with_category(ctx, &meta, &agents, parent_key_of(ctx, &meta, &agents).await).await;
-    ctx.emit_event(
-        "sessions.changed",
-        json!({ "sessionKey": row["key"], "sessionId": row["sessionId"], "agentId": row["agentId"], "reason": "patch", "session": row, "ts": now() }),
-    );
+    ctx.emit_session_row(&meta, &row, "patch");
     Ok(json!({
         "ok": true,
         "path": "polymind.db",
@@ -822,7 +821,7 @@ pub(crate) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let kid_keys: Vec<(String, String)> = kids.iter().map(|k| (ctx.key_of(k, &agents), ctx.agent_id_of(k, &agents))).collect();
     // The chats deleted with this one, named, so the UI can say which forks and sub-chats went too. Nothing is kept
     // as an archived copy: `archived` stays empty and the UI must not promise one.
-    let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": k.title, "parentSessionId": k.parent_id })).collect();
+    let removed: Vec<Value> = kids.iter().zip(&kid_keys).map(|(k, (key, _))| json!({ "key": key, "title": ctx.shown_title(k, crate::translate::prefers_turkish(ctx)), "parentSessionId": k.parent_id })).collect();
     ctx.deps.store.delete_session(&meta.id).await?;
     for s in std::iter::once(&meta).chain(kids.iter()) {
         for kv in [format!("{KV_CAT}{}", s.id), format!("{}{}", crate::ctx::KV_UNREAD, s.id), format!("{}{}", crate::ctx::KV_EPOCH, s.id), format!("ide/reviewed/{}", s.id)] {
@@ -905,11 +904,7 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     crate::ctx::lk(&ctx.seq).remove(&meta.id);
     let agents = ctx.load_agents().await;
     let row = row_with_category(ctx, &fresh, &agents, parent_key_of(ctx, &fresh, &agents).await).await;
-    let reason = p_str(p, "reason").unwrap_or("reset");
-    ctx.emit_event(
-        "sessions.changed",
-        json!({ "sessionKey": row["key"], "sessionId": row["sessionId"], "agentId": row["agentId"], "reason": reason, "session": row, "ts": now() }),
-    );
+    ctx.emit_session_row(&fresh, &row, p_str(p, "reason").unwrap_or("reset"));
     Ok(json!({
         "ok": true,
         "key": row["key"],
@@ -920,9 +915,10 @@ pub(crate) async fn reset(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let agents = ctx.load_agents().await;
+    let tr = crate::translate::prefers_turkish(ctx);
     let found = |m: &SessionMeta| {
         let key = ctx.key_of(m, &agents);
-        json!({ "ok": true, "key": key, "agentId": ctx.agent_id_of(m, &agents), "displayName": m.title })
+        json!({ "ok": true, "key": key, "agentId": ctx.agent_id_of(m, &agents), "displayName": ctx.shown_title(m, tr) })
     };
     let key = p_str(p, "key").or_else(|| p.get("reference").and_then(|r| p_str(r, "key")));
     if let Some(k) = key {
@@ -944,14 +940,14 @@ pub(crate) async fn resolve(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         match hits.len() {
             1 => return Ok(found(hits[0])),
             n if n > 1 => {
-                let c: Vec<Value> = hits.iter().map(|m| json!({ "key": ctx.key_of(m, &agents), "agentId": ctx.agent_id_of(m, &agents), "displayName": m.title })).collect();
+                let c: Vec<Value> = hits.iter().map(|m| json!({ "key": ctx.key_of(m, &agents), "agentId": ctx.agent_id_of(m, &agents), "displayName": ctx.shown_title(m, tr) })).collect();
                 return Ok(json!({ "ok": false, "candidates": c }));
             }
             _ => {}
         }
     }
     if let Some(label) = p_str(p, "label") {
-        let hits: Vec<&SessionMeta> = all.iter().filter(|m| m.title == label).collect();
+        let hits: Vec<&SessionMeta> = all.iter().filter(|m| m.title == label || ctx.shown_title(m, tr) == label).collect();
         if hits.len() == 1 {
             return Ok(found(hits[0]));
         }

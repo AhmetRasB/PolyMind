@@ -83,6 +83,11 @@ async fn harness() -> Harness {
     store.upsert_project(&Project { id: "pr1".into(), name: "acme".into(), path: dir.path().to_path_buf(), created_at: 1, last_opened_at: None }).await.unwrap();
     let agent = json!({ "id": "ag1", "handle": "zetabot", "name": "Zeta", "target": RouteTarget::Auto { tags: vec![] } });
     store.upsert_agent(&serde_json::from_value(agent).unwrap()).await.unwrap();
+    start(store, dir).await
+}
+
+/// The app starts with this database.
+async fn start(store: Arc<SqliteStore>, dir: tempfile::TempDir) -> Harness {
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
     let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(FakeFactory), Router::builtin_catalog()).await.unwrap();
@@ -504,6 +509,49 @@ async fn a_global_choice_made_while_a_role_is_on_stays() {
     h.server.stop().await;
 }
 
+/// S2-255: the same for a choice made in the settings document, also when the app was started again before the role goes.
+/// Every other switch stays as it was at that moment: neither the rules from before the role nor YOLO come back.
+#[tokio::test]
+async fn a_global_choice_in_the_settings_document_keeps_the_other_switches_after_a_restart() {
+    for (how, patches) in [
+        ("another switch", vec![json!({ "browser": true })]),
+        ("equal to the role again", vec![json!({ "browser": true }), json!({ "browser": false })]),
+    ] {
+        for restart in [false, true] {
+            let what = format!("{how}, restart: {restart}");
+            let mut h = harness().await;
+            let mut c = Client::open(&h).await;
+            c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "editProject": true, "notify": true } })).await;
+            c.global_yolo(true).await;
+            let role = json!({ "name": "Mine", "autoApprove": { "readProject": true, "network": true, "executeSafe": true } });
+            let role = c.request("polymind.roles.save", role).await["role"]["id"].clone();
+            c.request("polymind.roles.assign", json!({ "roleId": role, "kind": "global" })).await;
+            let mut want = h.engine.config().auto_approve;
+            assert!(want.network && want.execute_safe && !want.edit_project && !want.yolo, "{what}: {want:?}");
+            for patch in &patches {
+                let hash = c.request("config.get", json!({})).await["hash"].clone();
+                let raw = json!({ "polymind": { "autoApprove": patch } }).to_string();
+                c.request("config.patch", json!({ "raw": raw, "baseHash": hash })).await;
+                want.browser = patch["browser"] == true;
+                assert_eq!(h.engine.config().auto_approve, want, "{what}: only that switch");
+            }
+            if restart {
+                drop(c);
+                h.server.stop().await;
+                h = start(h.store, h._dir).await;
+                c = Client::open(&h).await;
+                assert_eq!(h.engine.config().auto_approve, want, "{what}: the saved rules");
+            }
+            let r = c.request("polymind.roles.unassign", json!({ "kind": "global" })).await;
+            assert_eq!(h.engine.config().auto_approve, want, "{what}: after the role");
+            assert_eq!(r["yoloStayedOff"], true, "{what}: {r}");
+            let (key, _) = c.chat(json!({ "label": "free" })).await;
+            assert!(c.asks(&key).await, "{what}");
+            h.server.stop().await;
+        }
+    }
+}
+
 /// The same rule for one chat: YOLO is on for every chat, and the role that made this one ask goes away.
 #[tokio::test]
 async fn a_chat_still_asks_after_the_role_that_restricted_it_is_gone() {
@@ -651,6 +699,27 @@ async fn a_chat_opened_by_folder_gets_the_role_of_the_project() {
     c.assign("read-only", "project", "pr1").await;
     let (_, inner) = c.chat(json!({ "cwd": sub })).await;
     assert_eq!(rules(&h, &inner).await, Some(AutoApprove::default()));
+    h.server.stop().await;
+}
+
+/// S2-255: on Windows one folder has many spellings: another case, the other slash, the long form.
+#[cfg(windows)]
+#[tokio::test]
+async fn a_folder_in_another_spelling_has_the_role_of_the_project() {
+    let h = harness().await;
+    let sub = h._dir.path().join("Src");
+    std::fs::create_dir(&sub).unwrap();
+    let mut c = Client::open(&h).await;
+    c.global_yolo(true).await;
+    c.assign("read-only", "project", "pr1").await;
+    let long = std::fs::canonicalize(&sub).unwrap().display().to_string();
+    assert!(long.starts_with(r"\\?\"), "{long}");
+    let plain = sub.display().to_string();
+    for cwd in [plain.to_uppercase(), plain.to_lowercase(), plain.replace('\\', "/"), format!("{plain}\\"), long] {
+        let (key, id) = c.chat(json!({ "cwd": cwd })).await;
+        assert_eq!(rules(&h, &id).await, Some(AutoApprove::default()), "{cwd}");
+        assert!(c.asks(&key).await, "{cwd}");
+    }
     h.server.stop().await;
 }
 

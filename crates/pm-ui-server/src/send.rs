@@ -394,6 +394,21 @@ fn queued_failure_frame(run_id: &str, key: &str, e: &RpcError) -> crate::hub::Ou
     crate::translate::in_both(f, false, |p| p["errorMessage"] = json!(queued_failure_text(e, true).1))
 }
 
+/// A run listed in `ctx.runs` before the engine started it. Dropped without `started` (the engine refused, or the request
+/// went away), it is taken off the list: no end event would do that, and the chat would stay busy.
+struct KnownRun<'a> {
+    ctx: &'a UiCtx,
+    engine_run: String,
+    started: bool,
+}
+impl Drop for KnownRun<'_> {
+    fn drop(&mut self) {
+        if !self.started {
+            lk(&self.ctx.runs).remove(&self.engine_run);
+        }
+    }
+}
+
 /// A `chat.send` that answers a stored message again instead of adding one.
 pub(crate) struct RetryRequest {
     pub run_id: String,
@@ -406,9 +421,20 @@ fn retry_refused(code: &str, tr: bool, en_text: &str, tr_text: &str) -> RpcError
     RpcError::invalid(if tr { tr_text } else { en_text }).with_detail_code(code)
 }
 
+/// Who answers a team task whose team is not known any more, in the language of `tr`. `compare`: a Compare chat has
+/// several models.
+fn team_unknown_text(compare: bool, tr: bool) -> &'static str {
+    match (compare, tr) {
+        (false, false) => "The members of this team were not saved with the task, so only this chat's own model answers it.",
+        (false, true) => "Bu ekibin üyeleri görevle birlikte kaydedilmemiş; bu yüzden yalnızca bu sohbetin kendi modeli yanıt verir.",
+        (true, false) => "The members of this team were not saved with the task, so only the models of this chat answer it.",
+        (true, true) => "Bu ekibin üyeleri görevle birlikte kaydedilmemiş; bu yüzden yalnızca bu sohbetin modelleri yanıt verir.",
+    }
+}
+
 /// Retry in place (S2-29): drop everything after the user message `message_id` and answer it again. The message keeps
 /// its id, text and attachments; nothing is added to the chat. Files in the project are not touched. Returns the run
-/// id the events of the new answer carry.
+/// id the events of the new answer carry (the caller's).
 ///
 /// Nothing is removed unasked: when messages follow, the call is refused with `retry_removes_messages` and their
 /// number, and the caller repeats it with that number once the user agreed. A message that arrived in between changes
@@ -439,17 +465,7 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
     let Some(idx) = msgs.iter().position(|m| m.id == req.message_id && m.role == Role::User) else {
         return Err(retry_refused("retry_message_gone", tr, "This message is no longer in the chat.", "Bu mesaj artık sohbette yok."));
     };
-    // `@model`, a comparison and a command pick who answers when the message is sent; answering the stored message
-    // again would silently ask the chat's own model instead.
-    let text = msgs[idx].text();
-    if session.kind == SessionKind::Compare || text.trim_start().starts_with(['@', '/']) {
-        return Err(retry_refused(
-            "retry_needs_new_message",
-            tr,
-            "A message to chosen models (@) or a command can only be sent again as a new message.",
-            "Seçilen modellere (@) yazılan bir mesaj ya da bir komut ancak yeni bir mesaj olarak yeniden gönderilebilir.",
-        ));
-    }
+    // (the engine asks the chosen models of an `@` message, those of a Compare chat, the council and a team again)
     // A team is asked again as a team. When one of its members is gone nothing is removed, and the user is not asked to
     // agree to it either.
     if let Some(member) = ctx.deps.engine.missing_team_member(sid, &msgs[idx]).await? {
@@ -460,15 +476,24 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
             &format!("Bu ekibe yeniden sorulamıyor: '{member}' adlı üyesi artık yok. Hiçbir şey silinmedi."),
         ));
     }
+    // A team task without a record of its team is answered by the chat itself (S2-300): said before anything is removed,
+    // and again in the run.
+    let team_unknown = ctx.deps.engine.team_is_unknown(sid, &msgs[idx]).await;
+    let compare = session.kind == SessionKind::Compare;
     let removes = (msgs.len() - idx - 1) as u64;
     if removes > 0 && req.removes != Some(removes) {
-        let e = retry_refused(
-            "retry_removes_messages",
-            tr,
-            "Answering this message again removes everything after it in this chat.",
-            "Bu mesajı yeniden yanıtlamak, sohbette ondan sonra gelen her şeyi siler.",
-        );
-        return Err(e.with_details(json!({ "code": "retry_removes_messages", "reason": "retry_removes_messages", "removes": removes })));
+        let mut text = if tr {
+            "Bu mesajı yeniden yanıtlamak, sohbette ondan sonra gelen her şeyi siler."
+        } else {
+            "Answering this message again removes everything after it in this chat."
+        }
+        .to_string();
+        if team_unknown {
+            text = format!("{text} {}", team_unknown_text(compare, tr));
+        }
+        return Err(RpcError::invalid(text).with_details(
+            json!({ "code": "retry_removes_messages", "reason": "retry_removes_messages", "removes": removes, "teamUnknown": team_unknown }),
+        ));
     }
 
     // the role is settled before anything is removed: a refusal here leaves the chat as it was
@@ -490,23 +515,25 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
     ctx.bump_epoch(sid).await;
     ctx.emit_session_changed(session, "rewind").await;
 
-    let engine_run = ctx.deps.engine.regenerate(sid, None).await?;
-    // The engine names this run itself, so its first event may have been seen already; then it keeps that id.
-    // (runs before pending: the order `ensure_run` locks them in)
-    let run_id = {
-        let runs = lk(&ctx.runs);
-        if runs.contains_key(&engine_run) || !ctx.deps.engine.active_runs().iter().any(|(e, _)| *e == engine_run) {
-            engine_run
-        } else {
-            lk(&ctx.pending).entry(sid.clone()).or_default().push_back((engine_run, req.run_id.clone()));
-            req.run_id.clone()
-        }
-    };
-    if run_id != req.run_id {
-        ctx.remember_done(sid, &req.run_id);
+    // The run is known here before the engine starts it: all its events carry the caller's id, and a note about it comes
+    // before them.
+    let engine_run = new_id();
+    let key = ctx.key_for_id(sid).await;
+    let agent = crate::convert::parse_key(&key).agent.unwrap_or_else(|| crate::convert::MAIN_AGENT.to_string());
+    let mut run = crate::translate::RunState::new(req.run_id.clone(), sid.clone(), key, agent, None);
+    let note = team_unknown.then(|| {
+        let f = run.agent("notice", json!({ "phase": "warning", "message": team_unknown_text(compare, tr), "code": "team_unknown" }));
+        crate::translate::in_both(f, tr, |p| p["data"]["message"] = json!(team_unknown_text(compare, !tr)))
+    });
+    lk(&ctx.runs).insert(engine_run.clone(), run);
+    let mut known = KnownRun { ctx, engine_run: engine_run.clone(), started: false };
+    if let Some(f) = note {
+        ctx.emit(f);
     }
-    lk(&ctx.user_idem).insert(req.message_id, run_id.clone());
-    Ok((run_id, SendStatus::Started))
+    ctx.deps.engine.regenerate_as(sid, None, engine_run).await?;
+    known.started = true;
+    lk(&ctx.user_idem).insert(req.message_id, req.run_id.clone());
+    Ok((req.run_id, SendStatus::Started))
 }
 
 /// What [`abort_session`] stopped.

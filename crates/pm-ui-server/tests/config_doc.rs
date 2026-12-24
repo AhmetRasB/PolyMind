@@ -165,10 +165,10 @@ async fn a_tool_server_that_cannot_work_is_refused_before_anything_is_saved() {
     let h = harness().await;
     let mut en = Client::open(&h, "en").await;
     let mut tr = Client::open(&h, "tr").await;
-    let r = en.servers(json!({ "fs": { "command": "x", "enabled": false } })).await;
+    let r = en.servers(json!({ "fs": { "command": "definitely-not-installed", "enabled": false } })).await;
     assert_eq!(r["ok"], true, "{r}");
     // the answer already knows the new server
-    assert_eq!(r["payload"]["config"]["mcp"]["servers"]["fs"]["command"], "x", "{r}");
+    assert_eq!(r["payload"]["config"]["mcp"]["servers"]["fs"]["command"], "definitely-not-installed", "{r}");
     let before = en.request("config.get", json!({})).await["payload"]["hash"].clone();
     let off = |extra: Value| {
         let mut e = json!({ "enabled": false });
@@ -178,12 +178,12 @@ async fn a_tool_server_that_cannot_work_is_refused_before_anything_is_saved() {
     for (name, entry, want) in [
         ("web", off(json!({ "url": "file:///etc/passwd" })), "invalid_config"),
         ("web", off(json!({ "url": "junk" })), "invalid_config"),
-        ("web", off(json!({ "command": "x", "timeoutSecs": -5 })), "invalid_config"),
+        ("web", off(json!({ "command": "definitely-not-installed", "timeoutSecs": -5 })), "invalid_config"),
         ("fs", json!({ "timeoutSecs": -5 }), "invalid_config"),
-        (&"n".repeat(5_000), off(json!({ "command": "x" })), "server_name_too_long"),
-        ("a\u{FFFC}b", off(json!({ "command": "x" })), "server_name_hidden"),
+        (&"n".repeat(5_000), off(json!({ "command": "definitely-not-installed" })), "server_name_too_long"),
+        ("a\u{FFFC}b", off(json!({ "command": "definitely-not-installed" })), "server_name_hidden"),
         (" fs ", off(json!({ "command": "other" })), "server_name_duplicate"),
-        ("web", off(json!({ "command": "x", "env": { "K": "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" } })), "MCP_VALUE_NEEDED"),
+        ("web", off(json!({ "command": "definitely-not-installed", "env": { "K": "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}" } })), "MCP_VALUE_NEEDED"),
     ] {
         // the setting next to it is not saved either
         let doc = json!({ "polymind": { "maxTurns": 7 }, "mcp": { "servers": { name: entry } } });
@@ -194,7 +194,7 @@ async fn a_tool_server_that_cannot_work_is_refused_before_anything_is_saved() {
     }
     assert_eq!(en.request("config.get", json!({})).await["payload"]["hash"], before);
     // two new names that become one
-    let r = en.servers(json!({ "a": off(json!({ "command": "x" })), "a ": off(json!({ "command": "y" })) })).await;
+    let r = en.servers(json!({ "a": off(json!({ "command": "definitely-not-installed" })), "a ": off(json!({ "command": "definitely-not-installed-2" })) })).await;
     assert_eq!(code(&r), "server_name_duplicate");
     h.server.stop().await;
 }
@@ -204,7 +204,7 @@ async fn hidden_values_survive_a_rename_and_are_never_mixed_up() {
     let h = harness().await;
     let mut c = Client::open(&h, "en").await;
     let args = json!(["--api-key", "hush1", "https://a:hush2@h.invalid/", "https://b:hush3@h.invalid/"]);
-    let r = c.servers(json!({ "r1": { "enabled": false, "command": "x", "args": args, "env": { "K": "hush4" } } })).await;
+    let r = c.servers(json!({ "r1": { "enabled": false, "command": "definitely-not-installed", "args": args, "env": { "K": "hush4" } } })).await;
     assert!(r["ok"] == true && !r.to_string().contains("hush"), "{r}");
     let shown = c.request("config.get", json!({})).await["payload"].clone();
     assert!(!shown.to_string().contains("hush"), "{shown}");
@@ -444,8 +444,9 @@ async fn a_document_refused_for_its_approvals_saves_nothing() {
         "ui": { "prefs": { "theme": "x" } },
         "mcp": { "servers": { "f1": { "args": ["other"] }, "f2": { "autoApprove": ["a"], "timeoutSecs": 9 }, "f3": null, "f4": program } },
     });
-    // (not the note of where the folder of a chat is, which any look at the chats may write)
-    let saved = async || h.store.kv_list("").await.unwrap().into_iter().filter(|(k, _)| !k.starts_with("access/home/")).collect::<Vec<_>>();
+    // (not the note of where the folder of a chat is, which any look at the chats may write, nor what the router learns on
+    // its own about the models)
+    let saved = async || h.store.kv_list("").await.unwrap().into_iter().filter(|(k, _)| !k.starts_with("access/home/") && !k.starts_with("router/")).collect::<Vec<_>>();
     let before = (c.request("config.get", json!({})).await["payload"].clone(), json!(h.mcp.list().await), saved().await);
     h.store.keeps_grants.store(true, Ordering::SeqCst);
     let r = c.patch(doc.clone()).await;
@@ -512,7 +513,7 @@ async fn settings_the_kind_of_server_does_not_use_are_named() {
     }
     assert_eq!(json!(h.mcp.list().await[0].config), saved);
     // beside a real change
-    let r = en.servers(json!({ "web": { "timeoutSecs": 9, "command": "x" } })).await;
+    let r = en.servers(json!({ "web": { "timeoutSecs": 9, "command": "definitely-not-installed" } })).await;
     assert!(r["payload"]["noop"].is_null() && r["payload"]["notices"][0]["code"] == "MCP_SETTINGS_IGNORED", "{r}");
     // with the other kind the command counts; the address left over from before was not written by the user
     let r = en.servers(json!({ "web": { "transport": "stdio", "command": "definitely-not-installed" } })).await;

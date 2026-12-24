@@ -1069,6 +1069,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // (as in `polymind_studio`: held from reading the servers to saving them, so no change of another window is lost)
     let guard = ctx.config_lock.lock().await;
     let servers = mcp_configs(ctx).await;
+    let before = servers.clone();
     let (source, mut left) = tokio::task::spawn_blocking(move || -> Result<(String, Vec<String>), RpcError> {
         let dir = sk::installed_plugin_dirs(&r).into_iter().find(|d| d.file_name().and_then(|n| n.to_str()) == Some(&n2) || sk::read_plugin(d).is_ok_and(|i| i.name == n2));
         let meta = dir.as_ref().and_then(|d| sk::read_install_meta(d)).unwrap_or_default();
@@ -1087,6 +1088,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut still_approved = vec![];
     if p_bool(p, "removeServers") == Some(true) {
         let mut kept = vec![];
+        let asked = left.clone();
         // (when this fails the servers stay, as one that cannot be removed)
         match super::polymind_coding::forget_tool_approvals(ctx, &left).await {
             Ok(names) => cleared = names,
@@ -1106,6 +1108,11 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         }
         left = kept;
+        super::polymind_studio::add_own_approvals(&before, &removed, &mut cleared);
+        // (an answer given meanwhile; it says itself when that fails, and then only a server that stayed is affected)
+        if still_approved.is_empty() {
+            let _ = super::polymind_studio::forget_late_approvals(ctx, &asked, &mut cleared).await;
+        }
         super::polymind_studio::refresh_approved_tools(ctx);
     }
     drop(guard);
@@ -1412,10 +1419,10 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let mut errors = vec![];
     let mut imported = vec![];
     let entries = distinct_entries(entries, &saved);
-    let existing: HashSet<String> = saved.into_iter().map(|s| s.name).collect();
+    let existing: HashSet<String> = saved.iter().map(|s| s.name.clone()).collect();
     let comes = |c: &&McpServerConfig| overwrite || !existing.contains(&c.name);
     let new: Vec<String> = entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(comes).map(|c| c.name.clone()).collect();
-    let cleared = super::polymind_coding::forget_tool_approvals(ctx, &new).await?;
+    let mut cleared = super::polymind_coding::forget_tool_approvals(ctx, &new).await?;
     for (n, c) in entries.into_iter().filter(|(n, _)| names.contains(n)) {
         let mut c = match c {
             Ok(c) => c,
@@ -1442,6 +1449,9 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Err(e) => errors.push(json!({ "name": n, "message": e.to_string() })),
         }
     }
+    let late = super::polymind_studio::forget_late_approvals(ctx, &new, &mut cleared).await;
+    let replaced: Vec<String> = imported.iter().map(|(_, saved)| saved.clone()).collect();
+    super::polymind_studio::add_own_approvals(&saved, &replaced, &mut cleared);
     if !imported.is_empty() {
         let names: Vec<String> = imported.iter().map(|(n, _)| n.clone()).collect();
         let _ = tokio::task::spawn_blocking(move || {
@@ -1457,6 +1467,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         changed(ctx);
     }
     super::polymind_studio::refresh_approved_tools(ctx);
+    late?;
     drop(guard);
     let mcp = &ctx.deps.mcp;
     let settled = futures::future::join_all(imported.into_iter().map(|(n, saved)| async move { (n, mcp.settled(&saved).await) })).await;
@@ -1650,6 +1661,30 @@ mod tests {
         assert_eq!((&r["mcpServersRemoved"], &r["notices"][0]["servers"]), (&json!(["s"]), &json!(["s"])), "{r}");
         assert_eq!(list(), ["mcp__t__a"]);
         assert!(ctx.deps.engine.config().extra_auto_approved.is_empty());
+    }
+
+    /// S2-302: the same is said when only the server's own entry had approvals.
+    #[tokio::test]
+    async fn approvals_of_the_entry_itself_are_named_by_a_plugin_import_and_uninstall() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let home = tempfile::tempdir().unwrap();
+        ctx.deps.engine.set_home_dir(Some(home.path().to_path_buf()));
+        let dir = home.path().join(".polymind/plugins/pack");
+        write(&dir.join(".claude-plugin/plugin.json"), &json!({ "name": "pack" }).to_string());
+        write(&dir.join(".mcp.json"), &json!({ "mcpServers": { "s": { "command": "definitely-not-installed", "disabled": true } } }).to_string());
+        let approved = || async {
+            let old = mcp_configs(&ctx).await.into_iter().find(|c| c.name == "s");
+            let transport = McpTransport::Stdio { command: "definitely-not-installed".into(), args: vec![], env: Default::default() };
+            let c = old.unwrap_or(McpServerConfig { name: "s".into(), transport, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: None });
+            ctx.deps.mcp.save(McpServerConfig { auto_approve: vec!["a".into()], ..c }).await.unwrap();
+        };
+        approved().await;
+        mcp_preview(&ctx, &json!({ "plugin": "pack" })).await.unwrap();
+        let r = mcp_import(&ctx, &json!({ "plugin": "pack", "names": ["s"], "confirmed": true, "confirmedCommands": ["definitely-not-installed"], "overwrite": true })).await.unwrap();
+        assert_eq!((&r["servers"][0]["name"], &r["notices"][0]["servers"]), (&json!("s"), &json!(["s"])), "{r}");
+        approved().await;
+        let r = uninstall(&ctx, &json!({ "name": "pack", "removeServers": true })).await.unwrap();
+        assert_eq!((&r["mcpServersRemoved"], &r["notices"][0]["servers"]), (&json!(["s"]), &json!(["s"])), "{r}");
     }
 
     #[test]

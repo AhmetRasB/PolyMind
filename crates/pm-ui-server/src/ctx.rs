@@ -220,10 +220,34 @@ pub(crate) fn main_title(turkish: bool) -> &'static str {
     if turkish { "Ana oturum" } else { MAIN_TITLE }
 }
 
-/// The engine names a chat without a title "New chat" (stored in English); it is shown in the window's language until
-/// the chat gets a real title. `None` for any other title.
+/// What a chat without a name is called, in English and Turkish.
+const UNNAMED: [&str; 2] = ["New chat", "Yeni sohbet"];
+/// What a fork and a `/newtask` add to the name of the chat they come from: "(fork 2)", "(devamı)".
+const COPY_MARKS: [[&str; 2]; 2] = [["fork", "çatal"], ["continued", "devamı"]];
+
+/// The name the program gave a chat nobody has named ("New chat", "New chat (fork 2)", "Yeni sohbet (devamı)"), in the
+/// language of the window: it is stored in the language of the window that made the chat. `None` for a title that is
+/// not such a name, or reads the same in that language. What counts as one is decided as in pm-engine `title.rs`:
+/// "Yeni sohbet" without a mark behind it is a name somebody typed.
 pub(crate) fn seeded_title(title: &str, turkish: bool) -> Option<String> {
-    (title == "New chat" && turkish).then(|| "Yeni sohbet".to_string())
+    let lang = usize::from(turkish);
+    let mut base = title;
+    let mut marks = Vec::new();
+    while let Some((of, mark)) = base.strip_suffix(')').and_then(|t| t.rsplit_once(" (")) {
+        let (word, number) = match mark.split_once(' ') {
+            Some((w, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (w, Some(n)),
+            Some(_) => return None,
+            None => (mark, None),
+        };
+        let names = COPY_MARKS.iter().find(|m| m.contains(&word))?;
+        marks.push(number.map_or_else(|| format!(" ({})", names[lang]), |n| format!(" ({} {n})", names[lang])));
+        base = of;
+    }
+    if base != UNNAMED[0] && (base != UNNAMED[1] || marks.is_empty()) {
+        return None;
+    }
+    let shown = std::iter::once(UNNAMED[lang]).chain(marks.iter().rev().map(String::as_str)).collect::<String>();
+    (shown != title).then_some(shown)
 }
 
 /// "session not found" with a stable `details.code` and the key cut to 80 characters (a huge key is not echoed back).
@@ -276,6 +300,16 @@ impl UiCtx {
             async move {
                 match weak.upgrade() {
                     Some(ctx) => crate::methods::feat_access::roles::before_child_run(&ctx, &id).await,
+                    None => Err(PmError::Other("the app is closing".into())),
+                }
+            }
+        });
+        let weak = Arc::downgrade(&ctx);
+        ctx.deps.engine.set_before_continued_run(move |id| {
+            let weak = weak.clone();
+            async move {
+                match weak.upgrade() {
+                    Some(ctx) => crate::methods::feat_access::roles::before_run(&ctx, &id).await.map_err(|e| PmError::Other(e.message)),
                     None => Err(PmError::Other("the app is closing".into())),
                 }
             }
@@ -564,6 +598,16 @@ impl UiCtx {
         self.deps.engine.config().auto_approve
     }
 
+    /// The title of a chat for a reader of Turkish or English: a name the program gave ("Main", "New chat (fork 2)")
+    /// follows the language, a name the user gave stays as typed.
+    pub(crate) fn shown_title(&self, meta: &SessionMeta, turkish: bool) -> String {
+        if meta.title == MAIN_TITLE && self.is_main(&meta.id) {
+            main_title(turkish).to_string()
+        } else {
+            seeded_title(&meta.title, turkish).unwrap_or_else(|| meta.title.clone())
+        }
+    }
+
     /// Full session row (`SessionRowSchema`, additionalProperties:true).
     pub fn row(&self, meta: &SessionMeta, agents: &[AgentProfile], parent_key: Option<String>) -> Value {
         let agent = self.agent_id_of(meta, agents);
@@ -573,13 +617,7 @@ impl UiCtx {
         let active = self.active_runs_of(&meta.id);
         let (status, last_run, last_err) = self.session_status_of(&meta.id);
         let aa = self.global_auto_approve();
-        // the seeded "Main" title follows the window's language; a title the user gave it stays as typed
-        let tr = crate::translate::prefers_turkish(self);
-        let title = if is_main && meta.title == MAIN_TITLE {
-            main_title(tr).to_string()
-        } else {
-            seeded_title(&meta.title, tr).unwrap_or_else(|| meta.title.clone())
-        };
+        let title = self.shown_title(meta, crate::translate::prefers_turkish(self));
         let mut r = json!({
             "key": key,
             "kind": "direct",
@@ -589,7 +627,7 @@ impl UiCtx {
             "displayName": title,
             "derivedTitle": title,
             // the seeded "New chat" is no label the user gave: the UI shows `displayName` (in its language) instead
-            "label": if is_main || meta.title == "New chat" { Value::Null } else { json!(meta.title) },
+            "label": if is_main || meta.title == UNNAMED[0] { Value::Null } else { json!(title) },
             "updatedAt": meta.updated_at,
             "createdAt": meta.created_at,
             "hasActiveRun": !active.is_empty(),
@@ -603,6 +641,9 @@ impl UiCtx {
             "unread": self.is_unread(&meta.id),
             "totalTokens": meta.total_tokens,
             "permissionMode": permission_mode(meta, &aa),
+            // The chat has no rules of its own and follows the global ones ("Agent default" in the picker). Always there:
+            // a window merges rows, and a missing field would leave the old value.
+            "permissionModeInherited": meta.auto_approve.is_none() && meta.mode != AgentMode::Plan,
             "titlePending": false,
             "polymindKind": serde_json::to_value(meta.kind).unwrap_or(Value::Null),
         });
@@ -680,6 +721,14 @@ impl UiCtx {
     /// `sessions.changed` for a session whose row exists.
     pub async fn emit_session_changed(&self, meta: &SessionMeta, reason: &str) {
         let row = self.row_for(meta).await;
+        self.emit_session_row(meta, &row, reason);
+    }
+
+    /// `sessions.changed` with the row of `meta` (made in this task, so in the language [`prefers_turkish`] gives here).
+    /// Windows in the other language get the name the program gave the chat in theirs (S2-77, S2-260).
+    ///
+    /// [`prefers_turkish`]: crate::translate::prefers_turkish
+    pub(crate) fn emit_session_row(&self, meta: &SessionMeta, row: &Value, reason: &str) {
         let frame = OutFrame::new(
             "sessions.changed",
             json!({
@@ -691,23 +740,16 @@ impl UiCtx {
                 "ts": now(),
             }),
         );
-        // a seeded title ("Main", "New chat") in the other language for windows that run in it (S2-77)
         let tr = crate::translate::prefers_turkish(self);
-        let other_title = if self.is_main(&meta.id) && meta.title == MAIN_TITLE {
-            Some(main_title(!tr).to_string())
-        } else if seeded_title(&meta.title, tr).is_some() || seeded_title(&meta.title, !tr).is_some() {
-            Some(seeded_title(&meta.title, !tr).unwrap_or_else(|| meta.title.clone()))
-        } else {
-            None
-        };
-        let frame = match other_title {
-            Some(t) => crate::translate::in_both(frame, tr, |p| {
-                p["session"]["displayName"] = json!(t);
-                p["session"]["derivedTitle"] = json!(t);
-            }),
-            None => frame,
-        };
-        self.emit(frame);
+        let other = self.shown_title(meta, !tr);
+        self.emit(crate::translate::in_both(frame, tr, |p| {
+            let s = &mut p["session"];
+            if !s["label"].is_null() {
+                s["label"] = json!(other);
+            }
+            s["displayName"] = json!(other);
+            s["derivedTitle"] = json!(other);
+        }));
     }
 
     pub fn is_default_gateway(&self) -> bool {
@@ -753,5 +795,24 @@ mod tests {
         assert_eq!(seeded_title("New chat", true).as_deref(), Some("Yeni sohbet"));
         assert_eq!(seeded_title("New chat", false), None);
         assert_eq!(seeded_title("My plan", true), None);
+    }
+
+    #[test]
+    fn the_name_of_an_unnamed_copy_follows_the_language() {
+        for (en, tr) in [
+            ("New chat (fork)", "Yeni sohbet (çatal)"),
+            ("New chat (fork 2)", "Yeni sohbet (çatal 2)"),
+            ("New chat (continued)", "Yeni sohbet (devamı)"),
+            ("New chat (fork 12) (continued)", "Yeni sohbet (çatal 12) (devamı)"),
+        ] {
+            assert_eq!((seeded_title(en, true).as_deref(), seeded_title(en, false)), (Some(tr), None), "{en}");
+            assert_eq!((seeded_title(tr, false).as_deref(), seeded_title(tr, true)), (Some(en), None), "{tr}");
+        }
+        // half in one language, as the engine alone names the fork of such a chat
+        assert_eq!(seeded_title("Yeni sohbet (fork)", true).as_deref(), Some("Yeni sohbet (çatal)"));
+        // names somebody gave
+        for t in ["", "Yeni sohbet", "Plan (fork)", "Plan (çatal 2)", "New chat (2)", "New chat (forked)", "New chat (fork x)", "New chat (fork )", "New chat fork", "new chat (fork)", "My New chat (fork)", "(fork)", " (fork)", ")"] {
+            assert_eq!((seeded_title(t, true), seeded_title(t, false)), (None, None), "{t:?}");
+        }
     }
 }

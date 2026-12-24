@@ -175,6 +175,11 @@ impl Client {
         self.request("chat.history", json!({ "sessionKey": key })).await
     }
 
+    /// The notices of a run that ended (its frames were read already).
+    fn notices(&self, run: &str) -> Vec<Value> {
+        self.events.iter().filter(|e| e["event"] == "agent" && e["payload"]["runId"] == run && e["payload"]["stream"] == "notice").map(|e| e["payload"]["data"].clone()).collect()
+    }
+
     /// The `session.message` event of the stored message `id`.
     async fn message_event(&mut self, id: &str) -> Value {
         let wanted = |e: &Value| e["event"] == "session.message" && e["payload"]["messageId"] == id;
@@ -280,6 +285,94 @@ async fn a_retry_of_a_team_without_one_of_its_members_removes_nothing() {
     assert_eq!(en.end_of(r["runId"].as_str().unwrap()).await, "final");
     let after = h.store.list_messages(&sid).await.unwrap();
     assert_eq!((after.len(), &after[0].id, after[1].agent.as_deref()), (2, &before[0], Some("team")));
+}
+
+/// S2-300: a team task stored without its members is answered by the chat's own model. Each window is told so in its
+/// language, before anything is removed and again in the run.
+#[tokio::test]
+async fn a_retry_of_a_team_task_without_a_record_says_that_the_chat_answers() {
+    let h = harness().await;
+    let mut en = Client::open(&h, "en").await;
+    let mut tr = Client::open(&h, "tr").await;
+    let key = en.new_chat("Old team").await;
+    let sid = session_titled(&h, "Old team").await.id;
+    let task = Message::user_text("[Team: parallel] do it");
+    for m in [&task, &Message::assistant_text("## Team results")] {
+        h.store.append_message(&sid, m).await.unwrap();
+    }
+    let retry = |run: &str, id: &str, removes: Option<u64>| json!({ "sessionKey": key, "message": "", "idempotencyKey": run, "retryMessageId": id, "retryRemoves": removes });
+    let texts = [
+        "The members of this team were not saved with the task, so only this chat's own model answers it.",
+        "Bu ekibin üyeleri görevle birlikte kaydedilmemiş; bu yüzden yalnızca bu sohbetin kendi modeli yanıt verir.",
+    ];
+    for (c, text) in [(&mut en, texts[0]), (&mut tr, texts[1])] {
+        let e = c.request_raw("chat.send", retry("ask", &task.id, None)).await["error"].clone();
+        assert_eq!((&e["details"]["code"], &e["details"]["teamUnknown"]), (&json!("retry_removes_messages"), &json!(true)), "{e}");
+        assert!(e["message"].as_str().unwrap().ends_with(text), "{e}");
+    }
+    assert_eq!(h.store.list_messages(&sid).await.unwrap().len(), 2, "nothing is removed yet");
+
+    let r = tr.request("chat.send", retry("yes", &task.id, Some(1))).await;
+    assert_eq!((&r["runId"], &r["status"]), (&json!("yes"), &json!("started")), "{r}");
+    for (c, text) in [(&mut en, texts[0]), (&mut tr, texts[1])] {
+        assert_eq!(c.end_of("yes").await, "final");
+        let notes = c.notices("yes");
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!((&notes[0]["code"], &notes[0]["phase"], &notes[0]["message"]), (&json!("team_unknown"), &json!("warning"), &json!(text)));
+    }
+    let after = h.store.list_messages(&sid).await.unwrap();
+    assert_eq!((after.len(), &after[0].id, after[1].text().as_str(), after[1].agent.as_deref()), (2, &task.id, "ok", None));
+    assert_eq!(en.history(&key).await["sessionInfo"]["hasActiveRun"], false);
+
+    // a team that is remembered, and a text that only looks a little like a task, say nothing
+    let key = en.new_chat("Others").await;
+    let sid = session_titled(&h, "Others").await.id;
+    en.send(&key, "/team @ovh/gpt-oss-120b : do it", "team").await;
+    assert_eq!(en.end_of("team").await, "final");
+    let team = h.store.list_messages(&sid).await.unwrap()[0].id.clone();
+    let retry = |run: &str, id: &str, removes: u64| json!({ "sessionKey": key, "message": "", "idempotencyKey": run, "retryMessageId": id, "retryRemoves": removes });
+    en.request("chat.send", retry("again", &team, 1)).await;
+    assert_eq!(en.end_of("again").await, "final");
+    assert!(en.notices("again").is_empty());
+    let plain = Message::user_text("[Team: blue] is ahead");
+    h.store.append_message(&sid, &plain).await.unwrap();
+    en.request("chat.send", retry("plain", &plain.id, 0)).await;
+    assert_eq!(en.end_of("plain").await, "final");
+    assert!(en.notices("plain").is_empty());
+}
+
+/// S2-29: the models of a Compare chat and the council answer a stored message again in its place.
+#[tokio::test]
+async fn a_compare_message_and_a_council_question_are_retried_in_place() {
+    let h = harness().await;
+    let mut c = Client::open(&h, "en").await;
+    for (title, text) in [("Compare", "hello"), ("Council", "/council why")] {
+        let key = c.new_chat(title).await;
+        let mut meta = session_titled(&h, title).await;
+        if title == "Compare" {
+            meta.kind = SessionKind::Compare;
+            meta.compare_models = vec!["ovh/gpt-oss-120b".parse().unwrap(), "ovh/other".parse().unwrap()];
+            h.store.upsert_session(&meta).await.unwrap();
+        }
+        c.send(&key, text, &format!("{title}-1")).await;
+        assert_eq!(c.end_of(&format!("{title}-1")).await, "final", "{title}");
+        let before = h.store.list_messages(&meta.id).await.unwrap();
+        let answers = before.len() - 1;
+        assert_eq!(answers, if title == "Compare" { 2 } else { 1 }, "{title}");
+        let run = format!("{title}-2");
+        let r = c.request("chat.send", json!({ "sessionKey": key, "message": "", "idempotencyKey": run, "retryMessageId": before[0].id, "retryRemoves": answers })).await;
+        assert_eq!(r["runId"], run.as_str(), "{r}");
+        assert_eq!(c.end_of(&run).await, "final", "{title}");
+        let after = h.store.list_messages(&meta.id).await.unwrap();
+        assert_eq!((after.len(), &after[0].id), (before.len(), &before[0].id), "{title}: no copy at the end");
+        assert!(after[1..].iter().all(|m| before.iter().all(|b| b.id != m.id)), "{title}: new answers");
+        let who = |v: &[Message]| {
+            let mut w: Vec<_> = v[1..].iter().map(|m| (m.agent.clone(), m.model.clone())).collect();
+            w.sort_by_key(|x| format!("{x:?}"));
+            w
+        };
+        assert_eq!(who(&after), who(&before), "{title}: the same models");
+    }
 }
 
 /// The note at the end of a cut file is in the language of each window, live and in the history.

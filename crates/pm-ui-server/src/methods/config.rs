@@ -29,9 +29,8 @@ pub const REDACTED: &str = "__OPENCLAW_REDACTED__";
 /// eating the whole context window.
 const GLOBAL_INSTRUCTIONS_MAX: usize = 100_000;
 
-/// How long an answer waits for its MCP servers to be saved. Saving also starts them, which may take longer and goes on
-/// in the background; a save that fails does so at once.
-const SERVER_SAVE_WAIT: Duration = Duration::from_secs(2);
+/// How long an answer waits for the MCP servers it saved to start. A start that takes longer goes on in the background.
+const SERVER_START_WAIT: Duration = Duration::from_secs(2);
 
 /// Interface preferences the UI keeps in the config document under `ui.prefs` (language, theme, layout, ...).
 const KV_UI_PREFS: &str = "polymind/ui-prefs";
@@ -318,7 +317,7 @@ fn redact_server(s: &mut Value) {
     }
     // (the arguments first: how they are shown depends on the command)
     if let Some(args) = args_of(s) {
-        s["args"] = json!(pm_mcp::mask_args(command_of(s), &args));
+        s["args"] = json!(pm_mcp::shown_args(command_of(s), &args));
     }
     for (k, mask) in MASKED_TEXTS {
         if let Some(shown) = s.get(k).and_then(Value::as_str).map(mask) {
@@ -394,7 +393,7 @@ fn restore_server(s: &mut Value, prev: &Value) {
         }
     }
     // (left as they are when it is not certain which saved argument a mask stands for)
-    if let Some(args) = args_of(s).zip(args_of(prev)).and_then(|(new, old)| pm_mcp::keep_args(command_of(prev), &new, &old)) {
+    if let Some(args) = args_of(s).zip(args_of(prev)).and_then(|(new, old)| pm_mcp::kept_args(command_of(prev), &new, &old)) {
         s["args"] = json!(args);
     }
 }
@@ -872,9 +871,9 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         lost.extend(of.cloned());
         keep
     });
-    for name in others {
-        if lost.contains(&name) && !cleared.contains(&name) {
-            cleared.push(name);
+    for name in &others {
+        if lost.contains(name) && !cleared.contains(name) {
+            cleared.push(name.clone());
         }
     }
 
@@ -920,7 +919,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     for (name, enabled) in toggles {
         ctx.deps.mcp.set_enabled(&name, enabled).await?;
     }
-    save_servers(ctx, tr, to_save).await?;
+    save_servers(ctx, tr, to_save, &others, &mut cleared).await?;
     let more = [(kept_off, kept_off_notice as fn(bool, &[String]) -> Value), (cleared, cleared_notice)];
     notices.extend(more.into_iter().filter(|(names, _)| !names.is_empty()).map(|(names, notice)| notice(tr, &names)));
     Ok((paths, notices))
@@ -943,23 +942,30 @@ fn check_new_server_name(tr: bool, name: &str, servers: &Map<String, Value>) -> 
     pm_mcp::check_distinct(name, servers.keys().map(String::as_str)).map_err(bad)
 }
 
-/// Saves (and starts) the servers. Starting goes on in the background; a server that cannot be saved is an error.
-async fn save_servers(ctx: &Arc<UiCtx>, tr: bool, servers: Vec<McpServerConfig>) -> Result<(), RpcError> {
-    let saves = servers.into_iter().map(|c| {
+/// Saves the servers, and takes the approvals of `changed` away once more before anything waits for a start. Starting goes on
+/// in the background; a server that cannot be saved is an error.
+async fn save_servers(ctx: &Arc<UiCtx>, tr: bool, servers: Vec<McpServerConfig>, changed: &[String], cleared: &mut Vec<String>) -> Result<(), RpcError> {
+    let (mut failed, mut starting) = (vec![], vec![]);
+    for c in servers {
+        let name = c.name.trim().to_string();
+        if let Err(e) = ctx.deps.mcp.save_now(c).await {
+            tracing::warn!("saving MCP server failed: {e}");
+            failed.push(brief(&name));
+        }
+        starting.push(name);
+    }
+    let late = super::polymind_studio::forget_late_approvals(ctx, changed, cleared).await;
+    let starts = starting.into_iter().map(|name| {
         let ctx = ctx.clone();
-        let name = brief(&c.name);
         let task = tokio::spawn(async move {
-            let r = ctx.deps.mcp.save(c).await;
-            if let Err(e) = &r {
-                tracing::warn!("saving MCP server failed: {e}");
-            }
+            let _ = ctx.deps.mcp.settled(&name).await;
             ctx.emit_event("config.changed", json!({ "path": "", "changedPaths": ["mcp"], "hash": Value::Null, "ts": now() }));
-            r.is_ok()
         });
-        async move { (name, tokio::time::timeout(SERVER_SAVE_WAIT, task).await) }
+        tokio::time::timeout(SERVER_START_WAIT, task)
     });
-    // still running after the wait: it was saved and is starting
-    let failed: Vec<String> = futures::future::join_all(saves).await.into_iter().filter(|(_, r)| matches!(r, Ok(Ok(false) | Err(_)))).map(|(name, _)| name).collect();
+    // still running after the wait: it is starting
+    futures::future::join_all(starts).await;
+    late?;
     if failed.is_empty() {
         return Ok(());
     }

@@ -836,6 +836,8 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         super::feat_access::roles::note_global_choice(ctx).await?;
     }
     // commit: engine config + persisted settings
+    // (with the approvals of the servers as they are after the loop above, not as they were when `cfg` was read)
+    cfg.extra_auto_approved = ctx.deps.mcp.auto_approved_tool_names();
     ctx.deps.engine.update_config(cfg.clone());
     let mut settings = match ctx.deps.store.kv_get(KV_SETTINGS).await? {
         Some(Value::Object(m)) => m,
@@ -966,7 +968,10 @@ fn parse_raw(p: &Value) -> Result<Value, RpcError> {
 }
 
 async fn commit(ctx: &Arc<UiCtx>, old: &ConfigDoc, new: Value, summary: bool) -> RpcResult {
-    let (changed, notices) = apply(ctx, &old.doc, &new).await?;
+    let applied = apply(ctx, &old.doc, &new).await;
+    // also after a refusal: the approvals of one server may be saved when those of the next one are refused
+    super::polymind_studio::refresh_approved_tools(ctx);
+    let (changed, notices) = applied?;
     let fresh = build_doc(ctx).await;
     if !changed.is_empty() {
         ctx.emit_event("config.changed", json!({ "path": config_path(ctx), "changedPaths": changed, "hash": fresh.hash, "ts": now() }));

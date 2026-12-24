@@ -1084,6 +1084,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // that stay (they may still be switched on). A server of the user's own with the same name is neither.
     let mut removed = vec![];
     let mut cleared = vec![];
+    let mut still_approved = vec![];
     if p_bool(p, "removeServers") == Some(true) {
         let mut kept = vec![];
         // (when this fails the servers stay, as one that cannot be removed)
@@ -1092,6 +1093,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             Err(e) => {
                 tracing::warn!("uninstall: the tool approvals of the plugin's servers could not be removed: {}", e.message);
                 kept = std::mem::take(&mut left);
+                still_approved = kept.clone();
             }
         }
         for n in left {
@@ -1104,6 +1106,7 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             }
         }
         left = kept;
+        super::polymind_studio::refresh_approved_tools(ctx);
     }
     drop(guard);
     if !left.is_empty() {
@@ -1115,6 +1118,16 @@ async fn uninstall(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     changed(ctx);
     let mut out = json!({ "ok": true, "name": name, "mcpServersLeft": left, "mcpServersRemoved": removed });
     super::polymind_studio::say_cleared(ctx, &mut out, &cleared);
+    if !still_approved.is_empty() {
+        // (nothing was cleared then, so there is no other notice)
+        let list = still_approved.join(", ");
+        let message = if crate::translate::prefers_turkish(ctx) {
+            format!("Araç onayları kaldırılamadığı için bu sunucular silinmedi: {list}. Onları araç sunucuları panelinden silebilirsiniz.")
+        } else {
+            format!("These servers were not removed, because their tool approvals could not be removed: {list}. You can delete them in the tool servers panel.")
+        };
+        out["notices"] = json!([{ "code": "approvals_not_removed", "servers": still_approved, "message": message }]);
+    }
     Ok(out)
 }
 
@@ -1435,6 +1448,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         .await;
         changed(ctx);
     }
+    super::polymind_studio::refresh_approved_tools(ctx);
     drop(guard);
     let mcp = &ctx.deps.mcp;
     let settled = futures::future::join_all(imported.into_iter().map(|(n, saved)| async move { (n, mcp.settled(&saved).await) })).await;
@@ -1569,6 +1583,8 @@ mod tests {
         let allow = || {
             let mut cfg = ctx.deps.engine.config();
             cfg.auto_approve.mcp_tool_allowlist = vec!["mcp__s__a".into(), "mcp__t__a".into()];
+            // what the engine was given while the server still had this approval
+            cfg.extra_auto_approved = vec!["mcp__s__a".into()];
             ctx.deps.engine.update_config(cfg);
         };
         let list = || ctx.deps.engine.config().auto_approve.mcp_tool_allowlist;
@@ -1581,10 +1597,12 @@ mod tests {
         let r = mcp_import(&ctx, &import(true)).await.unwrap();
         assert_eq!((&r["servers"][0]["name"], &r["notices"][0]["code"]), (&json!("s"), &json!("MCP_APPROVALS_CLEARED")), "{r}");
         assert_eq!(list(), ["mcp__t__a"]);
+        assert!(ctx.deps.engine.config().extra_auto_approved.is_empty(), "the engine has the new list");
         allow();
         let r = uninstall(&ctx, &json!({ "name": "pack", "removeServers": true })).await.unwrap();
         assert_eq!((&r["mcpServersRemoved"], &r["notices"][0]["servers"]), (&json!(["s"]), &json!(["s"])), "{r}");
         assert_eq!(list(), ["mcp__t__a"]);
+        assert!(ctx.deps.engine.config().extra_auto_approved.is_empty());
     }
 
     #[test]

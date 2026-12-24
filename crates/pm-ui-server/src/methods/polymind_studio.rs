@@ -303,6 +303,19 @@ fn demo_refuses_start() -> Result<(), RpcError> {
 // and `config.set` do: otherwise one of two changes made at the same time is lost, or a deleted server comes back. The
 // lock is not held while a server starts.
 
+/// Gives the engine the tools that are approved in the tool servers right now: it asks for every other one. Every change
+/// of an approval or of the saved servers here ends with this, also one that failed half way. Call with `config_lock`
+/// held.
+pub(super) fn refresh_approved_tools(ctx: &UiCtx) {
+    let engine = &ctx.deps.engine;
+    let now = ctx.deps.mcp.auto_approved_tool_names();
+    let mut cfg = engine.config();
+    if cfg.extra_auto_approved != now {
+        cfg.extra_auto_approved = now;
+        engine.update_config(cfg);
+    }
+}
+
 async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let enabled = p_bool(p, "enabled").ok_or_else(|| RpcError::invalid("`enabled` is required"))?;
@@ -333,7 +346,9 @@ async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     if saved_servers(ctx).await.iter().any(|c| c.name == name) {
         say_cleared(ctx, &mut out, &forget_tool_approvals(ctx, &[name.to_string()]).await?);
     }
-    ctx.deps.mcp.delete(name).await?;
+    let deleted = ctx.deps.mcp.delete(name).await;
+    refresh_approved_tools(ctx);
+    deleted?;
     Ok(out)
 }
 
@@ -347,8 +362,9 @@ pub(super) fn say_cleared(ctx: &UiCtx, out: &mut Value, names: &[String]) {
 async fn mcp_approve_changed(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     let _g = ctx.config_lock.lock().await;
-    let st = ctx.deps.mcp.clone().approve_changed(name).await?;
-    Ok(json!({ "server": server_json(&st) }))
+    let st = ctx.deps.mcp.clone().approve_changed(name).await;
+    refresh_approved_tools(ctx);
+    Ok(json!({ "server": server_json(&st?) }))
 }
 
 /// A tool the server does not list cannot be approved: nobody has seen what it does.
@@ -364,7 +380,9 @@ async fn mcp_set_auto_approve(ctx: &UiCtx, p: &Value) -> RpcResult {
     // a list that is not all names is refused instead of read as a shorter one
     let list = p.get("tools").and_then(Value::as_array).ok_or_else(|| RpcError::invalid("`tools` must be a list of tool names"))?;
     let tools = list.iter().map(|t| t.as_str().map(str::to_string).ok_or_else(|| RpcError::invalid("`tools` must be a list of tool names"))).collect::<Result<Vec<_>, _>>()?;
-    let st = ctx.deps.mcp.clone().set_auto_approve(name, &tools).await.map_err(|e| match e {
+    let set = ctx.deps.mcp.clone().set_auto_approve(name, &tools).await;
+    refresh_approved_tools(ctx);
+    let st = set.map_err(|e| match e {
         PmError::Invalid(m) if m == pm_mcp::UNKNOWN_TOOL => unknown_tool(crate::translate::prefers_turkish(ctx)),
         other => other.into(),
     })?;
@@ -626,7 +644,9 @@ async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
         let cfg = confirmed_install(ctx, p, &saved_servers(ctx).await)?;
         // (a server of this name that is replaced loses its approvals)
         let cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
-        (ctx.deps.mcp.save_now(cfg).await?, cleared)
+        let saved = ctx.deps.mcp.save_now(cfg).await;
+        refresh_approved_tools(ctx);
+        (saved?, cleared)
     };
     let st = ctx.deps.mcp.settled(&name).await?;
     let mut out = json!({ "server": server_json(&st) });
@@ -935,7 +955,9 @@ async fn mcp_update(ctx: &UiCtx, p: &Value) -> RpcResult {
     if demo_no_spawn() {
         cfg.enabled = false;
     }
-    let name = ctx.deps.mcp.save_now(cfg).await?;
+    let saved = ctx.deps.mcp.save_now(cfg).await;
+    refresh_approved_tools(ctx);
+    let name = saved?;
     drop(guard);
     let st = ctx.deps.mcp.settled(&name).await?;
     let mut out = json!({ "server": server_json(&st), "changed": true });
@@ -992,6 +1014,7 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     for c in cfgs {
         saved.push((c.name.clone(), mcp.save_now(c).await));
     }
+    refresh_approved_tools(ctx);
     // (not held while they start)
     drop(guard);
     let results = futures::future::join_all(saved.into_iter().map(|(name, r)| async move {

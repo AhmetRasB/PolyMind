@@ -99,7 +99,7 @@ pub(crate) fn redact(cfg: &mut McpServerConfig) {
     match &mut cfg.transport {
         McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } => *url = crate::mask_url(url),
         McpTransport::Stdio { command, args, .. } => {
-            *args = crate::mask_args(command, args);
+            *args = crate::shown_args(command, args);
             *command = crate::mask_command(command);
         }
     }

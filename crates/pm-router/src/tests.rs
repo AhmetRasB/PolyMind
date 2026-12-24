@@ -1192,6 +1192,34 @@ async fn skipped_and_failed_candidates_emit_fallbacks_with_the_session_id() {
     assert!(fallbacks.iter().all(|f| f.0 == "run-1" && f.1 == "sess-1"), "{fallbacks:?}");
 }
 
+/// S2-303: the state of a sign-in CLI and the reason for it are of one moment, also while a check changes both.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_state_of_a_cli_never_comes_without_its_reason() {
+    let (r, _calls) = setup(|_, _, _| Behavior::Err(ProviderError::network("x"))).await;
+    let mut cfg = r.require_config("claude-cli").unwrap();
+    cfg.id = "test-cli".into();
+    cfg.cli_command = Some("sh".into());
+    r.save_custom_provider(cfg).await.unwrap();
+    r.note_cli_detection("test-cli", Some(true), Some(true), None, None);
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let checks = {
+        let (r, stop) = (r.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                r.note_cli_detection("test-cli", Some(true), Some(false), Some(CLI_SIGN_IN_AGAIN), None);
+                r.note_cli_detection("test-cli", Some(true), Some(true), None, None);
+            }
+        })
+    };
+    for _ in 0..300 {
+        let (st, problem) = r.providers_with_problems().into_iter().find(|(s, _)| s.config.id == "test-cli").unwrap();
+        assert_eq!(st.health == ProviderHealth::AuthError, problem.is_some(), "{:?} {problem:?}", st.health);
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    checks.join().unwrap();
+}
+
 /// S1-23a: an expired login seen in a real run says "sign in again" and is not routed, even while the old sign-in file
 /// is still there; signing in again (a newer file) makes the CLI ready. An ineligible account is told apart.
 #[cfg(unix)]

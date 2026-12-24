@@ -827,6 +827,59 @@ mod tests {
         assert!(delete_key(&router, "lab", "iş ğ").await.is_err());
     }
 
+    /// Answers every request with a word.
+    struct OneWord(ProviderConfig);
+
+    #[async_trait::async_trait]
+    impl Provider for OneWord {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![])
+        }
+        async fn chat_stream(&self, _: ChatRequest, _: CancellationToken) -> Result<ChatStream, ProviderError> {
+            Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::TextDelta { text: "Done".into() }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
+        }
+    }
+
+    struct OneWordFactory;
+    impl ProviderFactory for OneWordFactory {
+        fn build(&self, cfg: &ProviderConfig, _: Option<String>) -> Arc<dyn Provider> {
+            Arc::new(OneWord(cfg.clone()))
+        }
+    }
+
+    /// S2-255: `polymind run` with a secret in its task. The chat the app shows later has no part of it in its name, also
+    /// after the run; the task itself is sent as it was typed.
+    #[tokio::test]
+    async fn a_run_with_a_secret_in_its_task_gives_the_chat_no_name_with_it() {
+        let catalog = r#"[{ "id": "lab", "displayName": "Lab", "kind": "openai_compatible", "tier": "free", "auth": "none", "baseUrl": "http://127.0.0.1:9/v1",
+            "defaultModels": [{ "id": "m", "provider": "lab", "displayName": "M" }] }]"#;
+        let store = SqliteStore::open_in_memory().unwrap();
+        let router = Router::new(store.clone(), Arc::new(pm_router::MemorySecrets::new()), Arc::new(OneWordFactory), catalog).await.unwrap();
+        let (tx, rx) = mpsc::unbounded_channel();
+        let events = EventSink::new(move |e| {
+            let _ = tx.send(e);
+        });
+        let deps = EngineDeps { router: router.clone(), tools: Arc::new(StaticTools(vec![])), store: store.clone(), checkpointer: None, permission: Arc::new(FolderGate), events };
+        let engine = Engine::new(deps, EngineConfig { checkpoints_enabled: false, ..Default::default() });
+        let mut app = App { router, engine, rx };
+        let dir = std::env::temp_dir();
+        for (task, title) in [
+            ("connect with the password fake-one and list the tables", "New chat"),
+            ("list the tables, my API key is fake-one", "New chat"),
+            ("tabloları listele, şifre: fake-one", "New chat"),
+            ("list the tables of the project", "list the tables of the project"),
+        ] {
+            cmd_run(&mut app, &dir, Some("lab/m"), false, task).await.unwrap();
+            let chat = store.list_sessions(None, true).await.unwrap().remove(0);
+            assert_eq!(chat.title, title, "{task}");
+            assert_eq!(store.list_messages(&chat.id).await.unwrap()[0].text(), task);
+            store.delete_session(&chat.id).await.unwrap();
+        }
+    }
+
     struct ClosedPipe;
     impl Write for ClosedPipe {
         fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {

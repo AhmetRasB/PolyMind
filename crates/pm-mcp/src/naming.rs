@@ -52,20 +52,26 @@ pub fn same_prefix(a: &str, b: &str) -> bool {
 
 /// The registry name of a tool of `server`, given the names of all `saved` servers. It depends on nothing else, so it
 /// stays the same whichever servers run. A name that a tool of another saved server could have as well is given to
-/// neither: it carries a mark made of the real names.
-pub fn registry_name<'a>(server: &str, tool: &str, saved: impl Iterator<Item = &'a str>) -> String {
+/// neither: it carries a mark made of the real names. So does the name of a tool with a `twin`, another tool of the same
+/// server with the same [`tool_name`] (`do.thing` and `do_thing`).
+pub fn registry_name<'a>(server: &str, tool: &str, twin: bool, saved: impl Iterator<Item = &'a str>) -> String {
     let start = prefix(server);
     let full = format!("{start}{}", sanitize_segment(tool));
     let shared = saved.filter(|other| *other != server).map(prefix).any(|other| {
         // the same start, or that of a server whose name goes on where this one ends (`fs` and `fs__work`)
         other == start || (other.starts_with(&start) && full.starts_with(&other))
     });
-    if !shared {
-        return tool_name(server, tool);
-    }
     // (cut as in `tool_name`, so that `is_tool_of` knows it)
     let kept = &start[..start.len().min(CUT_LEN)];
-    let mark = &mark_of(server, tool)[..12.min(MAX_TOOL_NAME_LEN - kept.len())];
+    let mark_len = 12.min(MAX_TOOL_NAME_LEN - kept.len());
+    let plain = tool_name(server, tool);
+    // a tool whose own name starts like a mark gets one too, so it never has the marked name of another tool
+    let rest = &plain.as_bytes()[kept.len()..];
+    let like_mark = rest.len() >= mark_len && rest[..mark_len].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) && rest.get(mark_len).is_none_or(|b| *b == b'_');
+    if !shared && !twin && !like_mark {
+        return plain;
+    }
+    let mark = &mark_of(server, tool)[..mark_len];
     let mut name = format!("{kept}{mark}_{}", sanitize_segment(tool));
     name.truncate(MAX_TOOL_NAME_LEN);
     name
@@ -114,24 +120,43 @@ mod tests {
         for (a, b) in [("my srv", "my_srv"), ("çay", "şay"), (long_a.as_str(), long_b.as_str())] {
             assert!(same_prefix(a, b));
             for tool in ["a", "read-file", &"x".repeat(70)] {
-                let (one, two) = (registry_name(a, tool, [a, b].into_iter()), registry_name(b, tool, [b, a].into_iter()));
+                let (one, two) = (registry_name(a, tool, false, [a, b].into_iter()), registry_name(b, tool, false, [b, a].into_iter()));
                 assert_ne!(one, two);
                 for (server, name) in [(a, &one), (b, &two)] {
                     // the plain name belongs to neither, so an old approval of it covers nobody
                     assert_ne!(*name, tool_name(server, tool));
                     assert!(is_tool_of(server, name) && name.len() <= MAX_TOOL_NAME_LEN, "{name}");
-                    assert_eq!(registry_name(server, tool, [server].into_iter()), tool_name(server, tool), "alone it is the plain name");
+                    assert_eq!(registry_name(server, tool, false, [server].into_iter()), tool_name(server, tool), "alone it is the plain name");
                 }
             }
         }
         // only the one tool that reaches into the names of the other server
         let saved = ["fs", "fs (work)", "other"];
-        let name = |server, tool| registry_name(server, tool, saved.into_iter());
+        let name = |server, tool| registry_name(server, tool, false, saved.into_iter());
         assert_eq!(tool_name("fs", "work___read"), tool_name("fs (work)", "read"));
         assert_eq!(name("fs (work)", "read"), tool_name("fs (work)", "read"));
         assert!(!is_tool_of("fs (work)", &name("fs", "work___read")) && is_tool_of("fs", &name("fs", "work___read")));
         assert_eq!(name("fs", "read"), "mcp__fs__read");
         assert!(!same_prefix("fs", "fs (work)"));
+    }
+
+    #[test]
+    fn a_marked_name_belongs_to_one_tool() {
+        for len in [2, 40, 43, 47, 48, 49, 60] {
+            let server = "s".repeat(len);
+            let name = |tool: &str, twin| registry_name(&server, tool, twin, [server.as_str()].into_iter());
+            let (dot, line) = (name("do.thing", true), name("do_thing", true));
+            assert!(dot != line && ![&dot, &line].contains(&&tool_name(&server, "do_thing")), "{len}");
+            assert!([&dot, &line].iter().all(|n| is_tool_of(&server, n) && n.len() <= MAX_TOOL_NAME_LEN), "{len}");
+            // a tool that is really called what the marked name shows
+            if let Some(copy) = dot.strip_prefix(&prefix(&server)) {
+                assert_ne!(name(copy, false), dot, "{len}");
+            }
+        }
+        // ordinary names that look a little like a mark stay as they are
+        for tool in ["deadbeef", "0123456789abc", "0123456789ab-x", "read_0123456789ab"] {
+            assert_eq!(registry_name("fs", tool, false, ["fs"].into_iter()), tool_name("fs", tool));
+        }
     }
 
     #[test]

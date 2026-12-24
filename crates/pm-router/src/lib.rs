@@ -331,7 +331,10 @@ impl Router {
     // ---------------------------------------------------------------- providers
 
     fn status_of(&self, cfg: &ProviderConfig, now: i64) -> ProviderStatus {
-        let st = self.st.read().unwrap();
+        Self::status_in(&self.st.read().unwrap(), cfg, now)
+    }
+
+    fn status_in(st: &State, cfg: &ProviderConfig, now: i64) -> ProviderStatus {
         let enabled = st.is_enabled(cfg);
         let (stored_health, last_error) = st.health.get(&cfg.id).cloned().unwrap_or((ProviderHealth::Unknown, None));
         let mut keys = st.keys.get(&cfg.id).cloned().unwrap_or_default();
@@ -385,6 +388,14 @@ impl Router {
         let now = now_ms();
         let cfgs = self.st.read().unwrap().all_configs();
         cfgs.iter().map(|c| self.status_of(c, now)).collect()
+    }
+
+    /// [`Self::list_providers`], each with its [`Self::cli_problem`]. Both are read at once: a sign-in check that ends in
+    /// between cannot make a provider "signed out" without the reason, or the other way round.
+    pub fn providers_with_problems(&self) -> Vec<(ProviderStatus, Option<&'static str>)> {
+        let now = now_ms();
+        let st = self.st.read().unwrap();
+        st.all_configs().iter().map(|c| (Self::status_in(&st, c, now), st.cli_ready.get(&c.id).and_then(|r| r.problem))).collect()
     }
 
     fn require_config(&self, provider_id: &str) -> PmResult<ProviderConfig> {

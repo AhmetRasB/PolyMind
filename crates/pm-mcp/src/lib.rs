@@ -6,10 +6,11 @@ mod conn;
 mod mask;
 mod naming;
 mod server;
+mod shown;
 mod tool;
 mod vault;
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -24,12 +25,14 @@ pub use config::{builtin_catalog_json, check_address, check_distinct, check_name
 pub use conn::{launch, Launch};
 pub use mask::{address_has_placeholder, args_have_placeholder, has_mask, is_placeholder, is_secret_name, keep_args, mask_args, mask_command, mask_setting, mask_text, mask_url, mask_urls_in};
 pub use naming::{is_tool_of, sanitize_segment, tool_name};
+pub use shown::{kept_args, shown_args};
 pub use server::{polymind_mcp_service, polymind_mcp_service_with_hosts};
 pub use tool::{McpTool, ToolMeta};
 
 const KV_KEY: &str = "mcp/servers";
 /// server -> tool -> fingerprint of the tool as it was first seen or last approved (rug-pull protection). Every tool the
-/// server ever listed is in it, not only the approved ones: a chat or the global list may allow it as well.
+/// server ever listed is in it, not only the approved ones: a chat or the global list may allow it as well. (An approved
+/// tool that is not in it was approved in an older version and waits for the user, see [`Entry::judge_tools`].)
 const KV_APPROVED: &str = "mcp/approved-tools";
 /// `PmError::Invalid` text of [`McpManager::set_auto_approve`] for a tool the server does not list.
 pub const UNKNOWN_TOOL: &str = "the server does not list this tool, so it cannot be auto-approved";
@@ -55,8 +58,8 @@ struct Entry {
     resources: u32,
     prompts: u32,
     error: Option<String>,
-    /// Tools whose description or schema is not the one that was seen before. No approval of them counts, wherever it was
-    /// given, until the user approves them again.
+    /// Tools whose description or schema is not the one that was seen before, and approved ones nobody knows the approved
+    /// text of. No approval of them counts, wherever it was given, until the user approves them again.
     changed: Vec<String>,
     stderr: conn::StderrBuf,
     generation: u64,
@@ -104,7 +107,8 @@ impl Entry {
     }
 
     /// Compare the listed tools with those seen before (`rec`): the first sighting is recorded, a later change of
-    /// description or schema takes every approval away. Returns whether `rec` changed.
+    /// description or schema takes every approval away. An approval without a record (saved by an older version) does not
+    /// count either: what the server lists now may not be what was approved. Returns whether `rec` changed.
     fn judge_tools(&mut self, rec: &mut BTreeMap<String, String>) -> bool {
         let Entry { cfg, tools, changed, .. } = self;
         // (what a stopped server lists is not known)
@@ -114,12 +118,13 @@ impl Entry {
             let fp = fingerprint(meta);
             match rec.get(&meta.name) {
                 Some(old) if *old == fp => {}
-                None if rec.len() < SEEN_MAX => {
+                None if rec.len() < SEEN_MAX && !cfg.auto_approve.contains(&meta.name) => {
                     rec.insert(meta.name.clone(), fp);
                     dirty = true;
                 }
-                _ => {
-                    tracing::warn!("mcp {}: tool '{}' changed; it asks until it is approved again", cfg.name, meta.name);
+                old => {
+                    let why = if old.is_some() { "changed" } else { "has no saved fingerprint" };
+                    tracing::warn!("mcp {}: tool '{}' {why}; it asks until it is approved again", cfg.name, meta.name);
                     changed.push(meta.name.clone());
                 }
             }
@@ -181,7 +186,8 @@ pub struct McpManager {
     secrets: Option<Arc<dyn SecretStore>>,
     events: EventSink,
     entries: Mutex<Vec<Entry>>,
-    approved: Mutex<std::collections::BTreeMap<String, BTreeMap<String, String>>>,
+    /// (locked after `entries`)
+    approved: Mutex<Seen>,
     tools: RwLock<Vec<Arc<McpTool>>>,
     /// The registry names [`McpManager::auto_approved_tool_names`] returned and the engine may still hold. A name in here
     /// may no longer be approved (the tool changed, the server was replaced): such a tool asks before every call instead
@@ -193,6 +199,9 @@ pub struct McpManager {
     approved_gate: tokio::sync::Mutex<()>,
 }
 
+/// See [`KV_APPROVED`].
+type Seen = BTreeMap<String, BTreeMap<String, String>>;
+
 /// One tool to publish in the registry.
 struct Planned {
     entry: usize,
@@ -201,20 +210,22 @@ struct Planned {
     needs_prompt: bool,
 }
 
-/// Registry names for the tools of every running server, in a stable order (server order, then tool order). A name does
-/// not depend on which servers run ([`naming::registry_name`]). Tools of one server whose names collide after sanitising
-/// get a `_2`, `_3`, ... suffix. Marked `needs_prompt` is a tool that changed, and one whose name was handed out as
-/// auto-approved but that is not auto-approved by its own server under exactly that name.
-fn plan_tools(entries: &[Entry], handed_out: &HashSet<String>) -> Vec<Planned> {
+/// Registry names for the tools of every running server, in a stable order (server order, then tool order). A name depends
+/// neither on which servers run nor on what a server lists right now ([`Names`]). Marked `needs_prompt` is a tool that
+/// changed, and one whose name was handed out as auto-approved but that is not auto-approved by its own server under
+/// exactly that name.
+fn plan_tools(entries: &[Entry], approved: &Seen, handed_out: &HashSet<String>) -> Vec<Planned> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
     for (i, e) in entries.iter().enumerate() {
         if e.state != McpServerState::Running {
             continue;
         }
+        let names = Names::of(entries, e, approved);
         for meta in &e.tools {
-            let base = registry_name(entries, &e.cfg.name, &meta.name);
+            let base = names.get(&meta.name);
             let mut registry_name = base.clone();
+            // (only when the marks of two names are the same by chance)
             let mut n = 2;
             while !seen.insert(registry_name.clone()) {
                 let suffix = format!("_{n}");
@@ -231,9 +242,32 @@ fn plan_tools(entries: &[Entry], handed_out: &HashSet<String>) -> Vec<Planned> {
     out
 }
 
-/// The name of a tool among all saved servers.
-fn registry_name(entries: &[Entry], server: &str, tool: &str) -> String {
-    naming::registry_name(server, tool, entries.iter().map(|e| e.cfg.name.as_str()))
+/// The registry names of the tools of one server among all saved servers. Two tools whose plain names are the same
+/// (`do.thing` and `do_thing`) both get a marked one. For that every tool counts that the server ever listed or that is
+/// approved, so a name stays when the other tool goes away, and never moves to it.
+struct Names<'a> {
+    entries: &'a [Entry],
+    server: &'a str,
+    /// How many tools have this plain name.
+    plain: HashMap<String, usize>,
+}
+
+impl<'a> Names<'a> {
+    fn of(entries: &'a [Entry], e: &'a Entry, approved: &Seen) -> Self {
+        let server = e.cfg.name.as_str();
+        let recorded = approved.get(server).into_iter().flat_map(|rec| rec.keys());
+        let known: HashSet<&String> = e.tools.iter().map(|t| &t.name).chain(&e.cfg.auto_approve).chain(recorded).collect();
+        let mut plain = HashMap::new();
+        for tool in known {
+            *plain.entry(tool_name(server, tool)).or_default() += 1;
+        }
+        Self { entries, server, plain }
+    }
+
+    fn get(&self, tool: &str) -> String {
+        let twin = self.plain.get(&tool_name(self.server, tool)).is_some_and(|n| *n > 1);
+        naming::registry_name(self.server, tool, twin, self.entries.iter().map(|e| e.cfg.name.as_str()))
+    }
 }
 
 impl ToolRegistry for McpManager {
@@ -439,8 +473,12 @@ impl McpManager {
     pub fn auto_approved_tool_names(&self) -> Vec<String> {
         let names: Vec<String> = {
             let g = self.lock();
-            let approved = |e: &Entry| e.cfg.auto_approve.iter().filter(|t| !e.changed.contains(t)).map(|t| registry_name(&g, &e.cfg.name, t)).collect::<Vec<_>>();
-            g.iter().flat_map(approved).collect()
+            let seen = self.approved.lock().unwrap_or_else(|p| p.into_inner());
+            let approved = |e: &Entry| {
+                let names = Names::of(&g, e, &seen);
+                e.cfg.auto_approve.iter().filter(|t| !e.changed.contains(t)).map(|t| names.get(t)).collect::<Vec<_>>()
+            };
+            g.iter().filter(|e| !e.cfg.auto_approve.is_empty()).flat_map(approved).collect()
         };
         let grew = {
             let mut h = self.handed_out.lock().unwrap_or_else(|p| p.into_inner());
@@ -631,7 +669,9 @@ impl McpManager {
         }
         cfg.name = name.clone();
         let mut replaced: Option<McpServerConfig> = None;
-        {
+        let mut ran = false;
+        let seen = self.approved.lock().unwrap_or_else(|p| p.into_inner()).get(&name).cloned();
+        let generation = {
             let mut g = self.lock();
             let current = g.iter_mut().find(|e| e.cfg.name == name);
             // " fs " is not an edit of "fs": the caller took it for another server
@@ -644,30 +684,87 @@ impl McpManager {
             match current {
                 // (a server saved with such a name by an older version can still be edited and removed)
                 Some(e) => {
+                    ran = matches!(e.state, McpServerState::Starting | McpServerState::Running);
                     e.stop();
                     replaced = Some(std::mem::replace(&mut e.cfg, cfg.clone()));
+                    e.generation
                 }
                 None => {
                     config::check_name(&name)?;
                     config::check_distinct(&name, g.iter().map(|e| e.cfg.name.as_str()))?;
-                    g.push(Entry::new(cfg.clone()));
+                    let mut e = Entry::new(cfg.clone());
+                    e.stop();
+                    let generation = e.generation;
+                    g.push(e);
+                    generation
                 }
             }
+        };
+        if let Err(e) = self.save_upsert(&cfg, replaced.as_ref()).await {
+            self.undo_upsert(&cfg, generation, replaced, seen, ran).await;
+            return Err(e);
         }
-        if replaced.as_ref().is_some_and(|old| old.transport != cfg.transport) {
-            // What the old program listed says nothing about the new one, whose tools were not allowed anywhere yet.
-            // (Approvals saved together with the new program are compared with what was approved.)
-            if let Some(rec) = self.approved.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&name) {
-                rec.retain(|t, _| cfg.auto_approve.contains(t));
-            }
-            self.persist_approved().await?;
-        }
-        self.persist().await?;
         if let (Some(sec), Some(old)) = (&self.secrets, &replaced) {
             vault::purge(sec, old, Some(&cfg)).await;
         }
         self.begin(&name);
         Ok(name)
+    }
+
+    /// The writes of [`Self::upsert`].
+    async fn save_upsert(&self, cfg: &McpServerConfig, replaced: Option<&McpServerConfig>) -> PmResult<()> {
+        if replaced.is_some_and(|old| old.transport != cfg.transport) {
+            // What the old program listed says nothing about the new one, whose tools were not allowed anywhere yet.
+            // (Approvals saved together with the new program are compared with what was approved.)
+            if let Some(rec) = self.approved.lock().unwrap_or_else(|p| p.into_inner()).get_mut(&cfg.name) {
+                rec.retain(|t, _| cfg.auto_approve.contains(t));
+            }
+            self.persist_approved().await?;
+        }
+        self.persist().await
+    }
+
+    /// The change could not be saved: the running list says again what the saved one says. Otherwise the server would be
+    /// gone after a restart, and the same change sent again would look as if there was nothing to do.
+    async fn undo_upsert(
+        self: &Arc<Self>,
+        cfg: &McpServerConfig,
+        generation: u64,
+        replaced: Option<McpServerConfig>,
+        seen: Option<BTreeMap<String, String>>,
+        ran: bool,
+    ) {
+        {
+            let mut g = self.lock();
+            // (somebody else changed it meanwhile: theirs stays)
+            let Some(i) = g.iter().position(|e| e.generation == generation && e.cfg == *cfg) else { return };
+            match &replaced {
+                Some(old) => g[i].cfg = old.clone(),
+                None => {
+                    g.remove(i);
+                }
+            }
+        }
+        if let (Some(rec), true) = (seen, replaced.is_some()) {
+            // the old server is back, and so is what is known about its tools
+            self.approved.lock().unwrap_or_else(|p| p.into_inner()).insert(cfg.name.clone(), rec);
+            if let Err(e) = self.persist_approved().await {
+                tracing::warn!("mcp: cannot save tool fingerprints: {e}");
+            }
+        }
+        if let Some(sec) = &self.secrets {
+            // the attempt may have put its credentials in the place of the old ones
+            if let Some(old) = &replaced {
+                vault::seal(sec, old).await;
+            }
+            vault::purge(sec, cfg, replaced.as_ref()).await;
+        }
+        if replaced.is_some() && ran {
+            self.begin(&cfg.name);
+        } else {
+            self.rebuild_tools();
+            self.emit(&cfg.name);
+        }
     }
 
     async fn wait_settled(&self, name: &str, limit: Duration) {
@@ -687,7 +784,8 @@ impl McpManager {
         {
             let g = self.lock();
             let before = self.tools.read().map(|t| t.clone()).unwrap_or_default();
-            for p in plan_tools(&g, &handed_out) {
+            let planned = plan_tools(&g, &self.approved.lock().unwrap_or_else(|p| p.into_inner()), &handed_out);
+            for p in planned {
                 let e = &g[p.entry];
                 let Some(peer) = &e.peer else { continue };
                 let timeout = Duration::from_secs(e.cfg.timeout_secs.unwrap_or(tool::DEFAULT_TOOL_TIMEOUT_SECS).max(1));
@@ -940,6 +1038,8 @@ mod tests {
     #[derive(Default)]
     struct MemStore {
         kv: Mutex<BTreeMap<String, serde_json::Value>>,
+        /// A key that cannot be written.
+        refuses: Mutex<Option<&'static str>>,
     }
 
     macro_rules! unsupported {
@@ -975,6 +1075,9 @@ mod tests {
             Ok(self.kv.lock().unwrap().get(key).cloned())
         }
         async fn kv_set(&self, key: &str, value: &serde_json::Value) -> PmResult<()> {
+            if *self.refuses.lock().unwrap() == Some(key) {
+                return Err(PmError::other("the disk is full"));
+            }
             self.kv.lock().unwrap().insert(key.to_string(), value.clone());
             Ok(())
         }
@@ -1053,8 +1156,8 @@ mod tests {
         let store = Arc::new(MemStore::default());
         let m = McpManager::new(store.clone(), EventSink::noop()).await;
         m.import_json(r#"{"mcpServers":{"srv":{"command":"nonexistent-cmd","disabled":true,"autoApprove":["read"]}}}"#).await.unwrap();
-        // first sighting is recorded
         m.lists("srv", vec![meta("reads a file")]).await;
+        m.approve_changed("srv").await.unwrap();
         assert_eq!(m.auto_approved_tool_names(), vec!["mcp__srv__read".to_string()]);
         // same tool again: still approved
         m.lists("srv", vec![meta("reads a file")]).await;
@@ -1182,6 +1285,47 @@ mod tests {
         assert!(!m.is_current("x", old));
     }
 
+    /// A change that cannot be written does not stay in the running list: not a new server, and not an edit, whose old
+    /// credentials and approvals are kept. The same change goes through once the list can be written.
+    #[tokio::test]
+    async fn a_change_that_cannot_be_saved_is_undone() {
+        let store = Arc::new(MemStore::default());
+        let vault = Arc::new(Vault::default());
+        let m = McpManager::with_secrets(store.clone(), EventSink::noop(), vault.clone()).await;
+        let with = |word: &str, extra: bool| {
+            let mut c = stdio("a", false, &["read"]);
+            let McpTransport::Stdio { args, env, .. } = &mut c.transport else { unreachable!() };
+            args.push(word.into());
+            env.insert("GITHUB_TOKEN".into(), word.into());
+            if extra {
+                env.insert("OTHER_TOKEN".into(), word.into());
+                c.auto_approve.clear();
+            }
+            c
+        };
+        m.save(with("old", false)).await.unwrap();
+        m.lists("a", vec![meta("reads a file")]).await;
+        m.approve_changed("a").await.unwrap();
+
+        for key in [KV_KEY, KV_APPROVED] {
+            *store.refuses.lock().unwrap() = Some(key);
+            assert!(m.save(with("new", true)).await.is_err());
+            assert_eq!(m.list().await[0].config, with("old", false), "{key}");
+            assert_eq!(vault.get("mcp:a", "env:GITHUB_TOKEN").await.as_deref(), Some("old"));
+            assert!(vault.get("mcp:a", "env:OTHER_TOKEN").await.is_none());
+            assert_eq!(m.approved.lock().unwrap()["a"].len(), 1, "{key}");
+        }
+        *store.refuses.lock().unwrap() = Some(KV_KEY);
+        assert!(m.save(stdio("b", false, &[])).await.is_err());
+        assert_eq!(m.list().await.len(), 1);
+
+        *store.refuses.lock().unwrap() = None;
+        m.save(stdio("b", false, &[])).await.unwrap();
+        m.save(with("new", true)).await.unwrap();
+        let again = McpManager::with_secrets(store, EventSink::noop(), vault).await.list().await;
+        assert_eq!(again.into_iter().map(|s| s.config).collect::<Vec<_>>(), [with("new", true), stdio("b", false, &[])]);
+    }
+
     fn write() -> ToolMeta {
         ToolMeta { name: "write".into(), ..meta("writes") }
     }
@@ -1197,6 +1341,7 @@ mod tests {
         for server in ["my srv", "my_srv", "plain"] {
             m.lists(server, vec![meta("reads"), write()]).await;
         }
+        m.approve_changed("my_srv").await.unwrap();
         let approved = m.auto_approved_tool_names();
         let all = m.offered();
         assert_eq!(all.len(), 6);
@@ -1223,8 +1368,9 @@ mod tests {
     #[tokio::test]
     async fn a_name_the_engine_still_holds_asks_every_time() {
         let m = McpManager::new(Arc::new(MemStore::default()), EventSink::noop()).await;
-        m.save(stdio("s", false, &["read", "write"])).await.unwrap();
+        m.save(stdio("s", false, &[])).await.unwrap();
         m.lists("s", vec![meta("reads"), write()]).await;
+        m.set_auto_approve("s", &["read".into(), "write".into()]).await.unwrap();
         assert_eq!(m.auto_approved_tool_names(), ["mcp__s__read", "mcp__s__write"]);
         let asks = |m: &McpManager| m.offered().into_values().map(|(_, tool, asks)| (tool, asks)).collect::<Vec<_>>();
         m.set_auto_approve("s", &["read".into()]).await.unwrap();
@@ -1241,9 +1387,10 @@ mod tests {
     async fn a_changed_tool_asks_wherever_it_was_allowed() {
         let store = Arc::new(MemStore::default());
         let m = McpManager::new(store.clone(), EventSink::noop()).await;
-        m.save(stdio("s", false, &["write"])).await.unwrap();
+        m.save(stdio("s", false, &[])).await.unwrap();
         let asks = |m: &McpManager| m.offered()["mcp__s__read"].2;
         m.lists("s", vec![meta("reads"), write()]).await;
+        m.set_auto_approve("s", &["write".into()]).await.unwrap();
         assert!(!asks(&m));
         // away and back with another text; also after a restart of the app
         m.lists("s", vec![write()]).await;
@@ -1273,6 +1420,66 @@ mod tests {
         m.save(other).await.unwrap();
         m.lists("s", vec![meta("something else")]).await;
         assert!(!asks(&m));
+    }
+
+    /// A version before the fingerprints saved the approval: what the server lists now may be another tool of that name.
+    #[tokio::test]
+    async fn an_old_approval_without_a_record_waits_for_the_user() {
+        let store = Arc::new(MemStore::default());
+        store.kv_set(KV_KEY, &serde_json::to_value([stdio("s", false, &["read"])]).unwrap()).await.unwrap();
+        let m = McpManager::new(store.clone(), EventSink::noop()).await;
+        m.auto_approved_tool_names(); // (the engine gets the list before the server runs)
+        // listing it again, or starting the app again, does not make it known
+        for m in [&m, &m, &McpManager::new(store.clone(), EventSink::noop()).await] {
+            m.lists("s", vec![meta("reads"), write()]).await;
+            assert_eq!(m.list().await[0].changed_tools, ["read"]);
+            assert!(m.auto_approved_tool_names().is_empty());
+            let offered = m.offered();
+            assert!(offered["mcp__s__read"].2 && !offered["mcp__s__write"].2, "only the approved tool waits");
+        }
+        // saving the same list again is no review
+        m.set_auto_approve("s", &["read".into()]).await.unwrap();
+        assert_eq!(m.list().await[0].changed_tools, ["read"]);
+        assert!(m.approve_changed("s").await.unwrap().changed_tools.is_empty());
+        // an approval of today keeps working after a restart, together with the reviewed one
+        m.set_auto_approve("s", &["read".into(), "write".into()]).await.unwrap();
+        let m = McpManager::new(store, EventSink::noop()).await;
+        m.lists("s", vec![meta("reads"), write()]).await;
+        assert!(m.list().await[0].changed_tools.is_empty());
+        assert_eq!(m.auto_approved_tool_names(), ["mcp__s__read", "mcp__s__write"]);
+        assert!(m.offered().values().all(|t| !t.2));
+    }
+
+    /// Two tools of one server whose plain names are the same: both have a name of their own, whatever is listed.
+    #[tokio::test]
+    async fn a_tool_name_never_moves_to_another_tool_of_the_server() {
+        let store = Arc::new(MemStore::default());
+        let m = McpManager::new(store.clone(), EventSink::noop()).await;
+        m.save(stdio("s", false, &[])).await.unwrap();
+        let tool = |name: &str| ToolMeta { name: name.into(), ..meta(name) };
+        let (dot, line) = (|| tool("do.thing"), || tool("do_thing"));
+        m.lists("s", vec![dot()]).await;
+        assert_eq!(m.offered()["mcp__s__do_thing"].1, "do.thing", "alone it has the plain name");
+        m.set_auto_approve("s", &["do.thing".into()]).await.unwrap();
+        assert_eq!(m.auto_approved_tool_names(), ["mcp__s__do_thing"]);
+
+        // the other one shows up: the plain name, which the engine still holds, belongs to neither
+        m.lists("s", vec![line(), dot()]).await;
+        let both = m.offered();
+        assert!(both.len() == 2 && !both.contains_key("mcp__s__do_thing"), "{both:?}");
+        let approved = m.auto_approved_tool_names();
+        assert_eq!((approved.len(), &both[&approved[0]].1), (1, &"do.thing".to_string()));
+
+        let again = McpManager::new(store, EventSink::noop()).await;
+        for m in [&m, &again] {
+            for listed in [vec![dot(), line()], vec![line(), dot()], vec![line()], vec![dot()], vec![]] {
+                let count = listed.len();
+                m.lists("s", listed).await;
+                let now = m.offered();
+                assert!(now.len() == count && now.iter().all(|(name, t)| both[name] == *t), "{now:?}");
+                assert_eq!(m.auto_approved_tool_names(), approved);
+            }
+        }
     }
 
     #[tokio::test]
@@ -1467,7 +1674,7 @@ mod tests {
         fn offered(&self) -> BTreeMap<String, (String, String, bool)> {
             let handed_out = self.handed_out.lock().unwrap().clone();
             let g = self.lock();
-            plan_tools(&g, &handed_out).into_iter().map(|p| (p.registry_name, (g[p.entry].cfg.name.clone(), p.meta.name, p.needs_prompt))).collect()
+            plan_tools(&g, &self.approved.lock().unwrap(), &handed_out).into_iter().map(|p| (p.registry_name, (g[p.entry].cfg.name.clone(), p.meta.name, p.needs_prompt))).collect()
         }
 
         fn list_tools_empty(&self) -> bool {

@@ -1055,6 +1055,17 @@ mod tests {
         assert!(info.installed && info.logged_in.is_none() && info.timed_out, "{info:?}");
     }
 
+    /// S1-25: the child of a CLI gets the longer PATH, so a Node script finds `node` when the app started from Finder.
+    /// Nothing is started here.
+    #[test]
+    fn a_cli_child_gets_the_longer_path() {
+        let c = make_command(Path::new("pm-no-such-cli"), &[], None);
+        let path = c.as_std().get_envs().find(|(k, _)| *k == "PATH").and_then(|(_, v)| v).expect("PATH is set");
+        assert_eq!(path, crate::cli_path::augmented_path());
+        let e = resolve("pm-no-such-cli").unwrap_err();
+        assert!(matches!(&e, ProviderError::Unsupported { message } if message.contains("not found in PATH")), "{e:?}");
+    }
+
     #[test]
     fn cli_env_is_allowlisted() {
         for ok in ["PATH", "HOME", "USERPROFILE", "ANTHROPIC_API_KEY", "LC_CTYPE", "SystemRoot"] {

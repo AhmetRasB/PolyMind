@@ -24,6 +24,7 @@ use crate::convert::{parse_target, target_to_string};
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
+use super::feat_access::roles::{KV_ASSIGN, KV_ROLES};
 use super::sessions::{folder_param, forget_chat, inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom, KV_RULES_FROM};
 
 pub const METHODS: &[&str] = &[
@@ -441,11 +442,6 @@ pub(crate) fn check_allowlist(v: &Value, had: &[String], listed: &[String], tr: 
     Ok(())
 }
 
-/// `access/roles`: the roles the user made (`feat_access::roles`), each with rules that may name tools.
-const KV_ROLES: &str = "access/roles";
-/// `access/role-assign`: who has which role, and the global rules from before a role.
-const KV_ROLE_ASSIGN: &str = "access/role-assign";
-
 /// Takes the names that `gone` picks out of every `mcpToolAllowlist` inside `v`. Returns them.
 fn strip_allowlists(v: &mut Value, gone: &dyn Fn(&str) -> bool) -> Vec<String> {
     let mut out = vec![];
@@ -514,7 +510,7 @@ pub(crate) async fn forget_tool_approvals(ctx: &UiCtx, servers: &[String]) -> Re
         store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
         engine.update_config(cfg);
     }
-    for k in [KV_ROLES, KV_ROLE_ASSIGN] {
+    for k in [KV_ROLES, KV_ASSIGN] {
         if let Some(mut v) = store.kv_get(k).await? {
             let names = strip_allowlists(&mut v, &gone);
             if !names.is_empty() {
@@ -1252,7 +1248,7 @@ mod tests {
         }
         set_rules_from(&ctx, "c1", Some(&RulesFrom::Role(full.clone(), true))).await.unwrap();
         store.kv_set(KV_ROLES, &json!({ "r": { "id": "r", "name": "R", "autoApprove": aa_value(&full), "tools": ["mcp__my_run__a"] } })).await.unwrap();
-        store.kv_set(KV_ROLE_ASSIGN, &json!({ "global": { "roleId": "r", "previous": aa_value(&full) } })).await.unwrap();
+        store.kv_set(KV_ASSIGN, &json!({ "global": { "roleId": "r", "previous": aa_value(&full) } })).await.unwrap();
 
         assert!(has_tool_approvals(&ctx, "my run").await.unwrap() && !has_tool_approvals(&ctx, "run").await.unwrap());
         assert_eq!(forget_tool_approvals(&ctx, &["run".into()]).await.unwrap(), Vec::<String>::new());
@@ -1272,6 +1268,6 @@ mod tests {
         assert_eq!(super::super::sessions::parse_rules_from(&note), Some(RulesFrom::Role(left.clone(), true)));
         let role = store.kv_get(KV_ROLES).await.unwrap().unwrap();
         assert_eq!((&role["r"]["autoApprove"], &role["r"]["tools"]), (&aa_value(&left), &json!(["mcp__my_run__a"])));
-        assert_eq!(store.kv_get(KV_ROLE_ASSIGN).await.unwrap().unwrap()["global"]["previous"], aa_value(&left));
+        assert_eq!(store.kv_get(KV_ASSIGN).await.unwrap().unwrap()["global"]["previous"], aa_value(&left));
     }
 }

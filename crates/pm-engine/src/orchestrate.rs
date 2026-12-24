@@ -1,7 +1,8 @@
 //! Orchestration: model-facing tools (ask_model, spawn_agent, run_parallel, council, load_skill,
 //! switch_mode), sub-agents, compare fan-out and agent teams.
 
-use std::sync::{Arc, Weak};
+use std::future::Future;
+use std::sync::{Arc, Mutex, Weak};
 
 use pm_types::*;
 use serde_json::{json, Value};
@@ -39,6 +40,11 @@ pub(crate) struct ChildSpec {
     pub label: String,
 }
 
+type BeforeChildRun = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, PmResult<()>> + Send + Sync>;
+
+/// What each engine's host does before a child chat runs (see [`Engine::set_before_child_run`]).
+static BEFORE_CHILD_RUN: Mutex<Vec<(Weak<Engine>, BeforeChildRun)>> = Mutex::new(Vec::new());
+
 struct Member {
     label: String,
     target: RouteTarget,
@@ -47,6 +53,33 @@ struct Member {
 
 impl Engine {
     // ------------------------------------------------------------ children
+
+    /// `hook` gets the id of every chat a sub-agent or team member was just given, and is waited for before the first run
+    /// there: the place to put a role's rules on it. When it fails the sub-agent does not run. A second call replaces the
+    /// first. The hook must not keep the engine alive (hold a `Weak` in it), and must not wait for a run to end.
+    pub fn set_before_child_run<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PmResult<()>> + Send + 'static,
+    {
+        let mut all = lock(&BEFORE_CHILD_RUN);
+        all.retain(|(e, _)| e.strong_count() > 0 && !e.ptr_eq(&self.me));
+        all.push((self.me.clone(), Arc::new(move |id| Box::pin(hook(id)))));
+    }
+
+    /// Wait for the host's hook, if there is one. A Stop ends the wait, not the hook: it may be in the middle of a change.
+    async fn before_child_run(&self, child: &str, cancel: &CancellationToken) -> PmResult<()> {
+        let hook = lock(&BEFORE_CHILD_RUN).iter().find(|(e, _)| e.ptr_eq(&self.me)).map(|(_, h)| h.clone());
+        let Some(hook) = hook else { return Ok(()) };
+        let done = tokio::spawn(hook(child.to_string()));
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(PmError::Provider(ProviderError::Cancelled)),
+            r = done => r
+                .unwrap_or_else(|e| Err(PmError::Other(e.to_string())))
+                .map_err(|e| PmError::Other(format!("the sub-agent was not started, the rules of its chat could not be checked: {e}"))),
+        }
+    }
 
     /// Run `spec` in a new child session (full agent loop) and wait for it.
     pub(crate) async fn run_child(
@@ -79,6 +112,7 @@ impl Engine {
         let um = Message::user_text(spec.task.clone());
         self.deps.store.append_message(&child.id, &um).await?;
         self.emit(AgentEvent::MessageCompleted { session_id: child.id.clone(), message: um });
+        self.before_child_run(&child.id, cancel).await?;
 
         let child_run = new_id();
         let ccancel = cancel.child_token();

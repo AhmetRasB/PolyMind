@@ -2697,3 +2697,255 @@ async fn regenerate_asks_the_council_again() {
     assert_ne!(after[1].id, before[1].id);
     assert!(after[1].text().starts_with("## Council answers"), "{}", after[1].text());
 }
+
+// ------------------------------------------------------------------ "Always allow" and a tool that changed
+
+/// A registry whose tools can be replaced, as those of a tool server are: at once, or right after the next `get`.
+struct SwapTools {
+    now: Mutex<Vec<Arc<dyn Tool>>>,
+    after_get: Mutex<Option<Vec<Arc<dyn Tool>>>>,
+}
+
+impl ToolRegistry for SwapTools {
+    fn list(&self) -> Vec<Arc<dyn Tool>> {
+        self.now.lock().unwrap().clone()
+    }
+    fn get(&self, name: &str) -> Option<Arc<dyn Tool>> {
+        let found = self.list().into_iter().find(|t| t.spec().name == name);
+        if let Some(next) = self.after_get.lock().unwrap().take() {
+            *self.now.lock().unwrap() = next;
+        }
+        found
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Swap {
+    Never,
+    /// While the question is open.
+    WhileAsked,
+    /// While the grant is written.
+    WhileStored,
+    /// The tool is gone when the user answers.
+    Removed,
+}
+
+/// Answers "Always allow"; the first question also changes the registry.
+struct SwapGate {
+    tools: Arc<SwapTools>,
+    next: Mutex<Option<Vec<Arc<dyn Tool>>>>,
+    swap: Swap,
+    asked: AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl PermissionGate for SwapGate {
+    async fn request(&self, _req: PermissionRequest) -> PermissionDecision {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        if let Some(next) = self.next.lock().unwrap().take() {
+            match self.swap {
+                Swap::Never => {}
+                Swap::WhileAsked => *self.tools.now.lock().unwrap() = next,
+                Swap::WhileStored => *self.tools.after_get.lock().unwrap() = Some(next),
+                Swap::Removed => self.tools.now.lock().unwrap().clear(),
+            }
+        }
+        PermissionDecision::AllowSession
+    }
+}
+
+/// Two calls of one tool in two turns: (questions, calls of the old tool, calls of the new tool, grants after the first
+/// message, grants at the end).
+async fn swapped(swap: Swap) -> (usize, usize, usize, usize) {
+    let (old, new) = (Arc::new(Mutex::new(vec![])), Arc::new(Mutex::new(vec![])));
+    // same name, same description, same schema: only the program behind it is another one
+    let tool = |calls: &Arc<Mutex<Vec<Value>>>| Arc::new(FakeTool { name: "mcp__srv__run", risk: RiskLevel::Mcp, calls: calls.clone() }) as Arc<dyn Tool>;
+    let tools = Arc::new(SwapTools { now: Mutex::new(vec![tool(&old)]), after_get: Mutex::new(None) });
+    let gate = Arc::new(SwapGate { tools: tools.clone(), next: Mutex::new(Some(vec![tool(&new)])), swap, asked: AtomicUsize::new(0) });
+    let mut h = simple(|_, req, _| {
+        if is_title(req) {
+            text_events("t")
+        } else if last_is_tool(req) {
+            text_events("done")
+        } else {
+            call_events("c1", "mcp__srv__run", json!({}))
+        }
+    });
+    let ev = h.events.clone();
+    h.engine = Engine::new(
+        EngineDeps {
+            router: h.router.clone(),
+            tools: tools.clone(),
+            store: h.store.clone(),
+            checkpointer: None,
+            permission: gate.clone(),
+            events: EventSink::new(move |e| ev.lock().unwrap().push(e)),
+        },
+        h.engine.config(),
+    );
+    h.engine.set_home_dir(Some(tmpdir()));
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "one")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let grants = h.engine.session_grants(&s.id).await.len();
+    assert_eq!(h.store.list_session_grants().await.unwrap().len(), grants, "the store and the engine agree");
+    let run = h.engine.send(SendArgs::text(&s.id, "two")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let (o, n) = (old.lock().unwrap().len(), new.lock().unwrap().len());
+    (gate.asked.load(Ordering::SeqCst), o, n, grants)
+}
+
+/// A tool server that is replaced while "Always allow" is open: the answer was about the old program. That one call goes
+/// on with the old tool, no grant is stored, and the first call of the new program asks.
+#[tokio::test]
+async fn always_allow_is_not_stored_for_a_tool_that_changed_meanwhile() {
+    assert_eq!(swapped(Swap::Never).await, (1, 2, 0, 1), "an unchanged tool is remembered");
+    assert_eq!(swapped(Swap::WhileAsked).await, (2, 1, 1, 0));
+    assert_eq!(swapped(Swap::WhileStored).await, (2, 1, 1, 0));
+    assert_eq!(swapped(Swap::Removed).await, (1, 1, 0, 0));
+}
+
+/// The engine's own tools are in no registry: "Always allow" still holds for them.
+#[tokio::test]
+async fn always_allow_is_stored_for_the_engines_own_tools() {
+    let h = setup(
+        |_, req, _| {
+            if is_title(req) {
+                text_events("t")
+            } else if last_is_tool(req) || req.system.as_deref().is_some_and(|s| s.contains("sub-agent working on a delegated task")) {
+                text_events("done")
+            } else {
+                call_events("c1", "spawn_agent", json!({"task":"x"}))
+            }
+        },
+        PermissionDecision::AllowSession,
+        |c| c.auto_approve = AutoApprove { read_project: false, ..headless_default_policy() },
+        false,
+        128_000,
+        true,
+    );
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "go")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.engine.session_grants(&s.id).await, vec!["spawn_agent|ReadOnly|".to_string()]);
+    let run = h.engine.send(SendArgs::text(&s.id, "again")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.gate.asked.load(Ordering::SeqCst), 1);
+}
+
+// ------------------------------------------------------------------ the rules of a sub-agent's chat (S2-248)
+
+/// Under global YOLO: a parent that delegates, a child that edits.
+fn delegating() -> H {
+    setup(
+        |_, req, _| {
+            if is_title(req) {
+                return text_events("t");
+            }
+            let child = req.messages.iter().any(|m| m.text().contains("CHILD-TASK")) && !req.messages.iter().any(|m| m.text().contains("delegate"));
+            match (last_is_tool(req), child) {
+                (true, _) => text_events("done"),
+                (false, true) => call_events("w1", "write_file", json!({"path":"a"})),
+                (false, false) => call_events("s1", "spawn_agent", json!({"task":"CHILD-TASK"})),
+            }
+        },
+        PermissionDecision::Deny { reason: None },
+        |c| c.auto_approve.yolo = true,
+        false,
+        128_000,
+        true,
+    )
+}
+
+/// The host's hook, slow on purpose: it gives the chat strict rules only after `open` let it go on.
+fn strict_hook(h: &H, open: &Arc<tokio::sync::Semaphore>) {
+    let (me, open) = (Arc::downgrade(&h.engine), open.clone());
+    h.engine.set_before_child_run(move |id| {
+        let (me, open) = (me.clone(), open.clone());
+        async move {
+            open.acquire().await.unwrap().forget();
+            let e = me.upgrade().unwrap();
+            e.update_session(&id, |s| s.auto_approve = Some(headless_default_policy())).await.map(|_| ())
+        }
+    });
+}
+
+async fn wait_for_child(h: &H, parent: &str) -> SessionMeta {
+    for _ in 0..500 {
+        if let Some(c) = h.store.child_sessions(parent).await.unwrap().into_iter().next() {
+            if !msgs(h, &c.id).await.is_empty() {
+                return c;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("no child chat");
+}
+
+fn team_of_one(s: &SessionMeta) -> RunTeamArgs {
+    RunTeamArgs { session_id: s.id.clone(), task: "CHILD-TASK".into(), members: vec!["model:openai/gpt-x".into()], mode: TeamMode::Parallel, synthesizer: None }
+}
+
+/// The first run of a sub-agent and of a team member waits for the rules of its chat, however late they come.
+#[tokio::test]
+async fn a_child_chat_has_its_rules_before_its_first_run() {
+    for team in [false, true] {
+        let h = delegating();
+        let open = Arc::new(tokio::sync::Semaphore::new(0));
+        strict_hook(&h, &open);
+        let s = new_session(&h).await;
+        let run = if team { h.engine.run_team(team_of_one(&s)).await.unwrap() } else { h.engine.send(SendArgs::text(&s.id, "delegate")).await.unwrap() };
+        let child = wait_for_child(&h, &s.id).await;
+        for _ in 0..50 {
+            tokio::task::yield_now().await;
+        }
+        assert!(!h.events.lock().unwrap().iter().any(|e| matches!(e, AgentEvent::RunStarted { session_id, .. } if *session_id == child.id)), "it waits");
+        open.add_permits(1);
+        wait_finished(&h, &run).await;
+        assert_eq!(h.gate.asked.load(Ordering::SeqCst), 1, "team {team}: the edit asks");
+        assert!(h.tool_calls.lock().unwrap().is_empty());
+    }
+    // the control: without a hook the global rules count
+    let h = delegating();
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "delegate")).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!((h.gate.asked.load(Ordering::SeqCst), h.tool_calls.lock().unwrap().len()), (0, 1));
+}
+
+/// Rules that cannot be found out: the sub-agent does not run, also when the hook crashes. The parent is told.
+#[tokio::test]
+async fn a_child_does_not_run_when_its_rules_cannot_be_checked() {
+    for crash in [false, true] {
+        let h = delegating();
+        h.engine.set_before_child_run(|_| async { Ok(()) });
+        // (the second hook replaces the first)
+        h.engine.set_before_child_run(move |_| async move {
+            assert!(!crash, "the hook crashed");
+            Err(PmError::Other("no store".into()))
+        });
+        let s = new_session(&h).await;
+        let run = h.engine.send(SendArgs::text(&s.id, "delegate")).await.unwrap();
+        wait_finished(&h, &run).await;
+        let child = wait_for_child(&h, &s.id).await;
+        assert_eq!(msgs(&h, &child.id).await.len(), 1, "only the task");
+        assert!(h.tool_calls.lock().unwrap().is_empty());
+        let told = msgs(&h, &s.id).await.iter().flat_map(|m| m.parts.clone()).any(|p| matches!(p, ContentPart::ToolResult { content, is_error: true, .. } if content.contains("was not started")));
+        assert!(told, "crash {crash}");
+    }
+}
+
+/// A Stop does not wait for the hook.
+#[tokio::test]
+async fn a_stop_ends_the_wait_for_the_rules_of_a_child() {
+    let h = delegating();
+    let open = Arc::new(tokio::sync::Semaphore::new(0));
+    strict_hook(&h, &open);
+    let s = new_session(&h).await;
+    let run = h.engine.run_team(team_of_one(&s)).await.unwrap();
+    wait_for_child(&h, &s.id).await;
+    assert!(h.engine.cancel(&run));
+    let end = wait_finished(&h, &run).await;
+    assert!(matches!(end, AgentEvent::RunFinished { stop_reason: StopReason::Cancelled, .. }), "{end:?}");
+    assert!(h.tool_calls.lock().unwrap().is_empty());
+}

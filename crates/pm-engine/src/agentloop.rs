@@ -765,6 +765,19 @@ impl Engine {
 
     // ------------------------------------------------------------ tools
 
+    /// Whether `tool` is still what a call of `name` reaches. A tool server that was changed, replaced or restarted since
+    /// the turn began publishes new tool objects under the same names, so the object counts and not its description: the
+    /// program behind the same description may be another one. The engine's own tools are made anew for every turn.
+    fn still_offered(&self, name: &str, tool: &Arc<dyn Tool>) -> bool {
+        if orchestrate::orchestration_tools(self.me.clone(), true).iter().any(|t| t.spec().name == name) {
+            return true;
+        }
+        match self.deps.tools.get(name) {
+            Some(now) => std::ptr::addr_eq(Arc::as_ptr(&now), Arc::as_ptr(tool)),
+            None => lock(&self.compaction).as_ref().is_some_and(|(c, _)| c.recover_tool().spec().name == name),
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn authorize(
         &self,
@@ -831,15 +844,21 @@ impl Engine {
         match decision {
             PermissionDecision::Allow => Ok(()),
             PermissionDecision::AllowSession => {
-                if risk != RiskLevel::Dangerous {
+                // The user allowed the tool the question was about. When another one has its name by now, only this call
+                // goes on (it holds the old tool) and the next one asks again.
+                if risk != RiskLevel::Dangerous && self.still_offered(name, tool) {
                     self.add_session_grant(SessionGrant {
                         session_id: session.id.clone(),
-                        grant_key,
+                        grant_key: grant_key.clone(),
                         tool: name.to_string(),
                         approval_id: Some(rid),
                         created_at: now_ms(),
                     })
                     .await;
+                    // changed while the grant was written: whoever took the old grants away did not see this one
+                    if !self.still_offered(name, tool) {
+                        self.revoke_session_grant(&session.id, &grant_key).await;
+                    }
                 }
                 Ok(())
             }

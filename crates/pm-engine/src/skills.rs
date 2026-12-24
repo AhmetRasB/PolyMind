@@ -19,7 +19,7 @@ use std::sync::{OnceLock, RwLock};
 
 use pm_types::{PmError, PmResult};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Map, Value};
 
 pub const SKILL_FILE: &str = "SKILL.md";
 const MAX_SKILL_FILE: u64 = 400_000;
@@ -629,6 +629,34 @@ fn collect_command_files(p: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+/// Whether a tool server is described here, and not a list of servers.
+fn describes_server(o: &Map<String, Value>) -> bool {
+    ["command", "url", "serverUrl", "httpUrl"].iter().any(|k| o.get(*k).is_some_and(|v| v.is_string() || v.is_array()))
+}
+
+/// Names of the tool servers in a plugin's JSON: those of the first list with something in it, else (no list at all) the
+/// whole object. The same rule as `pm_mcp::config::server_list`, which reads the text when the servers are imported; this
+/// crate does not depend on that one.
+fn mcp_server_names(root: &Value) -> Vec<String> {
+    const LISTS: [&str; 6] = ["mcpServers", "servers", "mcp_servers", "mcp.servers", "mcp.mcpServers", "mcp"];
+    let nested = |k: &str| root.get("mcp")?.get(k)?.as_object().filter(|o| !describes_server(o));
+    let list_at = |place: &str| -> Option<Vec<String>> {
+        if let Some(k) = place.strip_prefix("mcp.") {
+            return nested(k).map(|o| o.keys().cloned().collect());
+        }
+        let list = root.get(place)?.as_object()?;
+        let inner: Vec<&str> = ["servers", "mcpServers"].into_iter().filter(|k| place == "mcp" && nested(k).is_some()).collect();
+        // beside a list of its own, `mcp` holds other settings; only what describes a server is one
+        let is_server = |k: &str, v: &Value| inner.is_empty() || (!inner.contains(&k) && v.as_object().is_some_and(describes_server));
+        Some(list.iter().filter(|(k, v)| is_server(k, v)).map(|(k, _)| k.clone()).collect())
+    };
+    let lists: Vec<Vec<String>> = LISTS.into_iter().filter_map(list_at).collect();
+    if lists.is_empty() {
+        return root.as_object().filter(|o| o.values().all(Value::is_object)).map(|o| o.keys().cloned().collect()).unwrap_or_default();
+    }
+    lists.into_iter().find(|l| !l.is_empty()).unwrap_or_default()
+}
+
 /// Reads a plugin folder (manifest optional). Never runs anything.
 pub fn read_plugin(dir: &Path) -> PmResult<PluginInfo> {
     if !dir.is_dir() {
@@ -692,17 +720,18 @@ pub fn read_plugin(dir: &Path) -> PmResult<PluginInfo> {
     // MCP servers
     let mcp_inline = manifest.get("mcpServers").or_else(|| manifest.get("mcp"));
     let mcp_text: Option<String> = match mcp_inline {
-        Some(Value::Object(o)) => Some(json!({ "mcpServers": o }).to_string()),
+        // both keys go along as they are written: `mcpServers` may be empty, and `mcp` may hold a list of its own
+        Some(Value::Object(_)) => {
+            let lists: Map<String, Value> = ["mcpServers", "mcp"].into_iter().filter_map(|k| Some((k.to_string(), manifest.get(k)?.clone()))).collect();
+            Some(Value::Object(lists).to_string())
+        }
         Some(Value::String(p)) => rel_inside(dir, p).and_then(|p| fs::read_to_string(p).ok()),
         _ => fs::read_to_string(dir.join(".mcp.json")).ok(),
     };
     if let Some(t) = mcp_text {
         let t = t.trim_start_matches('\u{feff}').to_string();
         if let Ok(v) = serde_json::from_str::<Value>(&t) {
-            let servers = v.get("mcpServers").or_else(|| v.get("servers")).and_then(Value::as_object).or_else(|| v.as_object());
-            if let Some(s) = servers {
-                info.mcp_server_names = s.keys().cloned().collect();
-            }
+            info.mcp_server_names = mcp_server_names(&v);
             if !info.mcp_server_names.is_empty() {
                 info.mcp_json = Some(t);
             }
@@ -1280,6 +1309,54 @@ mod tests {
         assert_eq!(read_resource(&rec.dir, "reference/ref.md", 10_000).unwrap(), "reference body");
         uninstall_plugin(&roots, "sales-pack").unwrap();
         assert!(discover(&roots).iter().all(|s| s.plugin.as_deref() != Some("sales-pack")));
+    }
+
+    /// The review shows the servers that an import would read (the cases of `pm_mcp::config::server_list`).
+    #[test]
+    fn the_filled_server_list_of_a_plugin_is_read() {
+        let s = r#"{"command":"no-such-program"}"#;
+        let cases = [
+            (format!(r#"{{"mcpServers":{{"a":{s}}},"servers":{{"b":{s}}}}}"#), vec!["a"]),
+            (format!(r#"{{"mcpServers":{{}},"servers":{{"b":{s}}}}}"#), vec!["b"]),
+            (format!(r#"{{"servers":{{}},"mcp_servers":{{"c":{s}}}}}"#), vec!["c"]),
+            (format!(r#"{{"mcp":{{"servers":{{"d":{s}}}}}}}"#), vec!["d"]),
+            (format!(r#"{{"mcp":{{"servers":{{}},"mcpServers":{{"e":{s}}}}}}}"#), vec!["e"]),
+            (format!(r#"{{"mcp":{{"f":{s}}}}}"#), vec!["f"]),
+            (format!(r#"{{"mcp":{{"servers":{{}},"timeout":5,"g":{s}}}}}"#), vec!["g"]),
+            // a server that is called "servers"
+            (format!(r#"{{"mcp":{{"servers":{s}}}}}"#), vec!["servers"]),
+            // no list: the whole object
+            (format!(r#"{{"h":{s},"i":{s}}}"#), vec!["h", "i"]),
+            // lists, all of them empty
+            (r#"{"mcpServers":{},"servers":{}}"#.to_string(), vec![]),
+            (r#"{"mcpServers":{},"name":"x"}"#.to_string(), vec![]),
+            (r#"{"name":"x"}"#.to_string(), vec![]),
+        ];
+        for (json, want) in cases {
+            let src = tmp("mcp-lists");
+            write(&src.join(".mcp.json"), &json);
+            let info = read_plugin(&src).unwrap();
+            assert_eq!(info.mcp_server_names, want, "{json}");
+            assert_eq!(info.mcp_json.is_some(), !want.is_empty(), "{json}");
+        }
+    }
+
+    #[test]
+    fn the_filled_server_list_of_a_manifest_is_read() {
+        let s = r#"{"command":"no-such-program"}"#;
+        for (lists, want) in [
+            (format!(r#""mcpServers":{{"a":{s}}},"mcp":{{"b":{s}}}"#), "a"),
+            (format!(r#""mcpServers":{{}},"mcp":{{"servers":{{"b":{s}}}}}"#), "b"),
+            (format!(r#""mcp":{{"servers":{{"c":{s}}}}}"#), "c"),
+            (format!(r#""mcp":{{"d":{s}}}"#), "d"),
+        ] {
+            let src = tmp("mcp-manifest");
+            write(&src.join("plugin.json"), &format!(r#"{{"name":"p",{lists}}}"#));
+            let info = read_plugin(&src).unwrap();
+            assert_eq!(info.mcp_server_names, vec![want], "{lists}");
+            // the text the import reads leads to the same servers
+            assert_eq!(mcp_server_names(&serde_json::from_str(&info.mcp_json.unwrap()).unwrap()), vec![want]);
+        }
     }
 
     #[test]

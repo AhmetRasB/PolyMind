@@ -15,7 +15,8 @@
 //! * Links are followed at that moment, so a link that is pointed elsewhere takes the chat along.
 //! * While the folder cannot be found (a missing link, a drive that is not there) the walk starts where the folder was the
 //!   last time it was found. That place is noted for every chat (`sessions::KV_HOME`).
-//! * When the walk finds no role, it is made once more from the project the chat was opened in by its id.
+//! * When the walk finds no role, it is made once more from the project the chat was opened in by its id. The link that
+//!   project's folder may be by now is followed too; while it leads nowhere, the walk goes by the registered path.
 //! * Two projects can be the same folder (a registered folder was replaced by a link to another one). Then the
 //!   stricter of their roles counts: the one that asks about everything the other asks about, and about more. When neither
 //!   is stricter, the project registered first counts. Which one was opened last never matters.
@@ -43,16 +44,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use pm_types::{AgentProfile, AutoApprove, Project, SessionMeta};
 use serde_json::{json, Map, Value};
 
-use super::{kv_object, kv_put};
+use super::kv_put;
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::methods::feat_channels::{hidden_in_text, nothing_to_see, WRONG_TYPE};
+use crate::methods::polymind_coding::{check_allowlist, listed_tools};
 use crate::methods::sessions::{inherit_rules_from, is_internal, only_fields, parse_rules_from, project_not_found, rules_lock, set_rules_from, unknown_field, forget_chat, RulesFrom, KV_HOME, KV_RULES_FROM};
 use crate::methods::users::clean_path;
 use crate::translate::prefers_turkish;
 use crate::wire::*;
 
-const KV_ROLES: &str = "access/roles";
-const KV_ASSIGN: &str = "access/role-assign";
+/// The roles the user made, each with rules that may name tools.
+pub(crate) const KV_ROLES: &str = "access/roles";
+/// Who has which role, and the global rules from before a role (see [`assignments`]).
+pub(crate) const KV_ASSIGN: &str = "access/role-assign";
 
 const READ_TOOLS: &[&str] = &["read_file", "list_dir", "glob", "grep", "todo_write"];
 const CODER_EXTRA: &[&str] = &["write_file", "edit_file", "bash", "bash_output", "kill_job", "web_fetch", "web_search", "spawn_agent", "run_parallel"];
@@ -142,8 +146,17 @@ fn off() -> AutoApprove {
     }
 }
 
-async fn custom_roles(ctx: &UiCtx) -> Vec<Role> {
-    let m = kv_object(ctx, KV_ROLES).await;
+/// A stored object, empty when there is none. A failed read is an error: taken for "no roles" it would loosen the chats
+/// that have one, and the next change would be stored over the rest.
+async fn read_object(ctx: &UiCtx, key: &str) -> Result<Map<String, Value>, RpcError> {
+    Ok(match ctx.deps.store.kv_get(key).await? {
+        Some(Value::Object(m)) => m,
+        _ => Map::new(),
+    })
+}
+
+async fn custom_roles(ctx: &UiCtx) -> Result<Vec<Role>, RpcError> {
+    let m = read_object(ctx, KV_ROLES).await?;
     let mut out: Vec<Role> = m
         .values()
         .filter_map(|v| {
@@ -161,17 +174,17 @@ async fn custom_roles(ctx: &UiCtx) -> Vec<Role> {
         })
         .collect();
     out.sort_by_key(|r| r.name.to_lowercase());
-    out
+    Ok(out)
 }
 
-pub(crate) async fn all_roles(ctx: &UiCtx) -> Vec<Role> {
+pub(crate) async fn all_roles(ctx: &UiCtx) -> Result<Vec<Role>, RpcError> {
     let mut v = builtin_roles();
-    v.extend(custom_roles(ctx).await);
-    v
+    v.extend(custom_roles(ctx).await?);
+    Ok(v)
 }
 
-async fn role_by_id(ctx: &UiCtx, id: &str) -> Option<Role> {
-    all_roles(ctx).await.into_iter().find(|r| r.id == id)
+async fn role_by_id(ctx: &UiCtx, id: &str) -> Result<Option<Role>, RpcError> {
+    Ok(all_roles(ctx).await?.into_iter().find(|r| r.id == id))
 }
 
 /// Case-blind name comparison that also folds non-ASCII letters ("İş" and "iş", "Ünal" and "ünal").
@@ -187,14 +200,14 @@ fn slug(name: &str) -> String {
 }
 
 /// `{agents:{id:{roleId,previousTools}}, projects:{id:{roleId}}, global:{roleId,previous,byHand?}}`.
-async fn assignments(ctx: &UiCtx) -> Map<String, Value> {
-    let mut m = kv_object(ctx, KV_ASSIGN).await;
+async fn assignments(ctx: &UiCtx) -> Result<Map<String, Value>, RpcError> {
+    let mut m = read_object(ctx, KV_ASSIGN).await?;
     for k in ["agents", "projects"] {
         if !m.get(k).is_some_and(Value::is_object) {
             m.insert(k.into(), json!({}));
         }
     }
-    m
+    Ok(m)
 }
 
 fn tool_catalog(ctx: &UiCtx) -> Vec<Value> {
@@ -214,8 +227,8 @@ fn tool_catalog(ctx: &UiCtx) -> Vec<Value> {
 }
 
 pub(super) async fn list(ctx: &Arc<UiCtx>) -> RpcResult {
-    let roles = all_roles(ctx).await;
-    let asg = assignments(ctx).await;
+    let roles = all_roles(ctx).await?;
+    let asg = assignments(ctx).await?;
     let agents = ctx.load_agents().await;
     let projects = ctx.deps.store.list_projects().await?;
     let a_map = asg.get("agents").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -296,7 +309,7 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     let _g = ctx.config_lock.lock().await;
     let before = Book::load(ctx).await?;
-    let mut m = kv_object(ctx, KV_ROLES).await;
+    let mut m = read_object(ctx, KV_ROLES).await?;
     let id = match existing_id {
         Some(i) if m.contains_key(i) => i.to_string(),
         Some(_) => return Err(unknown_role(ctx)),
@@ -312,12 +325,15 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             id
         }
     };
-    if custom_roles(ctx).await.iter().any(|r| same_name(&r.name, name) && r.id != id) {
+    if before.roles.iter().any(|r| !r.builtin && same_name(&r.name, name) && r.id != id) {
         return Err(refuse(ctx, "ROLE_NAME_TAKEN", "a role with this name exists already", "Bu adda bir rol zaten var."));
     }
+    // read under the lock: a server that changes takes its tools out of the roles (`forget_tool_approvals`)
+    let had = before.role(&id).map(|r| r.aa.mcp_tool_allowlist.as_slice()).unwrap_or_default();
+    check_allowlist(&json!(aa.mcp_tool_allowlist), had, &listed_tools(ctx), prefers_turkish(ctx))?;
     m.insert(id.clone(), json!({ "id": id, "name": name, "description": description, "autoApprove": serde_json::to_value(&aa).unwrap_or(Value::Null), "tools": tools }));
     kv_put(ctx, KV_ROLES, m).await?;
-    let role = role_by_id(ctx, &id).await.ok_or_else(|| RpcError::invalid("role not saved"))?;
+    let role = role_by_id(ctx, &id).await?.ok_or_else(|| RpcError::invalid("role not saved"))?;
     // Everything that uses this role follows the edit.
     let touched = reapply(ctx, before, &role).await?.changed;
     drop(_g);
@@ -354,7 +370,7 @@ pub(super) async fn delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     // the chats before the role itself: when that fails the role is still there to be deleted again
     let done = commit(ctx, &before, asg, None).await?;
-    let mut m = kv_object(ctx, KV_ROLES).await;
+    let mut m = read_object(ctx, KV_ROLES).await?;
     m.remove(id);
     kv_put(ctx, KV_ROLES, m).await?;
     drop(_g);
@@ -383,7 +399,7 @@ impl Book {
         let mut projects = ctx.deps.store.list_projects().await?;
         projects.sort_by(registered_first);
         let projects = projects.into_iter().map(|p| (p.id, p.path)).collect();
-        Ok(Book { asg: assignments(ctx).await, roles: all_roles(ctx).await, projects })
+        Ok(Book { asg: assignments(ctx).await?, roles: all_roles(ctx).await?, projects })
     }
 
     fn role(&self, id: &str) -> Option<&Role> {
@@ -480,6 +496,11 @@ fn projects_outward(start: &Path, projects: &[(String, PathBuf, Option<FolderKey
     start.ancestors().map(at_folder).filter(|same_folder| !same_folder.is_empty()).collect()
 }
 
+/// Where a folder is, links followed. `None`: it cannot be found.
+fn real_folder(p: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(p).ok().filter(|p| p.is_dir()).map(clean_path)
+}
+
 /// What is known about where one chat is.
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Clues {
@@ -494,9 +515,10 @@ struct Clues {
 impl Clues {
     /// Where the chat is now (`None`: its folder cannot be found) and the projects around it, the closest first.
     fn follow(&self, projects: &[(String, PathBuf, Option<FolderKey>)]) -> (Option<PathBuf>, Vec<Vec<String>>) {
-        let found = self.folder.as_ref().and_then(|f| std::fs::canonicalize(f).ok()).filter(|p| p.is_dir()).map(clean_path);
+        let found = self.folder.as_deref().and_then(real_folder);
         let start = found.as_ref().or(self.noted.as_ref()).or(self.folder.as_ref());
-        let outward = start.into_iter().chain(&self.project).flat_map(|p| projects_outward(p, projects)).collect();
+        let project = self.project.as_ref().map(|p| real_folder(p).unwrap_or_else(|| p.clone()));
+        let outward = start.into_iter().chain(&project).flat_map(|p| projects_outward(p, projects)).collect();
         (found, outward)
     }
 }
@@ -811,7 +833,7 @@ fn say_yolo_stayed_off(ctx: &UiCtx, out: &mut Value, global: bool, chats: usize)
 /// The user is about to change the global rules. While a global role is on they are the user's from then on, also when
 /// they end up equal to the role's. Call with `config_lock` held.
 pub(crate) async fn note_global_choice(ctx: &UiCtx) -> Result<(), RpcError> {
-    let mut asg = kv_object(ctx, KV_ASSIGN).await;
+    let mut asg = read_object(ctx, KV_ASSIGN).await?;
     let Some(g) = asg.get_mut("global").and_then(Value::as_object_mut) else { return Ok(()) };
     g.insert("byHand".into(), json!(true));
     kv_put(ctx, KV_ASSIGN, asg).await
@@ -823,10 +845,10 @@ async fn find_agent(ctx: &UiCtx, key: &str) -> Option<AgentProfile> {
 }
 
 async fn persist_global(ctx: &UiCtx, aa: &AutoApprove) -> Result<(), RpcError> {
+    let mut settings = read_object(ctx, KV_SETTINGS).await?;
     let mut cfg = ctx.deps.engine.config();
     cfg.auto_approve = aa.clone();
     ctx.deps.engine.update_config(cfg);
-    let mut settings = kv_object(ctx, KV_SETTINGS).await;
     settings.insert("autoApprove".into(), serde_json::to_value(aa).unwrap_or(Value::Null));
     kv_put(ctx, KV_SETTINGS, settings).await
 }
@@ -923,7 +945,7 @@ pub(super) async fn assign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let kind = p_str(p, "kind").ok_or_else(|| RpcError::invalid("kind required (agent | project | global)"))?;
     let target = if kind == "global" { "" } else { p_str(p, "target").ok_or_else(|| RpcError::invalid("target required"))? };
     let _g = ctx.config_lock.lock().await;
-    let role = role_by_id(ctx, role_id).await.ok_or_else(|| unknown_role(ctx))?;
+    let role = role_by_id(ctx, role_id).await?.ok_or_else(|| unknown_role(ctx))?;
     let before = Book::load(ctx).await?;
     let mut asg = before.asg.clone();
     let id = attach(ctx, &before, &role, kind, target, &mut asg).await?;
@@ -994,27 +1016,44 @@ pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
     put_role_on_new(ctx, session_id, i64::MIN).await;
 }
 
-/// The chat when it got other rules. One made before `since` is not new: it is left alone.
-async fn put_role_on_new(ctx: &UiCtx, session_id: &str, since: i64) -> Option<SessionMeta> {
-    let mark = format!("{}/{session_id}", ctx.boot_id);
-    let seen = || settled().lock().unwrap_or_else(|e| e.into_inner()).contains(&mark);
-    if seen() {
-        return None;
-    }
+/// A sub-agent or team member was given this chat and is about to run in it for the first time (the engine's
+/// `set_before_child_run`). An error means that its role could not be put on: it must not run. Waits only for
+/// [`rules_lock`], which nobody holds while waiting for a run.
+pub(crate) async fn before_child_run(ctx: &UiCtx, session_id: &str) -> pm_types::PmResult<()> {
     let r = async {
-        let _rules = rules_lock().lock().await;
-        if seen() {
-            return Ok(None);
+        // a failure here counts too: the chat may have a copy of the rules of the chat above it, and only a new chat
+        // gets the note that lets a role replace them
+        if let Some(meta) = try_role_on_new(ctx, session_id, i64::MIN).await? {
+            ctx.emit_session_changed(&meta, "patch").await;
         }
-        let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
-        let changed = if meta.created_at < since { None } else { settle_one(ctx, meta, true).await? };
-        settled().lock().unwrap_or_else(|e| e.into_inner()).insert(mark.clone());
-        Ok::<_, RpcError>(changed)
+        before_run(ctx, session_id).await
     };
-    r.await.unwrap_or_else(|e| {
+    r.await.map_err(|e| pm_types::PmError::Other(e.message))
+}
+
+/// [`try_role_on_new`] where nobody waits for the outcome: a failure is logged.
+async fn put_role_on_new(ctx: &UiCtx, session_id: &str, since: i64) -> Option<SessionMeta> {
+    try_role_on_new(ctx, session_id, since).await.unwrap_or_else(|e| {
         tracing::warn!("the role of a new chat could not be applied: {}", e.message);
         None
     })
+}
+
+/// The chat when it got other rules. One made before `since` is not new: it is left alone.
+async fn try_role_on_new(ctx: &UiCtx, session_id: &str, since: i64) -> Result<Option<SessionMeta>, RpcError> {
+    let mark = format!("{}/{session_id}", ctx.boot_id);
+    let seen = || settled().lock().unwrap_or_else(|e| e.into_inner()).contains(&mark);
+    if seen() {
+        return Ok(None);
+    }
+    let _rules = rules_lock().lock().await;
+    if seen() {
+        return Ok(None);
+    }
+    let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
+    let changed = if meta.created_at < since { None } else { settle_one(ctx, meta, true).await? };
+    settled().lock().unwrap_or_else(|e| e.into_inner()).insert(mark.clone());
+    Ok(changed)
 }
 
 /// Bring one chat in line with the role it has now. Call with [`rules_lock`] held. Returns it when its rules changed.
@@ -1201,6 +1240,13 @@ mod tests {
             // a project whose folder is a link to another one now: both are the same folder
             let with_link: Vec<_> = projects.iter().cloned().chain([("linked".to_string(), link.clone(), folder_key(&link))]).collect();
             assert_eq!(projects_outward(&inner, &with_link), [vec!["inner", "linked"], vec!["outer"]]);
+            // a chat elsewhere that was opened in it by its id: on from where the link leads, not from where it is
+            let by_id = |project: &Path| Clues { folder: Some(root.clone()), noted: None, project: Some(project.to_path_buf()) }.follow(&with_link).1;
+            assert_eq!(by_id(&link), [vec!["inner", "linked"], vec!["outer"]]);
+            // a link that leads nowhere: by its own path
+            let lost = outer.join("lost");
+            std::os::unix::fs::symlink(root.join("nowhere"), &lost).unwrap();
+            assert_eq!(by_id(&lost), [vec!["outer"]]);
         }
     }
 

@@ -235,7 +235,7 @@ pub(crate) fn session_not_found(key: &str) -> RpcError {
 
 impl UiCtx {
     pub fn new(deps: UiDeps, cfg: UiConfig, token: String) -> Arc<Self> {
-        Arc::new(Self {
+        let ctx = Arc::new(Self {
             deps,
             cfg,
             token,
@@ -268,7 +268,19 @@ impl UiCtx {
             confirm_timeout_ms: std::sync::atomic::AtomicU64::new(crate::remote::CONFIRM_TIMEOUT_MS),
             remote_conns: std::sync::atomic::AtomicUsize::new(0),
             closing: tokio::sync::watch::Sender::new(false),
-        })
+        });
+        // Here and not with the first window: an automation can start a sub-agent before one is open.
+        let weak = Arc::downgrade(&ctx);
+        ctx.deps.engine.set_before_child_run(move |id| {
+            let weak = weak.clone();
+            async move {
+                match weak.upgrade() {
+                    Some(ctx) => crate::methods::feat_access::roles::before_child_run(&ctx, &id).await,
+                    None => Err(PmError::Other("the app is closing".into())),
+                }
+            }
+        });
+        ctx
     }
 
     /// Load persisted adapter state (main sessions, epochs, unread flags).
@@ -459,6 +471,9 @@ impl UiCtx {
             .engine
             .create_session(pm_engine::CreateSessionArgs { title: Some(MAIN_TITLE.into()), agent_profile_id: profile_id, ..Default::default() })
             .await?;
+        // its agent may have a role: it is on before anybody can send to this chat
+        crate::methods::feat_access::roles::apply_to_new_session(self, &meta.id).await;
+        let meta = self.deps.store.get_session(&meta.id).await?.unwrap_or(meta);
         self.mains.write().unwrap_or_else(|e| e.into_inner()).insert(agent.to_string(), meta.id.clone());
         self.deps.store.kv_set(&format!("{KV_MAIN}{agent}"), &json!(meta.id)).await?;
         Ok(meta)

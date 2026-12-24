@@ -1778,6 +1778,24 @@ async fn keys_added_at_the_same_time_do_not_replace_each_other() {
     assert!(r.save_key("groq", crate::KeySlot::Existing("dbl"), "third-key").await.unwrap().is_ok());
 }
 
+/// S2-229: whoever saves a key, a label that looks like a saved one is that one.
+#[tokio::test]
+async fn a_label_in_another_spelling_is_the_saved_one() {
+    use crate::{KeySlot, KeySlotError};
+    let factory = Arc::new(FakeFactory { script: Arc::new(|_, _, _| Behavior::Ok("x")), calls: Arc::new(Calls::default()) });
+    let secrets = Arc::new(MemorySecrets::new());
+    let r = Router::build(Arc::new(MemStore::default()), secrets.clone(), factory, Router::builtin_catalog(), false).await.unwrap();
+    let (one, two) = ("ki\u{15F}isel", "kis\u{327}isel");
+    r.add_key("groq", one, "fake-one").await.unwrap();
+    assert_eq!(r.save_key("groq", KeySlot::New(two), "fake-two").await.unwrap().unwrap_err(), KeySlotError::Taken);
+    assert_eq!(secrets.get("groq", one).await.as_deref(), Some("fake-one"));
+    assert_eq!(r.add_key("groq", two, "fake-three").await.unwrap().label, one);
+    assert_eq!(r.save_key("groq", KeySlot::Existing(two), "fake-four").await.unwrap().unwrap().label, one);
+    assert_eq!(secrets.get("groq", one).await.as_deref(), Some("fake-four"));
+    assert_eq!(secrets.get("groq", two).await, None);
+    assert_eq!(r.list_providers().await.into_iter().find(|p| p.config.id == "groq").unwrap().keys.len(), 1);
+}
+
 /// QA7: a partial order puts the keys it leaves out after the named ones, each with its own priority.
 #[tokio::test]
 async fn a_partial_key_order_leaves_no_equal_priorities() {

@@ -4,6 +4,7 @@
 //! Depends only on `pm-types`; concrete providers are built through the
 //! injected [`ProviderFactory`].
 
+mod labels;
 mod local;
 mod routing;
 mod secrets;
@@ -19,6 +20,7 @@ use std::time::Duration;
 
 use pm_types::*;
 
+pub use labels::saved_label;
 pub use local::LocalRuntime;
 pub use routing::{fold_provider_id, USAGE_STOPPED};
 pub use secrets::{KeyringSecrets, MemorySecrets};
@@ -45,7 +47,8 @@ pub struct ProviderTerms {
     pub media_only: bool,
 }
 
-/// The label a key is saved under (see [`Router::save_key`]).
+/// The label a key is saved under (see [`Router::save_key`]). A label that looks like a saved one is that one
+/// ([`saved_label`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySlot<'a> {
     /// The next free `key-N`.
@@ -403,7 +406,7 @@ impl Router {
         self.secrets.clone()
     }
 
-    /// Adds a key, or replaces the one with this label.
+    /// Adds a key, or replaces the one with this label, also when it is written another way ([`saved_label`]).
     pub async fn add_key(&self, provider_id: &str, label: &str, key: &str) -> PmResult<KeyInfo> {
         match self.save_key(provider_id, KeySlot::Any(label), key).await? {
             Ok(info) => Ok(info),
@@ -419,17 +422,17 @@ impl Router {
         }
         let guard = self.keys_lock.lock().await;
         self.require_config(provider_id)?;
-        let labels: Vec<String> = self.st.read().unwrap().keys.get(provider_id).map(|l| l.iter().map(|k| k.label.clone()).collect()).unwrap_or_default();
-        let taken = |l: &str| labels.iter().any(|x| x == l);
+        let keys = self.st.read().unwrap().keys.get(provider_id).cloned().unwrap_or_default();
+        let taken = |l: &str| saved_label(&keys, l).is_some();
         let label = match slot {
             KeySlot::Next => {
-                let mut n = labels.len() + 1;
+                let mut n = keys.len() + 1;
                 while taken(&format!("key-{n}")) {
                     n += 1;
                 }
                 format!("key-{n}")
             }
-            KeySlot::New(l) | KeySlot::Existing(l) | KeySlot::Any(l) => l.trim().to_string(),
+            KeySlot::New(l) | KeySlot::Existing(l) | KeySlot::Any(l) => saved_label(&keys, l.trim()).unwrap_or(l.trim()).to_string(),
         };
         let label = label.as_str();
         if label.is_empty() {

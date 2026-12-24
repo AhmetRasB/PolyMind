@@ -3,6 +3,7 @@
 use std::sync::Arc;
 use std::time::Instant;
 
+pub(crate) use pm_router::saved_label;
 use pm_router::{KeySlot, KeySlotError};
 use pm_types::*;
 use serde_json::{json, Value};
@@ -47,7 +48,7 @@ fn profile_value(k: &KeyInfo) -> Value {
         v["cooldownUntil"] = json!(c);
     }
     if let Some(e) = &k.last_error {
-        v["lastError"] = json!(e);
+        v["lastError"] = json!(pm_mcp::mask_urls_in(e));
     }
     v
 }
@@ -73,7 +74,7 @@ pub(crate) async fn auth_status(ctx: &Arc<UiCtx>) -> RpcResult {
             }
         }
         if let Some(e) = &st.last_error {
-            v["lastError"] = json!(e);
+            v["lastError"] = json!(pm_mcp::mask_urls_in(e));
         }
         out.push(v);
         caps.push(json!({
@@ -107,99 +108,9 @@ pub(crate) fn valid_label(l: &str) -> bool {
     !l.eq_ignore_ascii_case(ENV_LABEL) && pm_remote_proto::names::valid_name(l, KEY_LABEL_MAX).as_deref() == Some(l)
 }
 
-/// How the precomposed Latin letters (Turkish and Vietnamese ones included) are put together: a combining mark, its
-/// class (marks of a lower class come first), and pairs of a letter with that mark and the letter without it. From the
-/// canonical decompositions of Unicode, U+00C0-U+024F and U+1E00-U+1EFF.
-#[rustfmt::skip]
-const COMPOSED: &[(char, u8, &str)] = &[
-    ('\u{300}', 230, "ÀAÈEÌIÒOÙUàaèeìiòoùuǛÜǜüǸNǹnḔĒḕēṐŌṑōẀWẁwẦÂầâẰĂằăỀÊềêỒÔồôỜƠờơỪƯừưỲYỳy"),
-    ('\u{301}', 230, "ÁAÉEÍIÓOÚUÝYáaéeíióoúuýyĆCćcĹLĺlŃNńnŔRŕrŚSśsŹZźzǗÜǘüǴGǵgǺÅǻåǼÆǽæǾØǿøḈÇḉçḖĒḗēḮÏḯïḰKḱkḾMḿmṌÕṍõṒŌṓōṔPṕpṸŨṹũẂWẃwẤÂấâẮĂắăẾÊếêỐÔốôỚƠớơỨƯứư"),
-    ('\u{302}', 230, "ÂAÊEÎIÔOÛUâaêeîiôoûuĈCĉcĜGĝgĤHĥhĴJĵjŜSŝsŴWŵwŶYŷyẐZẑzẬẠậạỆẸệẹỘỌộọ"),
-    ('\u{303}', 230, "ÃAÑNÕOãañnõoĨIĩiŨUũuṼVṽvẪÂẫâẴĂẵăẼEẽeỄÊễêỖÔỗôỠƠỡơỮƯữưỸYỹy"),
-    ('\u{304}', 230, "ĀAāaĒEēeĪIīiŌOōoŪUūuǕÜǖüǞÄǟäǠȦǡȧǢÆǣæǬǪǭǫȪÖȫöȬÕȭõȰȮȱȯȲYȳyḠGḡgḸḶḹḷṜṚṝṛ"),
-    ('\u{306}', 230, "ĂAăaĔEĕeĞGğgĬIĭiŎOŏoŬUŭuḜȨḝȩẶẠặạ"),
-    ('\u{307}', 230, "ĊCċcĖEėeĠGġgİIŻZżzȦAȧaȮOȯoḂBḃbḊDḋdḞFḟfḢHḣhṀMṁmṄNṅnṖPṗpṘRṙrṠSṡsṤŚṥśṦŠṧšṨṢṩṣṪTṫtẆWẇwẊXẋxẎYẏyẛſ"),
-    ('\u{308}', 230, "ÄAËEÏIÖOÜUäaëeïiöoüuÿyŸYḦHḧhṎÕṏõṺŪṻūẄWẅwẌXẍxẗt"),
-    ('\u{309}', 230, "ẢAảaẨÂẩâẲĂẳăẺEẻeỂÊểêỈIỉiỎOỏoỔÔổôỞƠởơỦUủuỬƯửưỶYỷy"),
-    ('\u{30A}', 230, "ÅAåaŮUůuẘwẙy"),
-    ('\u{30B}', 230, "ŐOőoŰUűu"),
-    ('\u{30C}', 230, "ČCčcĎDďdĚEěeĽLľlŇNňnŘRřrŠSšsŤTťtŽZžzǍAǎaǏIǐiǑOǒoǓUǔuǙÜǚüǦGǧgǨKǩkǮƷǯʒǰjȞHȟh"),
-    ('\u{30F}', 230, "ȀAȁaȄEȅeȈIȉiȌOȍoȐRȑrȔUȕu"),
-    ('\u{311}', 230, "ȂAȃaȆEȇeȊIȋiȎOȏoȒRȓrȖUȗu"),
-    ('\u{31B}', 216, "ƠOơoƯUưu"),
-    ('\u{323}', 220, "ḄBḅbḌDḍdḤHḥhḲKḳkḶLḷlṂMṃmṆNṇnṚRṛrṢSṣsṬTṭtṾVṿvẈWẉwẒZẓzẠAạaẸEẹeỊIịiỌOọoỢƠợơỤUụuỰƯựưỴYỵy"),
-    ('\u{324}', 220, "ṲUṳu"),
-    ('\u{325}', 220, "ḀAḁa"),
-    ('\u{326}', 220, "ȘSșsȚTțt"),
-    ('\u{327}', 202, "ÇCçcĢGģgĶKķkĻLļlŅNņnŖRŗrŞSşsŢTţtȨEȩeḐDḑdḨHḩh"),
-    ('\u{328}', 202, "ĄAąaĘEęeĮIįiŲUųuǪOǫo"),
-    ('\u{32D}', 220, "ḒDḓdḘEḙeḼLḽlṊNṋnṰTṱtṶUṷu"),
-    ('\u{32E}', 220, "ḪHḫh"),
-    ('\u{330}', 220, "ḚEḛeḬIḭiṴUṵu"),
-    ('\u{331}', 220, "ḆBḇbḎDḏdḴKḵkḺLḻlṈNṉnṞRṟrṮTṯtẔZẕzẖh"),
-];
-
-/// Takes a precomposed letter apart: the plain letter, then its marks.
-fn take_apart(c: char, out: &mut Vec<char>) {
-    let found = COMPOSED.iter().find_map(|(mark, _, pairs)| {
-        let mut pairs = pairs.chars();
-        while let (Some(whole), Some(base)) = (pairs.next(), pairs.next()) {
-            if whole == c {
-                return Some((base, *mark));
-            }
-        }
-        None
-    });
-    match found {
-        Some((base, mark)) => {
-            take_apart(base, out);
-            out.push(mark);
-        }
-        None => out.push(c),
-    }
-}
-
-/// The form two key labels are compared in: "ş" typed as one character or as "s" and a cedilla is the same letter. Only
-/// for comparing, never saved. Covers the letters of [`COMPOSED`]; other scripts compare as they were typed. Spaces of
-/// any kind and number are one space.
-fn label_form(label: &str) -> Vec<char> {
-    let class = |c: &char| COMPOSED.iter().find(|(mark, ..)| mark == c).map(|(_, class, _)| *class);
-    let mut out = Vec::new();
-    label.split_whitespace().collect::<Vec<_>>().join(" ").chars().for_each(|c| take_apart(c, &mut out));
-    for marks in out.chunk_by_mut(|a, b| class(a).is_some() && class(b).is_some()) {
-        marks.sort_by_key(|c| class(c));
-    }
-    // "i" with a dot above looks like "i": many programs write a lower-cased "İ" that way
-    let mut i = 1;
-    while i < out.len() {
-        if out[i] == '\u{307}' && matches!(out[i - 1], 'i' | 'j') && out.get(i + 1).is_none_or(|c| class(c).is_none()) {
-            out.remove(i);
-        } else {
-            i += 1;
-        }
-    }
-    out
-}
-
-/// The label of the saved key that `label` names: the same text, or else one that looks the same (see [`label_form`]).
-pub(crate) fn saved_label<'a>(keys: &'a [KeyInfo], label: &str) -> Option<&'a str> {
-    let labels = || keys.iter().map(|k| k.label.as_str());
-    labels().find(|l| *l == label).or_else(|| {
-        let form = label_form(label);
-        labels().find(|l| label_form(l) == form)
-    })
-}
-
 /// The labels in `order` as they are saved. One that names no saved key stays as it is, for [`check_order`] to refuse.
 pub(crate) fn saved_order(order: Vec<String>, keys: &[KeyInfo]) -> Vec<String> {
     order.into_iter().map(|l| saved_label(keys, &l).map(str::to_string).unwrap_or(l)).collect()
-}
-
-/// Held from "is there a key that looks like this one?" to the save, so two windows cannot both add one name in two
-/// spellings (the router itself only knows labels that are equal).
-fn key_labels_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(Default::default)
 }
 
 fn label_error(ctx: &UiCtx) -> RpcError {
@@ -300,7 +211,6 @@ pub(crate) async fn save_key(ctx: &Arc<UiCtx>, provider: &str, key: &str, slot: 
     if let Some(e) = key_error(ctx, key) {
         return Err(e);
     }
-    let _one = key_labels_lock().lock().await;
     let st = ctx.deps.router.list_providers().await.into_iter().find(|s| s.config.id == provider).ok_or_else(|| RpcError::invalid(format!("not found: provider '{provider}'")))?;
     if st.config.auth == AuthMethod::CliLogin {
         return Err(RpcError::invalid("CLI providers use their own sign-in; Polymind never stores their credentials"));
@@ -321,21 +231,19 @@ pub(crate) async fn save_key(ctx: &Arc<UiCtx>, provider: &str, key: &str, slot: 
             return Err(label_error(ctx));
         }
     }
-    let taken = |l: &str| RpcError::invalid(format!("a key named '{l}' already exists")).with_detail_code("key_exists");
-    // A label that looks like a saved one means that key: "add" is refused, "replace" replaces it.
-    let slot = match slot {
-        KeySlot::New(l) if saved_label(&st.keys, l).is_some() => return Err(taken(l)),
-        KeySlot::Existing(l) => KeySlot::Existing(saved_label(&st.keys, l).unwrap_or(l)),
-        KeySlot::Any(l) => KeySlot::Any(saved_label(&st.keys, l).unwrap_or(l)),
-        other => other,
-    };
+    // A label that looks like a saved one means that key (the router compares them): "add" is refused, "replace" replaces
+    // it.
     let info = match ctx.deps.router.save_key(provider, slot, key).await? {
         Ok(info) => info,
         Err(KeySlotError::Taken) => {
-            let KeySlot::New(l) = slot else { return Err(RpcError::invalid("a key with this name already exists").with_detail_code("key_exists")) };
-            return Err(taken(l));
+            let label = if let KeySlot::New(l) = slot { l } else { "" };
+            let msg = if crate::translate::prefers_turkish(ctx) { format!("'{label}' adlı bir anahtar zaten var") } else { format!("a key named '{label}' already exists") };
+            return Err(RpcError::invalid(msg).with_detail_code("key_exists"));
         }
-        Err(KeySlotError::Missing) => return Err(RpcError::invalid("This key no longer exists.").with_detail_code("not_found")),
+        Err(KeySlotError::Missing) => {
+            let msg = if crate::translate::prefers_turkish(ctx) { "Bu anahtar artık yok." } else { "This key no longer exists." };
+            return Err(RpcError::invalid(msg).with_detail_code("not_found"));
+        }
     };
     stamp_key(ctx, provider, &info.label).await;
     // A custom server saved without a key: from now on its key has to be sent.
@@ -451,11 +359,11 @@ pub(crate) async fn probe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let mut entry = json!({ "label": st.config.display_name, "status": status, "latencyMs": ms });
     if let Some(e) = &st.last_error {
-        entry["error"] = json!(e);
+        entry["error"] = json!(pm_mcp::mask_urls_in(e));
     }
     let mut out = json!({ "provider": provider, "status": status, "latencyMs": ms, "results": [entry] });
     if let Some(e) = &st.last_error {
-        out["error"] = json!(e);
+        out["error"] = json!(pm_mcp::mask_urls_in(e));
     }
     Ok(out)
 }
@@ -479,35 +387,6 @@ mod tests {
         }
         for bad in ["\u{202E}krow", "wo\u{200B}rk", "en\u{2060}v", "\u{3164}", "\u{301}", &"ş".repeat(41)] {
             assert!(!valid_label(bad), "{bad:?}");
-        }
-    }
-
-    #[test]
-    fn labels_that_look_the_same_have_one_form() {
-        for (a, b) in [
-            ("kişisel", "kis\u{327}isel"),
-            ("ÇĞİÖŞÜ", "C\u{327}G\u{306}I\u{307}O\u{308}S\u{327}U\u{308}"),
-            ("çğöşü", "c\u{327}g\u{306}o\u{308}s\u{327}u\u{308}"),
-            ("iş", "i\u{307}s\u{327}"),
-            // more than one mark, half composed, and in another order
-            ("ế", "e\u{302}\u{301}"),
-            ("ế", "ê\u{301}"),
-            ("ệ", "ẹ\u{302}"),
-            ("ệ", "e\u{302}\u{323}"),
-            ("a\u{327}\u{301}", "á\u{327}"),
-            // spaces of another kind or number
-            ("work key", "work\u{A0}key"),
-            ("work key", "work  key"),
-            ("work key", "work\u{2009}key"),
-            ("work key", "work\u{3000} key"),
-        ] {
-            assert_eq!(label_form(a), label_form(b), "{a:?} {b:?}");
-        }
-        for (a, b) in [("kişisel", "kisisel"), ("iş", "İŞ"), ("ı", "i"), ("ş", "ș"), ("i\u{307}\u{301}", "í"), ("e\u{302}\u{301}", "e\u{301}\u{302}"), ("work", "Work"), ("work key", "workkey")] {
-            assert_ne!(label_form(a), label_form(b), "{a:?} {b:?}");
-        }
-        for (_, _, pairs) in COMPOSED {
-            assert_eq!(pairs.chars().count() % 2, 0, "{pairs}");
         }
     }
 

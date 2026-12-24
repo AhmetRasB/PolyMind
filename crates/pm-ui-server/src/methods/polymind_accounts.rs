@@ -189,7 +189,7 @@ fn key_value(k: &KeyInfo) -> Value {
         "priority": k.priority,
         "enabled": k.enabled,
         "cooldownUntil": k.cooldown_until,
-        "lastError": k.last_error,
+        "lastError": k.last_error.as_deref().map(pm_mcp::mask_urls_in),
         "fromEnv": k.label == "env",
     })
 }
@@ -253,8 +253,7 @@ fn provider_value(st: &ProviderStatus) -> Value {
         "kind": enum_str(c.kind),
         "tier": enum_str(c.tier),
         "auth": enum_str(c.auth),
-        // an address an older version saved may hold characters nobody can see: written out, not drawn
-        "baseUrl": c.base_url.as_deref().map(|u| pm_mcp::escape_hidden(&pm_mcp::mask_url(u))),
+        "baseUrl": c.base_url.as_deref().map(shown_address),
         "signupUrl": c.signup_url,
         "docsUrl": c.docs_url,
         "description": c.description,
@@ -304,10 +303,24 @@ async fn test_provider(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "provider": provider_out(ctx, &st), "ok": st.health == ProviderHealth::Ok, "latencyMs": ms, "error": st.last_error.as_deref().map(pm_mcp::mask_urls_in) }))
 }
 
-/// Whether an address holds a secret: a user name and password, or a key in its query (`?api_key=...`). The mask an
-/// older saved address is shown with counts as well: sent back, it must not be saved as the address.
+/// The address of a provider as it is shown. One an older version saved may hold characters nobody can see: written out,
+/// not drawn.
+fn shown_address(url: &str) -> String {
+    pm_mcp::escape_hidden(&pm_mcp::mask_url(url))
+}
+
+/// Whether an address holds a secret that belongs in the key field: a user name and password, or a key in its query
+/// (`?api_key=...`). The mask an older saved address is shown with counts as well: sent back, it must not be saved as the
+/// address. A part of the path that looks like a key is allowed: it may be an account id the address needs. (It is hidden
+/// where the address is shown.)
 fn secret_in_url(url: &str) -> bool {
-    url.contains(pm_mcp::MASK) || pm_mcp::mask_url(url) != url
+    let start = url.find("://").map_or(0, |i| i + 3);
+    let end = url[start..].find(['?', '#']).map_or(url.len(), |i| start + i);
+    // plain parts of the path say nothing; one with another sign in it may belong to a password or an inner address
+    let plain = |part: &str| !part.is_empty() && !part.ends_with(':') && part.chars().all(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | ':'));
+    let parts: Vec<&str> = url[start..end].split('/').enumerate().map(|(i, part)| if i > 0 && plain(part) { "x" } else { part }).collect();
+    let rest = format!("{}{}{}", &url[..start], parts.join("/"), &url[end..]);
+    url.contains(pm_mcp::MASK) || pm_mcp::mask_url(&rest) != rest
 }
 
 /// The host of an http(s) URL, lower-cased, without user info, port or IPv6 brackets.
@@ -370,7 +383,16 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if existing.is_some() && p_bool(p, "isNew") == Some(true) {
         return Err(RpcError::invalid(format!("a provider with the id '{id}' already exists")).with_detail_code("provider_exists"));
     }
-    let base = req_str(p, "baseUrl")?.trim().trim_end_matches('/').to_string();
+    let mut base = req_str(p, "baseUrl")?.trim().trim_end_matches('/').to_string();
+    // sent back as it was shown, it is the saved one
+    if let Some(saved) = existing.as_ref().and_then(|s| s.config.base_url.as_deref()) {
+        if base == shown_address(saved).trim_end_matches('/') {
+            base = saved.trim_end_matches('/').to_string();
+        } else if base.contains(pm_mcp::MASK) {
+            let msg = say(ctx, "the address has a hidden part; type the whole address again", "adresin gizlenmiş bir bölümü var; adresin tamamını yeniden yazın");
+            return Err(RpcError::invalid(msg).with_detail_code("address_masked"));
+        }
+    }
     let bad_address = || {
         let msg = say(ctx, "baseUrl must start with http:// or https://", "adres http:// ya da https:// ile başlamalı ve boşluk içermemeli");
         RpcError::invalid(msg).with_detail_code("url_invalid")
@@ -459,7 +481,7 @@ async fn save_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = req_str(p, "id")?;
-    let (reset, cleaned);
+    let (reset, mut cleaned);
     {
         let _g = ctx.config_lock.lock().await;
         let st = status_of(ctx, id).await?;
@@ -468,7 +490,9 @@ async fn delete_custom(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         // read first: when that fails, nothing has changed yet
         let users = model_users(ctx).await?;
+        let (projects, pins) = super::polymind_council::users_of_provider(ctx, id).await?;
         (reset, cleaned) = forget_provider(ctx, id, users).await?;
+        (cleaned.council_projects_using, cleaned.council_pins_using) = (projects, pins);
         ctx.deps.router.delete_custom_provider(id).await?;
     }
     if !reset.is_empty() {
@@ -521,6 +545,10 @@ struct Cleaned {
     channels_using: Vec<String>,
     templates_using: Vec<String>,
     agents_using: Vec<String>,
+    /// Projects one of whose council roles is a model on it (the default roles by a name of their own).
+    council_projects_using: Vec<String>,
+    /// Names of the council's CLI agents whose pinned model is written as one of its models.
+    council_pins_using: Vec<String>,
 }
 
 /// Everything outside the settings that is saved with a model of its own: its name and that model.
@@ -530,6 +558,17 @@ struct ModelUsers {
     channels: Vec<(String, RouteTarget)>,
     templates: Vec<(String, RouteTarget)>,
     agents: Vec<(String, RouteTarget)>,
+}
+
+impl ModelUsers {
+    /// The names of those whose model `uses` picks: automations, channels, templates, agents.
+    fn names(self, uses: impl Fn(&RouteTarget) -> bool) -> [Vec<String>; 4] {
+        [self.automations, self.channels, self.templates, self.agents].map(|list| {
+            let mut names: Vec<String> = list.into_iter().filter(|(_, t)| uses(t)).map(|(name, _)| name).collect();
+            names.sort();
+            names
+        })
+    }
 }
 
 /// Where channels (the gateway and `feat_channels.rs`) and templates (`feat_system.rs`) are saved. Only read here.
@@ -588,18 +627,12 @@ async fn forget_provider(ctx: &Arc<UiCtx>, id: &str, users: ModelUsers) -> Resul
         }
     }
 
-    let using = |list: Vec<(String, RouteTarget)>| {
-        let uses = |t: &RouteTarget| match t {
-            RouteTarget::Model { model, fallbacks } => on_it(model) || fallbacks.iter().any(on_it),
-            RouteTarget::Preset { slug } => done.presets_without_model.contains(slug),
-            RouteTarget::Auto { .. } => false,
-        };
-        let mut names: Vec<String> = list.into_iter().filter(|(_, t)| uses(t)).map(|(name, _)| name).collect();
-        names.sort();
-        names
-    };
-    let (automations, channels, templates, agents) = (using(users.automations), using(users.channels), using(users.templates), using(users.agents));
-    (done.automations_using, done.channels_using, done.templates_using, done.agents_using) = (automations, channels, templates, agents);
+    let names = users.names(|t| match t {
+        RouteTarget::Model { model, fallbacks } => on_it(model) || fallbacks.iter().any(on_it),
+        RouteTarget::Preset { slug } => done.presets_without_model.contains(slug),
+        RouteTarget::Auto { .. } => false,
+    });
+    [done.automations_using, done.channels_using, done.templates_using, done.agents_using] = names;
 
     let reset = reset_defaults(ctx, |t| match t {
         RouteTarget::Model { model, .. } => on_it(model),
@@ -1338,13 +1371,15 @@ async fn presets_save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 
 async fn presets_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let slug = req_str(p, "slug")?;
-    let reset;
+    let (reset, users);
     {
         let _g = ctx.config_lock.lock().await;
         if !ctx.deps.router.list_presets().await?.iter().any(|x| x.slug == slug) {
             let shown: String = clean_line(slug).chars().take(48).collect();
             return Err(RpcError::invalid(format!("not found: preset '{shown}'")).with_detail_code("not_found"));
         }
+        // read first: when that fails, nothing has changed yet
+        users = model_users(ctx).await?;
         reset = reset_defaults(ctx, |t| matches!(t, RouteTarget::Preset { slug: s } if s == slug)).await?;
         ctx.deps.router.delete_preset(slug).await?;
     }
@@ -1353,7 +1388,12 @@ async fn presets_delete(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     }
     ctx.emit_event("chat.metadata.changed", json!({ "agentId": crate::convert::MAIN_AGENT }));
     changed(ctx, "routing");
-    Ok(json!({ "slug": slug, "deleted": true, "defaultsReset": reset }))
+    // They keep the preset, for the user to pick another model, as when a provider is deleted.
+    let [automations, channels, templates, agents] = users.names(|t| matches!(t, RouteTarget::Preset { slug: s } if s == slug));
+    Ok(json!({
+        "slug": slug, "deleted": true, "defaultsReset": reset,
+        "automationsUsing": automations, "channelsUsing": channels, "templatesUsing": templates, "agentsUsing": agents,
+    }))
 }
 
 #[cfg(test)]
@@ -1411,6 +1451,15 @@ mod tests {
         }
         for ok in ["https://example.com/v1/@user", "https://example.com?x=a@b", "https://example.com/v1", "https://example.com/v1?api-version=2024-10"] {
             assert!(!secret_in_url(ok), "{ok}");
+        }
+        // S2-213: an account id in the path is a part of the address; it is hidden where the address is shown
+        let id = "0123456789abcdef".repeat(2);
+        for ok in [format!("https://example.com/client/v4/accounts/{id}/ai/v1"), format!("https://example.com/s/{id}")] {
+            assert!(!secret_in_url(&ok), "{ok}");
+            assert!(!super::shown_address(&ok).contains(&id), "{ok}");
+        }
+        for bad in [format!("https://user:pw/{id}@example.com/v1"), format!("https://example.com/{id}/v1?token=x1"), format!("https://example.com/{id}/https://user:pw@example.org/")] {
+            assert!(secret_in_url(&bad), "{bad}");
         }
     }
 

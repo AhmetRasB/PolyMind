@@ -636,6 +636,41 @@ async fn load_roles(ctx: &Arc<UiCtx>, project_path: Option<&str>) -> (RoleConfig
     (default_roles(&av), "builtin")
 }
 
+/// Who in the council names a model of the provider `id`, for the notice after it is deleted: the projects with such a
+/// role (the default roles as an entry of their own), and the CLI agents whose pinned model is written `<id>/<model>`.
+/// A role that is an agent (`alias:`) is not here: that agent is named itself.
+pub(super) async fn users_of_provider(ctx: &UiCtx, id: &str) -> Result<(Vec<String>, Vec<String>), RpcError> {
+    let store = &ctx.deps.store;
+    let on_it = |member: &str| matches!(MemberRef::parse(member), MemberRef::Model(m) if m.split_once('/').is_some_and(|(p, _)| p == id));
+    let named: Vec<(String, String)> = store.list_projects().await?.into_iter().map(|p| (project_key(&p.path.to_string_lossy()), p.name)).collect();
+    let saved = store.kv_list(KV_ROLES).await?;
+    let mut projects = Vec::new();
+    for (key, roles) in &saved {
+        let Ok(cfg) = serde_json::from_value::<RoleConfig>(roles.clone()) else { continue };
+        if !ROLE_ORDER.iter().any(|r| cfg.member_for(r).is_some_and(on_it)) {
+            continue;
+        }
+        if key == KV_ROLES {
+            projects.push(if crate::translate::prefers_turkish(ctx) { "Varsayılan konsey rolleri" } else { "Default council roles" }.to_string());
+        } else if let Some(path) = key.strip_prefix(KV_ROLES).and_then(|k| k.strip_prefix('/')) {
+            let now = project_key(path);
+            // roles an older version saved, replaced since under the project's real path
+            if now != path && saved.iter().any(|(k, _)| k.strip_prefix(KV_ROLES).and_then(|k| k.strip_prefix('/')) == Some(now.as_str())) {
+                continue;
+            }
+            // (the key is in lower case: only a project Polymind knows has its name as written)
+            let name = named.iter().find(|(k, _)| *k == now).map(|(_, n)| n.as_str());
+            projects.push(name.unwrap_or_else(|| now.rsplit('/').next().unwrap_or(&now)).to_string());
+        }
+    }
+    projects.sort();
+    projects.dedup();
+    let pins = load_pins(ctx).await;
+    let pinned = |m: &str| m.split_once('/').is_some_and(|(p, _)| p == id);
+    let agents = agent_metas().iter().filter(|a| pins.get(a.id).is_some_and(|m| pinned(m))).map(|a| a.name.to_string()).collect();
+    Ok((projects, agents))
+}
+
 // ------------------------------------------------------------ availability
 
 #[allow(clippy::type_complexity)] // per-agent cache: (checked at, availability)

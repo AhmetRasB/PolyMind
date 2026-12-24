@@ -943,6 +943,7 @@ async fn deleting_a_custom_provider_takes_it_out_of_every_setting() {
             "id": "lab", "deleted": true, "defaultsReset": ["planModel"], "routingCleaned": ["only", "order"], "fallbacksCleaned": ["model"],
             "aliasesChanged": ["next", "tail"], "aliasesRemoved": ["only"], "presetsChanged": ["mixed"], "presetsWithoutModel": ["dead"],
             "automationsUsing": [], "channelsUsing": [], "templatesUsing": [], "agentsUsing": [],
+            "councilProjectsUsing": [], "councilPinsUsing": [],
         })
     );
     let routing = c.request("polymind.routing.get", json!({})).await;
@@ -1345,4 +1346,147 @@ async fn a_key_is_found_by_every_spelling_of_its_label() {
     let r = c.request("models.authLogout", json!({ "provider": "groq", "profileIds": [two, one] })).await;
     assert_eq!(r["removedProfiles"], json!([one]));
     assert_eq!(labels().await, ["b"]);
+}
+
+/// S2-249: the answer names the key that was removed, and a refused name is worded in the language of the window.
+#[tokio::test]
+async fn secrets_answer_with_the_saved_label_in_the_language_of_the_window() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let (one, two) = ("work ş1", "work\u{A0}s\u{327}1");
+    let add = |label: &str| json!({ "provider": "groq", "apiKey": "fake-qa-lang-1", "label": label, "isNew": true });
+    c.request("polymind.keys.add", add(one)).await;
+    for label in [one, two] {
+        let r = c.request_raw("polymind.keys.add", add(label)).await;
+        assert_eq!(r["error"]["details"]["code"], "key_exists", "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("already exists"), "{r}");
+        let r = tr.request_raw("polymind.keys.add", add(label)).await;
+        assert_eq!(r["error"]["details"]["code"], "key_exists", "{r}");
+        assert!(r["error"]["message"].as_str().unwrap().contains("adlı bir anahtar zaten var"), "{r}");
+    }
+    let r = c.request("polymind.secrets.remove", json!({ "provider": "groq", "label": two })).await;
+    assert_eq!(r, json!({ "provider": "groq", "label": one, "removed": true }));
+    let r = tr.request_raw("polymind.secrets.set", json!({ "provider": "groq", "apiKey": "fake-qa-lang-2", "label": one, "replace": true })).await;
+    assert_eq!((r["error"]["details"]["code"].as_str(), r["error"]["message"].as_str()), (Some("not_found"), Some("Bu anahtar artık yok.")), "{r}");
+}
+
+/// S2-213: an account id in the path is a part of the address. It is not shown, and comes back when the form is saved.
+#[tokio::test]
+async fn a_custom_address_with_an_account_id_in_its_path_is_hidden_and_kept() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let id = "0a1b2c3d".repeat(4);
+    let real = format!("https://example.invalid/client/v4/accounts/{id}/ai/v1");
+    let save = |url: &str, name: &str| json!({ "id": "lab", "displayName": name, "baseUrl": url, "models": ["m"] });
+    let r = c.request("polymind.providers.saveCustom", save(&real, "One")).await;
+    assert!(!r.to_string().contains(&id), "{r}");
+    let list = c.request("polymind.providers.list", json!({})).await;
+    assert!(!list.to_string().contains(&id));
+    let shown = provider(&list, "lab")["baseUrl"].as_str().unwrap().to_string();
+    assert_eq!(shown, format!("https://example.invalid/client/v4/accounts/{}/ai/v1", pm_mcp::MASK));
+
+    let address = || async { h.router.list_providers().await.into_iter().find(|s| s.config.id == "lab").map(|s| (s.config.display_name, s.config.base_url.unwrap())).unwrap() };
+    c.request("polymind.providers.saveCustom", save(&shown, "Two")).await;
+    assert_eq!(address().await, ("Two".to_string(), real.clone()));
+    // changed around the mask, nobody knows the real address; the mask of another server is no address either
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let r = tr.request_raw("polymind.providers.saveCustom", save(&shown.replace("example", "other"), "Three")).await;
+    assert_eq!(r["error"]["details"]["code"], "address_masked", "{r}");
+    assert!(r["error"]["message"].as_str().unwrap().contains("adresin tamamını"), "{r}");
+    let r = c.request_raw("polymind.providers.saveCustom", json!({ "id": "lab2", "baseUrl": shown })).await;
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(address().await, ("Two".to_string(), real));
+}
+
+/// S2-213: the same for the address of a tool server, in the list, the settings document and the edit form.
+#[tokio::test]
+async fn a_token_in_the_path_of_a_tool_server_is_hidden_and_kept() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let token = "aB3dE5fG7hJ9kL1mN3pQ";
+    let real = format!("https://example.invalid/s/{token}/sse");
+    // switched off: nothing is connected
+    let doc = |url: &str, secs: u32| json!({ "raw": json!({ "mcp": { "servers": { "hooked": { "enabled": false, "transport": "sse", "url": url, "timeoutSecs": secs } } } }).to_string() });
+    let r = c.request("config.patch", doc(&real, 20)).await;
+    assert!(!r.to_string().contains(token), "{r}");
+    let shown = format!("https://example.invalid/s/{}/sse", pm_mcp::MASK);
+    let list = c.request("polymind.mcp.list", json!({})).await;
+    assert!(!list.to_string().contains(token) && list.to_string().contains(&shown), "{list}");
+    let conf = c.request("config.get", json!({})).await;
+    assert!(!conf.to_string().contains(token), "{conf}");
+    assert_eq!(conf["config"]["mcp"]["servers"]["hooked"]["url"], json!(shown));
+
+    // sent back as shown, in the document and in the edit form (whose review shows what will be used)
+    c.request("config.patch", doc(&shown, 30)).await;
+    let mut edit = json!({ "name": "hooked", "url": shown, "headers": { "X-Mode": "fast" } });
+    let review = c.request("polymind.mcp.updatePreview", edit.clone()).await;
+    assert!(review.to_string().contains(&real), "{review}");
+    (edit["confirmed"], edit["confirmedCommand"]) = (json!(true), review["commandLine"].clone());
+    let r = c.request("polymind.mcp.update", edit).await;
+    assert!(r["changed"] == true && !r.to_string().contains(token), "{r}");
+    let review = c.request("polymind.mcp.updatePreview", json!({ "name": "hooked" })).await;
+    assert!(review.to_string().contains(&real), "the real address is still saved: {review}");
+    // changed around the mask
+    let r = c.request_raw("config.patch", doc(&shown.replace("example", "other"), 30)).await;
+    assert_eq!(r["ok"], false, "{r}");
+}
+
+/// S2-231: council roles and pins are saved with a model of their own too.
+#[tokio::test]
+async fn deleting_a_custom_provider_names_the_council_roles_and_pins_on_it() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut tr, _) = Client::open_in(&h, "tr").await;
+    let root = tempfile::tempdir().unwrap();
+    let dir = |n: &str| {
+        let d = root.path().join(n);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    };
+    let project = Project { id: "p1".into(), name: "Özel Proje".into(), path: dir("Mine"), created_at: 1, last_opened_at: None };
+    h._store.upsert_project(&project).await.unwrap();
+    let roles = |coder: &str| json!({ "analyst": "claude", "coder": coder, "reviewer": "claude", "security": "claude", "tester": "claude" });
+    let key = |n: &str| format!("council/roles/{}", pm_council::project_key(&dir(n).to_string_lossy()));
+    h._store.kv_set(&key("Mine"), &roles("model:lab/m")).await.unwrap();
+    h._store.kv_set(&key("unlisted"), &roles("model:lab/org/m")).await.unwrap();
+    h._store.kv_set(&key("near"), &roles("model:lab2/m")).await.unwrap();
+    h._store.kv_set("council/roles", &roles("model:lab/m")).await.unwrap();
+    h._store.kv_set("council/pins", &json!({ "claude": "lab/m", "codex": "lab2/m", "grok": "lab" })).await.unwrap();
+    let add = || json!({ "id": "lab", "baseUrl": "http://localhost:5555/v1", "models": ["m"] });
+
+    c.request("polymind.providers.saveCustom", add()).await;
+    let r = c.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    assert_eq!(r["councilProjectsUsing"], json!(["Default council roles", "unlisted", "Özel Proje"]), "{r}");
+    assert_eq!(r["councilPinsUsing"], json!([pm_council::agent_meta("claude").unwrap().name]), "{r}");
+    // the roles stay as they are, for the user to change
+    assert_eq!(h._store.kv_get(&key("Mine")).await.unwrap().unwrap()["coder"], "model:lab/m");
+    tr.request("polymind.providers.saveCustom", add()).await;
+    let r = tr.request("polymind.providers.deleteCustom", json!({ "id": "lab" })).await;
+    assert_eq!(r["councilProjectsUsing"][0], "Varsayılan konsey rolleri", "{r}");
+}
+
+/// S2-231: what is saved with a preset as its model keeps it, and the answer says where.
+#[tokio::test]
+async fn deleting_a_preset_names_what_still_uses_it() {
+    let h = harness_full(Router::builtin_catalog(), true).await;
+    let (mut c, _) = Client::open(&h).await;
+    for slug in ["gone", "kept"] {
+        c.request("polymind.routing.presets.save", json!({ "slug": slug, "models": ["groq/openai/gpt-oss-120b"] })).await;
+    }
+    for (name, model) in [("Özet", "preset/gone"), ("Other", "preset/kept"), ("Model", "groq/openai/gpt-oss-120b")] {
+        c.request("cron.add", json!({ "name": name, "schedule": { "kind": "every", "everyMs": 3_600_000 }, "sessionTarget": "isolated", "payload": { "kind": "agentTurn", "message": "hi", "model": model } })).await;
+        c.request("polymind.channels.save", json!({ "kind": "telegram", "name": format!("{name} bot"), "enabled": false, "model": model })).await;
+        c.request("polymind.templates.save", json!({ "name": format!("{name} text"), "prompt": "x", "model": model })).await;
+    }
+    let agent: AgentProfile = serde_json::from_value(json!({ "id": "a1", "handle": "helper", "name": "Helper", "target": { "type": "preset", "slug": "gone" } })).unwrap();
+    h._store.upsert_agent(&agent).await.unwrap();
+    let r = c.request("polymind.routing.presets.delete", json!({ "slug": "gone" })).await;
+    assert_eq!(
+        r,
+        json!({
+            "slug": "gone", "deleted": true, "defaultsReset": [],
+            "automationsUsing": ["Özet"], "channelsUsing": ["Özet bot"], "templatesUsing": ["Özet text"], "agentsUsing": ["Helper"],
+        })
+    );
 }

@@ -407,7 +407,7 @@ async fn secrets_list(ctx: &Arc<UiCtx>) -> RpcResult {
                     "priority": k.priority,
                     "status": status,
                     "cooldownUntil": k.cooldown_until,
-                    "lastError": k.last_error.as_deref().map(|e| clip(e, 200)),
+                    "lastError": k.last_error.as_deref().map(|e| clip(&pm_mcp::mask_urls_in(e), 200)),
                     "updatedAt": stamps.get(&format!("{}/{}", c.id, k.label)),
                 })
             }).collect::<Vec<_>>(),
@@ -430,10 +430,8 @@ async fn secrets_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 async fn secrets_remove(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
-    let provider = req_str(p, "provider")?.to_string();
-    let label = req_str(p, "label")?.to_string();
-    super::polymind_accounts::dispatch(ctx, "polymind.keys.remove", p).await.unwrap_or_else(|| Err(RpcError::unavailable("keys are not available")))?;
-    Ok(json!({ "provider": provider, "label": label, "removed": true }))
+    // The answer names the key that was removed: its saved label, however the request spelled it.
+    super::polymind_accounts::dispatch(ctx, "polymind.keys.remove", p).await.unwrap_or_else(|| Err(RpcError::unavailable("keys are not available")))
 }
 
 async fn secrets_test(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {

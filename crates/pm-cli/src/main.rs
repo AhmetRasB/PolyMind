@@ -553,6 +553,20 @@ fn check_label(label: &str) -> Result<String, String> {
         .ok_or_else(|| format!("a key label needs 1 to {KEY_LABEL_MAX} characters, no invisible characters, and cannot be \"env\""))
 }
 
+/// `keys add`: a label that looks like a saved one replaces that key (the router compares them). Returns what to print.
+async fn store_key(router: &Router, provider: &str, label: &str, key: &str) -> Result<String, String> {
+    let info = router.add_key(provider, label, key).await.map_err(|e| e.to_string())?;
+    Ok(format!("stored key '{}' for {provider}: {}", info.label, info.masked))
+}
+
+/// `keys rm`: the label may be written another way than the saved one. Returns what to print.
+async fn delete_key(router: &Router, provider: &str, label: &str) -> Result<String, String> {
+    let keys = router.list_providers().await.into_iter().find(|p| p.config.id == provider).map(|p| p.keys).unwrap_or_default();
+    let label = pm_router::saved_label(&keys, label).unwrap_or(label);
+    router.remove_key(provider, label).await.map_err(|e| e.to_string())?;
+    Ok(format!("removed key '{label}' of {provider}"))
+}
+
 async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
     match cmd {
         KeysCmd::Add { provider, label } => {
@@ -560,8 +574,7 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
             let provider = ensure_provider(app, &provider).await?;
             let label = check_label(&label)?;
             let key = read_secret(&provider)?;
-            let info = app.router.add_key(&provider, &label, &key).await.map_err(|e| e.to_string())?;
-            outln!("stored key '{}' for {provider}: {}", info.label, info.masked)
+            outln!("{}", store_key(&app.router, &provider, &label, &key).await?)
         }
         KeysCmd::List { provider } => {
             let provider = match provider.as_deref() {
@@ -592,9 +605,7 @@ async fn cmd_keys(app: &App, cmd: KeysCmd) -> Result<(), String> {
             // `keys add` stores provider and label normalised; match that here.
             let provider = ensure_provider(app, &provider).await?;
             // Not `check_label`: a label an older version stored must stay removable.
-            let label = label.trim().to_string();
-            app.router.remove_key(&provider, &label).await.map_err(|e| e.to_string())?;
-            outln!("removed key '{label}' of {provider}")
+            outln!("{}", delete_key(&app.router, &provider, label.trim()).await?)
         }
     }
 }
@@ -774,6 +785,46 @@ mod tests {
         }
         assert!(check_label(&"ş".repeat(40)).is_ok(), "40 letters, not 40 bytes");
         assert!(check_label(&"ş".repeat(41)).is_err());
+    }
+
+    /// Every provider it builds has no models and answers nothing, so no test reaches the network.
+    struct NoProviders;
+    struct NoProvider(ProviderConfig);
+
+    #[async_trait::async_trait]
+    impl Provider for NoProvider {
+        fn config(&self) -> &ProviderConfig {
+            &self.0
+        }
+        async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
+            Ok(vec![])
+        }
+        async fn chat_stream(&self, _: ChatRequest, _: CancellationToken) -> Result<ChatStream, ProviderError> {
+            Err(ProviderError::network("no network in tests"))
+        }
+    }
+
+    impl ProviderFactory for NoProviders {
+        fn build(&self, cfg: &ProviderConfig, _: Option<String>) -> Arc<dyn Provider> {
+            Arc::new(NoProvider(cfg.clone()))
+        }
+    }
+
+    /// S2-229: another spelling of a saved label is that key, in the command line tool too.
+    #[tokio::test]
+    async fn keys_add_and_rm_find_a_label_in_another_spelling() {
+        // one hosted provider: nothing on this machine is looked for
+        let catalog = r#"[{ "id": "lab", "displayName": "Lab", "kind": "openai_compatible", "tier": "free", "auth": "api_key" }]"#;
+        let router = Router::new(SqliteStore::open_in_memory().unwrap(), Arc::new(pm_router::MemorySecrets::new()), Arc::new(NoProviders), catalog).await.unwrap();
+        let labels = || async { router.list_providers().await.into_iter().flat_map(|p| p.keys).map(|k| k.label).collect::<Vec<_>>() };
+        store_key(&router, "lab", "iş ğ", "fake-one").await.unwrap();
+        let said = store_key(&router, "lab", "is\u{327}\u{A0}g\u{306}", "fake-two").await.unwrap();
+        assert!(said.starts_with("stored key 'iş ğ' for lab") && !said.contains("fake-two"), "{said}");
+        assert_eq!(labels().await, ["iş ğ"], "replaced, not added");
+        store_key(&router, "lab", "is g", "fake-three").await.unwrap();
+        assert_eq!(delete_key(&router, "lab", "is\u{327} g\u{306}").await.unwrap(), "removed key 'iş ğ' of lab");
+        assert_eq!(labels().await, ["is g"]);
+        assert!(delete_key(&router, "lab", "iş ğ").await.is_err());
     }
 
     struct ClosedPipe;

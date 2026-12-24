@@ -42,9 +42,8 @@ cargo run -p pm-ui-server --example ui_dev -- --demo --port 18999   # UI in a br
 
 - Never run `cargo clean`. The target directory is shared; if you see "Blocking waiting for file lock", wait.
 - Tests must not hit the network.
-- `--demo` is not yet free of side effects: until roadmap tasks S2-12 and S2-13 are done, approving a local runtime
-  install or toggling an MCP server in demo mode can run real commands (for example `brew install`). Do not approve
-  installs in demo mode.
+- Use `--demo` for clicking through the UI, never the server without it (that one reads the real OS keychain). In demo
+  mode local runtime installs and MCP servers start no program and open no connection.
 - Turkish text workflow (translation memory, overrides, coverage check): see CONTRIBUTING.md.
 
 ## Hard rules

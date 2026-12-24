@@ -424,12 +424,12 @@ Other selectors (older-page paging): `offset`, `messageId`, `sessionId`, `cursor
 
 ### A.1.3 chat.abort  (scope write)
 Params (`ChatAbortParamsSchema`): `{sessionKey, agentId?, runId?, sessionId?, userInitiated?, discardPendingInput?, preserveSideRuns?}`.
-Result: `{"ok":true,"aborted":true|false,"runIds":["..."]}`.
+Result: `{"ok":true,"aborted":true|false,"runIds":["..."]}`. PolyMind adds `removedRunIds`; see "Stopping a run" in 7.2.
 UI chooses the method in `ui/src/pages/chat/chat-abort-request.ts`: `sessions.abort` when `intent.runId===null || sessionAbortable`, else `chat.abort`. If result `aborted===false` the UI refreshes history instead of waiting for an `aborted` event. After a successful abort the server must emit `chat` state `aborted` for the run (A.3.5).
 
 ### A.1.4 sessions.abort  (scope write)
 Params (`SessionsAbortParamsSchema`): `{key?, runId?, agentId?, clearQueued?, userInitiated?}`.
-Result: `{"ok":true,"abortedRunId":"run1"|null,"status":"aborted"|"no-active-run"}`. UI refreshes history when `abortedRunId===null` or `status==="no-active-run"`.
+Result: `{"ok":true,"abortedRunId":"run1"|null,"status":"aborted"|"no-active-run"}`. UI refreshes history when `abortedRunId===null` or `status==="no-active-run"`. PolyMind adds `removedRunIds`; see "Stopping a run" in 7.2.
 Implement both abort methods onto the same internal cancel.
 
 ### A.1.5 chat.inject  (scope admin, UNADVERTISED)
@@ -657,9 +657,9 @@ Streams the UI uses:
 
 **stream "usage"**: `data.outputTokens`, `data.usageReport.state`. OPT.
 
-**stream "compaction"**: `data.phase` (`start`|`end`|`context_bounded`...) -> banner. OPT.
+**stream "compaction"**: `data.phase` (`start`|`end`|`context_bounded`...) -> banner. OPT. PolyMind: only `end`, for a compaction that was done, see "Notices of a run" in 7.3.
 
-**stream "notice"**: `data.phase` `chat_error` (becomes chat error), `provider_policy`, `warning` (toast). OPT.
+**stream "notice"**: `data.phase` `chat_error` (becomes chat error), `provider_policy`, `warning` (toast). OPT. PolyMind sends `warning` and `info`, see "Notices of a run" in 7.3.
 
 Other streams (`fallback`, `codex_app_server.guardian`, ...) IGN.
 
@@ -790,7 +790,7 @@ Response fields: `hasMore:boolean`, `olderCursor:string` (opaque, `history-page:
 - If `hasMore:false`/absent the UI never asks for older pages. A server may return the entire transcript (bounded by maxBytes) with `completeSnapshot:true`, `hasMore:false` for small chats. Guard against infinite loops: if `hasMore && olderCursor === requestedCursor` the UI aborts the loop (`chat-older-history-page.ts` ~L213).
 - Held-gap logic (`chat-history-held-gap.ts`) uses `totalMessages - nextOffset` arithmetic: keep `totalMessages` and `nextOffset` consistent (nextOffset = count of messages newer than... i.e. number of messages already delivered from the newest end) when you return them; if unsure, omit `totalMessages`/`nextOffset` and send only `hasMore`+`olderCursor`.
 - `pendingInputs` page (`ChatPendingInputsPage`): `{items:[{runId,messageId?,text,...}],total,queuedCount?,nextBefore?}`; OPT (default empty). `inputReceipts`/`inputConsumptions` OPT.
-- `inFlightRun` (REQ for correct reload mid-run): `{runId, text?:string, textThroughEventSeq?:int, startedAt?:ms, events?:[agent-like tool events], plan?}`. When the UI reconnects or a second window loads history during a run, it seeds the streaming bubble from `inFlightRun.text` and continues from chat deltas with `seq > textThroughEventSeq`. Send it whenever `sessionInfo.hasActiveRun===true`; omit otherwise. If you omit it during an active run, the UI shows an idle-looking transcript until the next delta, then hits "missing baseline" unless deltas carry `message` (another reason to send cumulative `message` on every delta).
+- `inFlightRun` (REQ for correct reload mid-run): `{runId, text?:string, textThroughEventSeq?:int, startedAt?:ms, events?:[agent-like tool events], plan?}`. When the UI reconnects or a second window loads history during a run, it seeds the streaming bubble from `inFlightRun.text` and continues from chat deltas with `seq > textThroughEventSeq`. Send it whenever `sessionInfo.hasActiveRun===true`; omit otherwise. If you omit it during an active run, the UI shows an idle-looking transcript until the next delta, then hits "missing baseline" unless deltas carry `message` (another reason to send cumulative `message` on every delta). PolyMind: right after a start `inFlightRun` has an empty `text` and no `textThroughEventSeq`, see "A chat that is running" in 7.2.
 
 ### A.4.5 `chat.history` while a run is active - consistency rule
 The history snapshot must not include the in-flight assistant message in `messages` (it is represented by `inFlightRun.text`); user message of the active run IS in `messages`. After the run completes the persisted assistant message appears in messages and `inFlightRun` disappears.
@@ -1426,7 +1426,7 @@ Legend: CORE = needed for a usable first release; OPT = optional, UI degrades gr
 | `status` | Status summary used by status/debug (`StatusSummary`) | err | OPT | any object |
 | `system.info` (read/admin) | version/build/host info in Settings > About and sidebar | gated (`UI/lib/system-info.ts:30`) | OPT | `{version, ...}` see `UI/lib/system-info.ts` for fields |
 | `system-presence`, `presence.activity`, `last-heartbeat`, `heartbeat` event | presence list & last heartbeat in sidebar/Debug | cap `presence-on-demand`; err ignored | OPT | `[]` / `null` |
-| `usage.status` | provider usage/quota windows (`UsageSummary`) in Model providers/ Usage; `provider-usage-request.ts` | err ignored | OPT | `{providers:[]}`; Polymind has no billing (AGENT_RULES #7) -> STUB |
+| `usage.status` | provider usage/quota windows (`UsageSummary`) in Model providers/ Usage; `provider-usage-request.ts` | err ignored | OPT | `{providers:[]}`; Polymind has no billing (AGENT_RULES, hard rule 1) -> STUB |
 | `sessions.usage*`, `codex.accountUsage` | Usage page (tokens/cost per session; Part B/A) | gated `canCallGatewayMethod("sessions.usage")` | OPT | can feed from `pm-store` usage records |
 | `logs.tail` | Logs page tail | err on page | OPT | return `{lines:[],cursor}` or unadvertise; (shape: `GP/schema/logs-chat.ts` LogsTail*) |
 | `doctor.memory.status` | Memory settings/agent memory panel | panel "denied" (`settings-access.ts:29`) | STUB | unadvertise |
@@ -1524,7 +1524,7 @@ always on while the app runs.
 | `runId` | `run_id` | `chat.send.idempotencyKey` **is** the runId the UI expects in every event. `Engine::send` generates its own id, so keep a map `idempotencyKey <-> engine run_id` and rewrite `runId` on all outgoing events (also dedupe replays: same key -> `{status:"in_flight"|"ok"}`). Sub-agent runs have their own run_id (use it verbatim). |
 | message `__openclaw.id` / `seq` | `Message.id` / index in `Store::list_messages` (1-based, ascending) | stable across reloads. |
 | model ref | `ModelRef` `provider/id` | same string. Extras: `polymind/auto` = `RouteTarget::Auto{tags}`; `preset/<slug>` = `RouteTarget::Preset`. `models.list` publishes these two kinds as pseudo-models. |
-| `permissionMode` | `SessionMeta.mode` (Plan/Act) + `AutoApprove` | `read-only` = Plan; `guarded` = Act with prompts; `workspace` = Act + auto-approve project edits/reads; `full` = `yolo`. Patch maps to `Engine::set_mode` + `SessionMeta.auto_approve`. |
+| `permissionMode` | `SessionMeta.mode` (Plan/Act) + `AutoApprove` | `read-only` = Plan; `guarded` = Act with prompts; `workspace` = Act + auto-approve project edits/reads; `full` = `yolo`. Every mode stores the chat's own rules, `read-only` and `guarded` too. `null` in `sessions.create` is the same as leaving it out; in `sessions.patch` it takes the chat's own rules off. See "Permission mode of a chat" in 7.2. |
 | `projectId` / `workspaceDir` | `Project.id` / `Project.path` (+ `SessionMeta.cwd`) | |
 | `spawnedBy` / `parentSessionKey` | `SessionMeta.parent_id` (SubChat / SubAgent kinds) | |
 | `kind` (row) | `"direct"` for every Polymind kind (`Chat/SubChat/SubAgent/Compare/Team`); `"global"` only for key `global` | Compare/Team extras travel in `row.tags`/custom fields (UI ignores unknown row fields: rows are `additionalProperties:true`). |
@@ -1781,24 +1781,40 @@ events are `EVENTS` in the same file. Remote access (`polymind.remote.*`) is in 
 | `chat.send` | adds `retryMessageId`, `retryRemoves?` | `{runId, status}` | Answers a stored user message again in its place (see below the table). Without `retryMessageId` it is A.1.1. |
 | `polymind.window.setLanguage` | `{locale}` | `{locale}` | Changes the language of this connection only (`connect.locale` names the first one). Requests after it and events use the new language. No usable `locale`: code `locale_required`. Answered in `conn.rs`, so it is not in `METHODS`, but `hello-ok` lists it. |
 | `polymind.meetings.cancelSummary` | `{id}` | `{cancelled}` | `false` when no summary was being written. The waiting `polymind.meetings.summarize` call fails with `SUMMARY_CANCELLED`. A second `summarize` for the same meeting fails with `SUMMARY_RUNNING`. |
+| `polymind.meetings.cancelTranscription` | `{id}` | `{meeting, cancelled}` | `cancelled` is `false` when no transcription was running or being prepared. One that is still being prepared (a large file is copied) stops too: the waiting `polymind.meetings.transcribe` call then fails with `TRANSCRIPTION_CANCELLED`. |
+| `polymind.meetings.jobs` | `{limit?}` | `{jobs}` | The summary jobs, newest first, for a job list such as the one of Studio; `limit` is 1 to 100, default 60. See "Summary jobs" below the table. |
+| `talk.session.create` | as before | adds `resumeToken`, `resumeWithinMs` | What a window needs to go on with its dictation after a lost connection (see "Dictation after a lost connection" below the table). |
+| `talk.session.resume` | `{sessionId, resumeToken}` | `{ok, sessionId, transcriptionSessionId, receivedBytes}` | Moves the dictation to the connection that calls. `DICTATION_NOT_FOUND`: unknown or expired session, or a wrong token. |
+| `polymind.workers.stop` | `{kind: "run"\|"council", id}` | `{kind, id, stopped}` | Stops a run without a window, or a council. A `run` that has ended, also one that ends while the call is handled, is refused with `BACKGROUND_RUN_ENDED`. For a `council` that has ended the call succeeds with `stopped: false`; an id the server does not know: `COUNCIL_UNKNOWN_RUN`. Other refusals: `BACKGROUND_RUN_KIND`, `BACKGROUND_RUN_ID_REQUIRED`. |
 | `polymind.meetings.transcribe` | adds `existingAudio: true`, `audioId?` | as before | Transcribes audio the meeting already keeps: the newest, or the recording named by `audioId`. Only the lines of that audio are replaced. An added file still replaces the whole transcript. |
-| `polymind.mcp.updatePreview` | `{name}` plus the edit: `command`, `args`, `env` (command server), `url`, `headers` (HTTP or SSE), or `params` (catalog server) | `{name, transport, commandLine, url, env, commandAvailable, changed, clearsAutoApprove, restarts}` | Saves nothing. Secret values come back masked; a masked value sent back keeps the saved one. `MCP_VALUE_NEEDED`: a hidden value must be typed again. `clearsAutoApprove`: what runs changes, and a tool of the server is approved now: by the server's own approvals, an "Always allow" of any chat, the global list or the list of a chat. A name that is only in a saved role does not count here. |
-| `polymind.mcp.update` | the same, plus `confirmed: true` and `confirmedCommand` (the preview's `commandLine`) | `{server, changed, notices?}` | When what runs changes, the approvals of its tools are cleared, also those outside the server (see "Tool approvals" below the table). |
+| `polymind.mcp.updatePreview` | `{name}` plus the edit: `command`, `args`, `env` (command server), `url`, `headers` (HTTP or SSE), or `params` (catalog server) | `{name, transport, commandLine, url, env, enabled, timeoutSecs, runsProgram, commandAvailable, changed, clearsAutoApprove, restarts}` | Saves nothing. Shows every value unmasked (see "Reviews of a tool server" below the table). A masked value sent back (as `edit` of `polymind.mcp.list` gives it) keeps the saved one, and the review shows that one in full. `MCP_VALUE_NEEDED`: a hidden value must be typed again. Other refusals: `server_no_command` (the command is empty), `server_bad_address`, `server_address_too_long`. `clearsAutoApprove`: what runs changes, and a tool of the server is approved now: by the server's own approvals, an "Always allow" of any chat, the global list, the list of a chat, or a saved role (also one nobody has). |
+| `polymind.mcp.update` | the same, plus `confirmed: true` and `confirmedCommand` (the preview's `commandLine`) | `{server, changed, notices?}` | Needs an `updatePreview` of exactly these settings from the same window, else `MCP_REVIEW_STALE`. When what runs changes, the approvals of its tools are cleared, also those outside the server (see "Tool approvals" below the table). |
 | `polymind.mcp.delete` | `{name}` | `{ok, notices?}` | The approvals of its tools go with it. |
-| `polymind.mcp.install` | `{catalogId, params?, confirmed: true, confirmedCommand}` | `{server, notices?}` | Replaces a server of the same name (`replaces` in the preview); its approvals go. |
-| `polymind.mcp.import` | `{json, names?, confirmed: true, confirmedCommands}` | `{servers, errors, notices?}` | Replaces servers of the same name; their approvals go. Which list of `json` is read: see "Server lists" below the table. |
-| `polymind.autoApprove.set` | `{scope: "global"}` or `{sessionKey}`, plus `patch` or `reset: true` | the rules | `patch.mcpToolAllowlist` replaces the list of tools that never ask. A new name in it must be a tool that a saved server lists right now, else `MCP_UNKNOWN_TOOL` (see "Tool approvals"). |
+| `polymind.mcp.installPreview` | `{catalogId, params?}` | `{name, transport, commandLine, url, env, enabled, timeoutSecs, requires, runsProgram, commandAvailable, license, homepage, replaces}` | Saves nothing. Values unmasked. |
+| `polymind.mcp.install` | `{catalogId, params?, confirmed: true, confirmedCommand}` | `{server, notices?}` | Needs an `installPreview` of exactly these settings from the same window, else `MCP_REVIEW_STALE`. Replaces a server of the same name (`replaces` in the preview); its approvals go. |
+| `polymind.mcp.importPreview` | `{json}` | `{servers, invalid}` | Saves nothing. `servers`: what can be imported, each with `env` (names and values, unmasked), `replaces`, `ignoredSettings` and `ignoredAutoApprove`. `invalid`: `{name, code, message}` of each server, or list of servers, that cannot be imported (codes below the table). When `servers` is empty and `invalid` is not, the call fails with the code of the first one. |
+| `polymind.mcp.import` | `{json, names?, confirmed: true, confirmedCommands?}` | `{servers, errors, notices?}` | Needs an `importPreview` from the same window that showed exactly these servers. `confirmedCommands` holds the `commandLine` of every chosen server with `runsProgram: true`, in any order; it may be left out only when there is none. Else: `MCP_REVIEW_STALE`. Without `names` every server is chosen. A chosen server that cannot be imported refuses the whole call with its code. Replaces servers of the same name; their approvals go. Which list of `json` is read: see "Server lists" below the table. |
+| `polymind.autoApprove.set` | `{scope: "global"}` or `{sessionKey}`, plus `patch` or `reset: true` | the rules | A call that names neither a chat nor a scope is refused with `scope_required`; it never means every chat. Other refusals: `nothing_to_change` (no `patch` and no `reset`), `bad_scope`, `bad_session_key` (blank, no text, or `sessionKey` and `key` differ), `unknown_field`, `wrong_type`, `YOLO_NOT_ACKNOWLEDGED` (`patch.yolo: true` needs `acknowledgeYolo: true`). `patch.mcpToolAllowlist` replaces the list of tools that never ask. A new name in it must be a tool that a saved server lists right now, else `MCP_UNKNOWN_TOOL` (see "Tool approvals"). |
 | `polymind.skills.uninstall` | `{name, removeServers?}` | `{ok, name, mcpServersLeft, mcpServersRemoved, notices?}` | MCP servers imported from the plugin stay unless `removeServers` is true. The approvals of removed ones go. When those cannot be removed, the call still succeeds, the servers are in `mcpServersLeft`, and `notices` has `{code: "approvals_not_removed", servers, message}`. |
-| `polymind.skills.mcpImport` | `{plugin, names, confirmed: true, confirmedCommands?, overwrite?}` | `{servers, errors, notices?}` | `commands_changed` when `confirmedCommands` is not what would run. Auto-approvals in the plugin file are ignored. Without `overwrite: true` a server that exists stays as it is, with its approvals, and is in `errors` with the code `exists`. |
+| `polymind.skills.mcpPreview` | `{plugin}` | `{plugin, servers}` | Saves nothing. Values unmasked. A server that cannot be imported is a row of `servers` with `problem` (a text in the window's language) and `problemCode` (codes below the table); one that can has `problem: null`. |
+| `polymind.skills.mcpImport` | `{plugin, names, confirmed: true, confirmedCommands?, overwrite?}` | `{servers, errors, notices?}` | Needs an `mcpPreview` of the plugin from the same window. `confirmedCommands` as in `polymind.mcp.import`: required as soon as a chosen server runs a program. `commands_changed` (here not `MCP_REVIEW_STALE`) when it is not what would run, or when a chosen server is not the one the preview showed. A chosen server that cannot be used is in `errors` with its code; the others are imported. Auto-approvals in the plugin file are ignored. Without `overwrite: true` a server that exists stays as it is, with its approvals, and is in `errors` with the code `exists`. |
 | `sessions.create`, `polymind.compare.start` | `projectId?`, `cwd?` (or `workspaceDir?`) | as before | The folder is `cwd`, or that of the project when no `cwd` is given. When it does not exist or is not a folder: `folder_not_found`, and no chat is made. A `cwd` that exists is enough, also when the project's folder is gone. Unknown `projectId`: `project_not_found`. |
 | `projects.register` | `{path, name?}` | the project | A folder that is registered already gives the project that is there, not a second one (see "Two projects in one folder" below the table). |
-| `polymind.routing.presets.delete` | `{slug}` | `{slug, deleted, defaultsReset}` | `defaultsReset` lists the settings that used the preset and were put back: `model` (now Auto), `planModel` (now the same as the default). Unknown slug: `not_found`. |
+| `polymind.providers.deleteCustom` | `{id}` | `{id, deleted, defaultsReset, routingCleaned, fallbacksCleaned, aliasesChanged, aliasesRemoved, presetsChanged, presetsWithoutModel, automationsUsing, channelsUsing, templatesUsing, agentsUsing, councilProjectsUsing, councilPinsUsing}` | Takes the provider out of the settings that name it. Every field after `deleted` is a list and always there; see "Deleting a custom provider" below the table. |
+| `polymind.roles.save` | `{id?, name, description?, autoApprove?, tools?}` | `{role, reapplied}` | `reapplied`: how many chats got other rules. `autoApprove.yolo: true` is refused with `ROLE_NO_YOLO`: a role never turns YOLO on. Other refusals: `ROLE_NAME_TAKEN`, `ROLE_BAD_TOOLS`, `ROLE_BAD_DESCRIPTION`, `ROLE_BUILTIN`, `ROLE_NOT_FOUND`, `name_required`, `name_too_long`, `name_hidden_chars`, `unknown_field`, `wrong_type`, `MCP_UNKNOWN_TOOL`. |
+| `polymind.roles.unassign` | `{kind: "agent"\|"project"\|"global", target?}` | `{kind, target, yoloStayedOff, yoloStayedOffChats, notice?}` | Taking a role away never turns YOLO on. `yoloStayedOff`: YOLO was on for every chat before the global role and is off now, or `yoloStayedOffChats` is not 0. `yoloStayedOffChats`: the number of chats that lost the role while YOLO is on for every chat; they keep asking. `notice`: a text for the user in the window's language, only when `yoloStayedOff` is true. |
+| `polymind.roles.delete` | `{id}` | `{deleted, yoloStayedOff, yoloStayedOffChats, notice?}` | `deleted` is the id. The rest as in `unassign`. `projects.remove` of a registered project answers the same three fields: the project's role goes with it. |
+| `polymind.routing.presets.delete` | `{slug}` | `{slug, deleted, defaultsReset, automationsUsing, channelsUsing, templatesUsing, agentsUsing}` | `defaultsReset` lists the settings that used the preset and were put back: `model` (now Auto), `planModel` (now the same as the default). The four `*Using` lists are always there: the names of those that still have this preset as their model. They are not changed; the user picks another model there. Unknown slug: `not_found`. |
+| `polymind.secrets.remove` | `{provider, label}` | `{provider, label, removed}` | `label` is the saved label of the key that was removed. It can differ from the one sent: a label that looks the same but is spelled with other characters (composed or combining letters) finds the key too. `polymind.keys.remove` answers the same. |
 | `approval.get` | `{id, includeReviewEvidence?}` | `{approval, canDecide?, reviewEvidence?}` | A waiting or an answered approval. `reviewEvidence` is the whole diff of a waiting edit, when asked for. |
 | `approval.resolve` | as in A.3.10 | | A decision the approval does not offer is refused with `APPROVAL_DECISION_NOT_OFFERED`; nothing changes. |
 | `device.pair.rename` | `{deviceId, label}` | `{deviceId, label}` | Names a connected screen. An empty string clears the label; more than 80 characters, line breaks or hidden characters: `DEVICE_LABEL_INVALID`. |
 
 Retry in place (`chat.send` with `retryMessageId`):
 
+* Only from the computer. A phone is refused with `REMOTE_METHOD_DENIED`, `details.reason` `param_retry`, whatever its scope: a
+  retry removes messages for good. `retryMessageId: null` is the same as leaving it out. See
+  [REMOTE_CONTRACTS.md](REMOTE_CONTRACTS.md), 4.2.
 * `sessionKey` and `idempotencyKey` are still required. `agentId` works as before; `message`, `attachments` and the
   other options are ignored.
 * Everything after the message is removed and the message is answered again. It keeps its id, text and attachments. Project
@@ -1808,6 +1824,128 @@ Retry in place (`chat.send` with `retryMessageId`):
   user, then repeat the call with `retryRemoves` set to that number. If the number changed in between, it is refused again.
 * Other refusals: `retry_message_gone` (no such user message in the chat), `retry_needs_new_message` (the text starts with `@` or
   `/`, or it is a Compare chat: send it as a new message), `session_active` (a reply is running or a message is waiting).
+* A task given to a team (stored as `[Team: <mode>] <task>`) is answered by the same members in the same mode again. For one
+  stored before the members were kept with the message, the chat's own model answers.
+* `unknown_team_member`: a member of that team no longer exists. Nothing is removed, and `retry_removes_messages` is not asked
+  first. The message names the member.
+
+Stopping a run (`chat.abort`, `sessions.abort`):
+
+* Only a run that was still going counts as stopped. When it had ended, also when its last events are still on their way,
+  nothing was stopped: `chat.abort` answers `aborted: false, runIds: []`, `sessions.abort` answers
+  `status: "no-active-run", abortedRunId: null`. Both have `ok: true`. The answer of the run is complete: read the history again
+  and do not show it as stopped.
+* `removedRunIds` (both methods) lists the waiting messages that were dropped before they ran: all of the chat with
+  `discardPendingInput: true` (`chat.abort`) or `clearQueued: true` (`sessions.abort`), else only one that `runId` names. That
+  one also counts as stopped; the others are only in `removedRunIds`.
+
+A chat that is running. `hasActiveRun: true`, `activeRunIds` and `status: "running"` hold from the moment `chat.send` answers
+`started`, in `sessionInfo` of `chat.history`, in session rows and in session events. `chat.history` then always has `inFlightRun`
+too. For a moment after the start, before the first event of the run, it is `{runId, text: "", startedAt}` without
+`textThroughEventSeq`, and `startedAt` is the time of the request. One exception: the run of a sub-agent, in the sub-agent's own
+chat, has `hasActiveRun: true` without `inFlightRun` once its events come.
+
+Summary jobs (`polymind.meetings.jobs`):
+
+* A job has the fields of a media job: `{id, meetingId, kind: "summary", prompt, model, status, progress: null, assets: [], error,
+  errorCode, createdAt, finishedAt}`. `prompt` is the title of the meeting. No text of the meeting is in it.
+* `status`: `running`, `succeeded`, `failed` or `cancelled`. `model`: the one the user picked, then the one that answered; `null`
+  while the automatic choice has not answered. `error` and `errorCode` are set for a failed job only; match on the code.
+  `SUMMARY_INTERRUPTED`: the app was closed while the summary was written.
+* A summary that is refused before a model is asked (no transcript, a bad model id) is no job. About the newest 100 jobs are kept.
+  The jobs of a meeting are deleted with it; there is no call to delete one.
+* Read the list again on `polymind.meetings.event` with `kind: "summary"` (its `part` and `parts` are the progress). Cancel with
+  `polymind.meetings.cancelSummary {id: meetingId}`.
+
+Dictation after a lost connection:
+
+* Only the connection that owns a dictation can send its audio or close it. `resumeToken` proves to a new connection that the
+  dictation is its own. Keep it in memory only, and never log it.
+* After the reconnect call `talk.session.resume`, send the audio again from `receivedBytes` on (one byte per sample, 8000 per
+  second), then go on or close. The old connection has no access any more.
+* `resumeWithinMs` (60000) counts from the last audio. It is no promise: when the places for dictations of all windows
+  are taken, one without a connection is dropped at once.
+* When the connection breaks after `talk.session.close` but before the text was sent, the session can still be resumed and closed
+  again. This works only when the server had noticed the lost connection by the time it sent the text. Once the text was
+  delivered, the session is gone.
+
+Permission mode of a chat (`permissionMode` of `sessions.create` and `sessions.patch`):
+
+* Every mode stores rules on the chat itself. So a chat set to `guarded` or `read-only` still asks when YOLO is on for every
+  chat. `read-only` stores the rules of `guarded`: they count after the chat leaves Plan mode.
+* `null` in `sessions.create` is the same as leaving the field out. In `sessions.patch` it takes the chat's own rules off: the
+  chat follows the global rules again and leaves Plan mode. A field that is left out changes nothing.
+* A role never changes a chat whose mode the user chose, or whose rules the user set with `polymind.autoApprove.set`, also
+  not when it is assigned, edited or taken away later. A chat whose rules the user took off (`null` here, or `reset`) follows
+  the global rules; it gets a role only when one is newly assigned to its agent or project.
+* A chat made from such a chat (a fork, a sub-chat, `/newtask`) stays on the global rules too. One with another agent, or in
+  another folder or project, does not: it gets the role of that agent or place.
+* Making a chat from another one waits while a role or a tool server is being changed, so it never starts with rules that are
+  just being taken away. When its rules cannot be checked, the chat is not made and the call fails.
+* Refusals: `bad_permission_mode` (blank, unknown or no text), `unknown_field` (the name spelled another way, such as
+  `permission_mode`). `chat_exists_other_mode`: `sessions.create` with the `idempotencyKey` (or `key`) of a chat that exists
+  with another mode; change the mode in the chat.
+
+Chat titles. A chat made without a title is named after its first user message. A message that shows a sign of a secret, or
+has no words, gives no title: the chat stays unnamed (stored as `New chat`) until a later message gives a safe one.
+A comparison (`polymind.compare.start`) takes the given `title`; without one the same rule holds for its prompt.
+
+Reviews of a tool server. A preview (`polymind.mcp.updatePreview`, `installPreview`, `importPreview` and
+`polymind.skills.mcpPreview`) shows what the user confirms:
+
+* Command line, address, variables and headers come back as they will be used, never masked: a mask could cover the part that
+  runs. Show them only for the confirmation. `polymind.mcp.list` masks secrets. Hidden characters are written out
+  (`\u{202E}`) and a backslash is doubled.
+* `env` is a list of `{kind: "env"|"header", key, value, masked: false, variable?}`. `variable`: the program of an SSE server
+  gets this header in the variable of that name.
+* The server remembers the last preview per connection and per edited server, catalog entry, import or plugin. A preview that
+  fails, and a new connection, leave nothing to confirm. The saving call must give the same settings, also whether the server
+  is on and its timeout, and the saved server it replaces must be unchanged. Else it is refused with `MCP_REVIEW_STALE`
+  (`commands_changed` for a plugin): preview again.
+* `polymind.mcp.update` and `install` compare `confirmedCommand` with `commandLine` for every kind of server. For an HTTP
+  server `commandLine` is the address.
+* Codes of a server that cannot be imported (`invalid[].code`, `problemCode`, `errors[].code`): `server_name_empty`,
+  `server_name_hidden`, `server_name_too_long`, `server_name_duplicate`, `server_not_object`, `server_no_command_or_url`,
+  `server_bad_address`, `server_address_too_long`, `server_bad_timeout`, `MCP_VALUE_NEEDED` (a value is a mask or another
+  placeholder), `server_list_ignored` (see "Server lists"), `server_name_similar`.
+* `server_name_similar`: the tools of a new server would have the same names as those of another one (`my server` and
+  `my_server`; every character outside `a-z`, `A-Z`, `0-9`, `_` and `-` becomes `_`). Of two such names in one
+  import only the first can be taken. `polymind.mcp.installPreview`, `polymind.mcp.install`, `config.set` and `config.patch`
+  refuse it with this code too.
+
+Deleting a custom provider. The lists in the answer of `polymind.providers.deleteCustom`:
+
+* Changed by the call: `defaultsReset` (`model` is now Auto, `planModel` is now the same as the default), `routingCleaned`
+  (`only`, `ignore`, `order`: the provider was taken out; an empty `only` means every provider again), `fallbacksCleaned`
+  (`model`, `planModel`: a fallback model was taken out), `aliasesChanged` (go on with their other models), `aliasesRemoved`
+  (had no other model), `presetsChanged` (go on with their other models and lists).
+* Not changed, for the user to edit: `presetsWithoutModel` (all models of the preset were on it), and `automationsUsing`,
+  `channelsUsing`, `templatesUsing`, `agentsUsing` (names of those whose model or fallback was on it, or whose preset is in
+  `presetsWithoutModel`).
+* Also not changed: `councilProjectsUsing` (names of the projects with a council role on one of its models; the default roles are
+  an entry of their own, worded in the window's language) and `councilPinsUsing` (names of the CLI agents of the council whose
+  pinned model is written `<provider id>/<model>`).
+
+Other refusal codes:
+
+| Code | From | Meaning |
+|---|---|---|
+| `url_invalid`, `url_hidden_chars`, `url_has_password` | `polymind.providers.saveCustom` | The address is not `http(s)://` with a host, has characters nobody can see, or carries a login or key. `url_hidden_chars` also comes from the outgoing address of a channel and the webhook address of an automation. |
+| `address_masked` | outgoing address of a channel, webhook address of an automation | The address still has a masked part: type all of it again. |
+| `bad_number` | `polymind.routing.presets.save` | `temperature` is not 0 to 2, or `maxTokens` is not a whole number of at least 1. The message says which. |
+| `bad_fallback` | saving a model with fallbacks | A fallback is not `provider/model`. |
+| `invalid_config` | `config.set`, `config.patch`, saving routing settings | A setting is not valid. `details.issues` is a list of `{path, message}`. |
+| `key_label_invalid` | saving a provider key | The label is too long, has hidden characters or is `env`. |
+| `server_name_similar` | adding a tool server | Its tools would have the names of those of another server (see "Reviews of a tool server"). |
+| `server_not_saved` | `config.set`, `config.patch` | Tool servers of the document could not be saved; the message names them. |
+| `demo_no_start` | `polymind.mcp.setEnabled` (on), `polymind.mcp.restart`, `config.set`, `config.patch` | Demo mode starts no tool server. |
+| `wrong_type` | channels, roles, `sessions.create`, `polymind.compare.start`, `polymind.autoApprove.set`, `users.prefs.set`, names of projects and of the profile | A field has a value of the wrong type. It is never read as "not given". |
+| `unknown_field` | `polymind.roles.save`, `polymind.autoApprove.get` and `.set`; `sessions.create` and `.patch` for a misspelled `permissionMode` | The call has a field the server does not know. |
+| `CHANNEL_ID_REQUIRED` | saving a channel | `id` is there but blank. Leave it out for a new channel. |
+| `CRON_BAD_FIELD` | `cron.*` | A field has the wrong type or a value that is not known, such as a blank `mode` of `cron.run`. |
+| `MODEL_NAME_TAKEN` | `polymind.local.tune` | A local model has this name already. |
+| `installed_copy` | installing a plugin from a folder | The folder is the installed copy of a plugin. Choose the one it came from. |
+| `input_not_audio`, `bad_size`, `bad_duration` | `polymind.media.generate` | The input file is no audio or video, or the size or length is out of range. |
 
 Tool approvals of a tool server. When a server is new, replaced, renamed or deleted, or its program, arguments, variables,
 address or headers change, nothing the user allowed for the tools of that name counts any more:
@@ -1820,18 +1958,37 @@ address or headers change, nothing the user allowed for the tools of that name c
 * The answer then has `notices: [{code: "MCP_APPROVALS_CLEARED", servers, message}]`: `servers` are the names that lost
   something, `message` is in the window's language. Without a loss there is no `notices`. Approvals that were only in the
   entry of a server that is deleted or replaced are not reported; `polymind.mcp.update` does report them. `config.patch` and
-  `config.set` also report approvals that the document gives and that were not saved, and can add a second notice,
-  `MCP_SAVED_OFF`.
-* `approvals_not_removed`: a grant could not be removed, so the server was not changed. Approvals removed before that stay
-  removed. With `config.patch` and `config.set`, other settings of the document may be saved already.
+  `config.set` also report approvals that the document gives and that were not saved, and can add the notices
+  `MCP_SAVED_OFF` and `MCP_SETTINGS_IGNORED` (see "Settings documents").
+* `approvals_not_removed`: a grant could not be removed, so the server was not changed. No approval was removed either.
   `polymind.skills.uninstall` does not fail with it (see the table).
 * `MCP_UNKNOWN_TOOL`: only a tool that a saved server lists right now can be approved. This holds for
   `polymind.mcp.setAutoApprove`, for `mcpToolAllowlist` in `polymind.autoApprove.set` (global or one chat) and for
   `polymind.autoApprove` in the config document. `polymind.roles.save` refuses a new name no saved server lists in the same
   way; a name already in the saved role may stay. A name that is in the list already may stay. A chat without rules of its own
   is compared with the global list. Nothing of the list is saved when it is refused.
-* Two server names that give the same tool names (`my server` and `my_server`), or where one goes on with `__` after the other
-  (`a` and `a__b`), cannot be told apart: a change of one can take the approvals of the other outside its entry.
+* A new server whose tool names would be those of another one is refused (`server_name_similar`). For two such servers that were
+  saved before, every tool has a name with a mark made of the real names, so an approval of the plain name counts for neither.
+  Where one name goes on with `__` after the other (`a` and `a__b`), only a tool of the first that reaches into the names of the
+  second has a mark. A change of one of such a pair can still take the approvals of the other outside its entry.
+
+Changed tools of a tool server. `changedTools` of a server (`polymind.mcp.list` and the other answers with a server) names every
+tool whose description or schema is not the one the server listed first or the user approved last:
+
+* Such a tool asks every time, whatever approved it: the server's own approvals, an "Always allow", the list of a chat, a role or
+  the global rules, or the switch that allows all MCP tools. It is listed also when nobody had approved it. "Always allow" is
+  not stored for it, and a run without a window (automation, channel) may not use it. Only YOLO lets it run.
+* It ends with `polymind.mcp.approveChanged`, when the tool is added to the server's own approvals anew, or when the tool is again
+  what it was. The old approvals were kept and count again. Taking the tool off the server's own approvals does not end it.
+* The server remembers 5000 tools of each tool server. A further one is in `changedTools` until it is approved.
+
+Settings documents (`config.set`, `config.patch`). Everything that can refuse the document is checked, and the approvals of
+changed servers are removed, before the first setting is saved: a refused document saves nothing. Only a failure of the
+database or of saving a server after that (`server_not_saved`) can leave a part of it saved.
+
+* `notices` can have `{code: "MCP_SETTINGS_IGNORED", servers, message}`, also next to `noop: true`: the document gives settings that do
+  not fit how the server is reached, and they were not saved. These are `command`, `args` and `env` for a server with an address,
+  `url` and `headers` for one that runs a program. `message` names the servers and the settings, in the window's language.
 
 Server lists (`json` of `polymind.mcp.importPreview` and `polymind.mcp.import`, and the `.mcp.json` of a plugin):
 
@@ -1845,10 +2002,10 @@ Server lists (`json` of `polymind.mcp.importPreview` and `polymind.mcp.import`, 
 
 Two projects in one folder. This happens when a registered folder is replaced by a link to the folder of another project:
 
-* A chat gets the role of the closest project around its folder that has one. When projects with a role are the same folder,
-  the stricter role counts: the one that approves nothing the other asks about, and asks about something the other approves.
-  When neither is stricter, the project registered first counts. Which was opened last does not matter. The role of the
-  chat's agent still comes before that of a project.
+* A chat gets the role of the closest project around its folder that has one. When several projects with a role are the same
+  folder, the chat may do without asking only what all their roles allow. So it can ask more than with any one of them. Which was
+  registered or opened first does not matter, and projects without a role do not count. The role of the chat's agent still
+  comes before that of a project.
 * `projects.register` answers with the project registered at just the given path; else with the one at the real path (links
   followed); else with the one registered first of those that lead to the same folder. A given `name` renames it.
 
@@ -1865,6 +2022,7 @@ replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 | `device.pair.changed` | `{deviceId, reason: "renamed", ts}` | The label of a connected screen changed. |
 | `sessions.changed` | `{reason: "projects", ts}` or `{reason: "profile-identity", ts}` | A project, or the profile's name, changed. These carry no session: read the project list or the profile again. |
 | `polymind.automation.notice` | `{jobId, name, status: "ok"\|"error", text, ts}` | A run of an automation with app notification delivery ended. `ok`: `text` is the answer. `error`: `text` is why the run failed. Not sent for a stopped run, an empty answer or a silent one (`NO_REPLY`, when the automation allows it). It belongs to no chat. |
+| `polymind.memory.changed` | `{reason: "add"\|"update"\|"forget"\|"clear"\|"import"\|"setDisabled"\|"setScopeEnabled", ts}` | A `polymind.memory.*` call of that name changed the memories: read them again. Not sent when nothing changed (the memory was already gone, the list was empty, no line was imported). |
 | `polymind.meetings.event` | `{kind: "changed", meetingId, reason, updatedAt, ts}` | A meeting was created, edited, deleted, transcribed or summarized. |
 | | `{kind: "summary", meetingId, state, part, parts, ts}` | Progress of a summary (`state: "running"`, model call `part` of `parts`) or its end (`done`, `cancelled`, `failed`). |
 | | `{kind: "settings", ts}` | The recording settings changed. |
@@ -1875,6 +2033,13 @@ replaces 6.4 for these three; pairing phones is `polymind.remote.pairing.*`.
 | `polymind.grants.changed` | `{reason: "grant"\|"revoke"\|"session-delete"\|"session-reset"\|"mcp-server", ts, ...}` | A standing "Always allow" was added or dropped. `mcp-server`: those for the tools of a changed or deleted tool server went; it carries only `reason` and `ts`. If the global list lost names too, `config.changed` with `reason: "autoApprove"` is sent; each chat whose list lost names gets `sessions.changed` with `reason: "patch"`. |
 | `polymind.templates.changed` | `{reason: "save"\|"delete"\|"import", id, ts}` | A chat template changed. |
 | `polymind.worktrees.changed` | `{reason: "create"\|"remove"\|"prune", projectId, repoRoot, ts}` | A worktree changed. |
+
+Notices of a run. An `agent` event with `stream: "notice"` and `data: {phase: "warning"|"info", message, code}` says something about
+a run, such as a model switch. `message` is in the language of each connection; `code` is `null` when the text has none. Phones get
+it too (`agent` is one of `policy::DEVICE_EVENTS`), and the phone client shows it in the chat. A notice is not stored:
+`chat.history` does not have it, so it is gone after a reload. Only the notice of a
+compaction that was done comes as `stream: "compaction"` with `phase: "end"` instead; the phone client does not show that one. A
+compaction that failed is a notice with `phase: "warning"`, like any other.
 
 A queued message that is dropped before it runs ends with a `chat` event `state: "aborted"` for its run id; one that cannot start
 ends with `state: "error"`, `errorMessage` (in the window's language) and `errorCode`: `session_not_found`, another code of the

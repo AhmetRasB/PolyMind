@@ -477,7 +477,7 @@ request: first the connection loop's rate limit (30 requests per second sustaine
 
 Allow-list. `policy::classify(method)` returns a class, or `None`; **`None` is denied for every scope**. The unit test `every_advertised_method_is_classified` fails when a method
 in `advertised_methods()` has no entry, and `no_scope_can_call_the_never_remote_list` pins the never list. Denials are `error.code = "REMOTE_METHOD_DENIED"` with
-`details {code, reason: "unclassified" | "never_remote" | "scope" | "param_permission_mode", method, class?, requiredScope?}` and one `method_denied` audit row.
+`details {code, reason: "unclassified" | "never_remote" | "scope" | "param_permission_mode" | "param_retry" | "param_cwd", method, class?, requiredScope?}` and one `method_denied` audit row.
 
 | Class (`details.class`) | Minimum scope | Examples |
 |-------------------------|---------------|----------|
@@ -500,8 +500,13 @@ Never remote, any scope, any flag: `polymind.secrets.*`, `polymind.keys.*`, `mod
 skills, studio, talk, tts, transcripts, checkpoints, worktrees, usage, themes, ...). Full list: `TABLE` in `policy.rs` (first match wins; trailing `*` = prefix).
 Deviation from the design table: `projects.register` is never remote (a phone must not widen the "registered projects only" file boundary).
 
-Parameter rules (allowed methods): `sessions.patch` / `sessions.create` with a `permissionMode` key are refused for devices (`reason:"param_permission_mode"`): the approval policy of a
-session is changed on the computer only.
+Parameter rules (allowed methods, refused for devices of every scope; nothing of the call is applied):
+
+* `permissionMode` in `sessions.patch` and `sessions.create` (`reason:"param_permission_mode"`): the approval policy of a session is changed on the computer only.
+  In `sessions.patch` `null` is refused too: it takes the chat's own rules off, and the global ones may allow more. In `sessions.create` `null` means "left out" and is allowed.
+* `retryMessageId` in `chat.send` (`reason:"param_retry"`): a retry in place removes the later messages of the chat for good. `null` means "left out" and is allowed.
+  A phone sends the text as a new message instead.
+* `cwd` and `workspaceDir` in `sessions.create` (`reason:"param_cwd"`): a phone starts sessions in a registered project (`projectId`) or the default place. `null` means "left out".
 
 ### 4.3 What a device sees
 

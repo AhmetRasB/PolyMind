@@ -69,7 +69,8 @@ pub async fn load_one(store: &dyn Store, session_id: &str, message_id: &str) -> 
     (!out.is_empty()).then_some(Value::Object(out))
 }
 
-/// Every message fact of a session: message id -> `{stop?, route?}`.
+/// Every message fact of a session: message id -> `{stop?, route?, stats?, unanswered?, team?}` (`team` is only here, not
+/// in [`load_one`]).
 pub async fn load_session(store: &dyn Store, session_id: &str) -> HashMap<String, Value> {
     let prefix = session_prefix(session_id);
     let mut out: HashMap<String, Value> = HashMap::new();

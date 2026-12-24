@@ -1247,7 +1247,12 @@ impl Engine {
             None => None,
         };
         let session = match session_id {
-            Some(id) => self.load_session(&id).await?,
+            Some(id) => {
+                self.load_session(&id).await?;
+                self.before_continued_run(&id).await?;
+                // (the hook may have changed its rules)
+                self.load_session(&id).await?
+            }
             None => {
                 self.create_session(CreateSessionArgs {
                     // `None` (a sign of a secret in it): the neutral name stays

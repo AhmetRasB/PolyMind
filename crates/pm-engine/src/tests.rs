@@ -3019,6 +3019,34 @@ async fn a_child_does_not_run_when_its_rules_cannot_be_checked() {
     }
 }
 
+/// S2-294: an automation that goes on with a chat waits for the rules of that chat. When they cannot be checked the chat
+/// stays as it was. A run that makes its own chat does not ask.
+#[tokio::test]
+async fn a_continued_chat_does_not_run_when_its_rules_cannot_be_checked() {
+    let h = delegating();
+    let s = new_session(&h).await;
+    let (ok, me) = (Arc::new(std::sync::atomic::AtomicBool::new(false)), Arc::downgrade(&h.engine));
+    let answers = ok.clone();
+    h.engine.set_before_continued_run(move |id| {
+        let (ok, me) = (answers.load(Ordering::SeqCst), me.clone());
+        async move {
+            if !ok {
+                return Err(PmError::Other("the drive does not answer".into()));
+            }
+            me.upgrade().unwrap().update_session(&id, |s| s.auto_approve = Some(headless_default_policy())).await.map(|_| ())
+        }
+    });
+    let go = |id: Option<String>| h.engine.run_headless("go", None, None, None, id);
+    let e = go(Some(s.id.clone())).await.unwrap_err().to_string();
+    assert!(e.contains("the drive does not answer"), "{e}");
+    assert!(msgs(&h, &s.id).await.is_empty() && h.engine.headless_runs().is_empty());
+    go(None).await.unwrap();
+    ok.store(true, Ordering::SeqCst);
+    go(Some(s.id.clone())).await.unwrap();
+    assert!(!msgs(&h, &s.id).await.is_empty());
+    assert_eq!(h.store.get_session(&s.id).await.unwrap().unwrap().auto_approve, Some(headless_default_policy()));
+}
+
 /// A Stop does not wait for the hook.
 #[tokio::test]
 async fn a_stop_ends_the_wait_for_the_rules_of_a_child() {

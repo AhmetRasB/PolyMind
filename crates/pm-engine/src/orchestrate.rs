@@ -49,7 +49,10 @@ const TEAM_FACT: &str = "team";
 type BeforeChildRun = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, PmResult<()>> + Send + Sync>;
 
 /// What each engine's host does before a child chat runs (see [`Engine::set_before_child_run`]).
-static BEFORE_CHILD_RUN: Mutex<Vec<(Weak<Engine>, BeforeChildRun)>> = Mutex::new(Vec::new());
+static BEFORE_CHILD_RUN: Hooks = Mutex::new(Vec::new());
+/// The same for a chat that goes on without a window (see [`Engine::set_before_continued_run`]).
+static BEFORE_CONTINUED_RUN: Hooks = Mutex::new(Vec::new());
+type Hooks = Mutex<Vec<(Weak<Engine>, BeforeChildRun)>>;
 
 struct Member {
     label: String,
@@ -68,15 +71,40 @@ impl Engine {
         F: Fn(String) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = PmResult<()>> + Send + 'static,
     {
-        let mut all = lock(&BEFORE_CHILD_RUN);
+        self.set_hook(&BEFORE_CHILD_RUN, Arc::new(move |id| Box::pin(hook(id))));
+    }
+
+    /// Like [`Engine::set_before_child_run`], for a chat that is already there and that an automation goes on with
+    /// ([`Engine::run_headless_outcome_reporting`]). When it fails nothing is added to the chat and nothing runs.
+    pub fn set_before_continued_run<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = PmResult<()>> + Send + 'static,
+    {
+        self.set_hook(&BEFORE_CONTINUED_RUN, Arc::new(move |id| Box::pin(hook(id))));
+    }
+
+    fn set_hook(&self, hooks: &Hooks, hook: BeforeChildRun) {
+        let mut all = lock(hooks);
         all.retain(|(e, _)| e.strong_count() > 0 && !e.ptr_eq(&self.me));
-        all.push((self.me.clone(), Arc::new(move |id| Box::pin(hook(id)))));
+        all.push((self.me.clone(), hook));
+    }
+
+    fn hook_of(&self, hooks: &Hooks) -> Option<BeforeChildRun> {
+        lock(hooks).iter().find(|(e, _)| e.ptr_eq(&self.me)).map(|(_, h)| h.clone())
+    }
+
+    pub(crate) async fn before_continued_run(&self, id: &str) -> PmResult<()> {
+        match self.hook_of(&BEFORE_CONTINUED_RUN) {
+            // (a task of its own: it may be in the middle of a change when the caller goes away)
+            Some(hook) => tokio::spawn(hook(id.to_string())).await.unwrap_or_else(|e| Err(PmError::Other(e.to_string()))),
+            None => Ok(()),
+        }
     }
 
     /// Wait for the host's hook, if there is one. A Stop ends the wait, not the hook: it may be in the middle of a change.
     async fn before_child_run(&self, child: &str, cancel: &CancellationToken) -> PmResult<()> {
-        let hook = lock(&BEFORE_CHILD_RUN).iter().find(|(e, _)| e.ptr_eq(&self.me)).map(|(_, h)| h.clone());
-        let Some(hook) = hook else { return Ok(()) };
+        let Some(hook) = self.hook_of(&BEFORE_CHILD_RUN) else { return Ok(()) };
         let done = tokio::spawn(hook(child.to_string()));
         tokio::select! {
             biased;
@@ -461,6 +489,15 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    /// True when `m` is a team task without a record of its team (stored before teams were remembered):
+    /// [`Engine::regenerate`] asks the chat's own model then, and the user should be told.
+    pub async fn team_is_unknown(&self, session_id: &str, m: &Message) -> bool {
+        let text = m.text();
+        let mode = text.strip_prefix(TEAM_PREFIX).and_then(|t| t.split_once("] ")).map(|(mode, _)| mode);
+        let is_task = mode.is_some_and(|mode| serde_json::from_value::<TeamMode>(json!(mode)).is_ok());
+        is_task && self.stored_team_args(session_id, m).await.is_none()
     }
 
     /// The team stored beside the message `m`, whether its members still exist or not.

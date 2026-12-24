@@ -12,6 +12,18 @@ use crate::HeadlessRunner;
 pub struct MemStore {
     pub kv: Mutex<BTreeMap<String, Value>>,
     pub usage: Mutex<Vec<UsageRecord>>,
+    pub chats: Mutex<BTreeMap<String, SessionMeta>>,
+}
+
+impl MemStore {
+    pub fn add_chat(&self, id: &str, cwd: Option<std::path::PathBuf>) {
+        let meta = SessionMeta {
+            id: id.into(), project_id: None, parent_id: None, parent_message_id: None, title: id.into(), kind: SessionKind::Chat, cwd,
+            target: RouteTarget::Auto { tags: vec![] }, plan_target: None, compare_models: vec![], agent_profile_id: None, mode: Default::default(),
+            routing: Default::default(), auto_approve: None, created_at: 0, updated_at: 0, archived: false, pinned: false, cost_usd: 0.0, total_tokens: 0,
+        };
+        self.chats.lock().unwrap().insert(id.into(), meta);
+    }
 }
 
 #[async_trait]
@@ -20,7 +32,7 @@ impl Store for MemStore {
     async fn upsert_project(&self, _: &Project) -> PmResult<()> { Ok(()) }
     async fn delete_project(&self, _: &str) -> PmResult<()> { Ok(()) }
     async fn list_sessions(&self, _: Option<&str>, _: bool) -> PmResult<Vec<SessionMeta>> { Ok(vec![]) }
-    async fn get_session(&self, _: &str) -> PmResult<Option<SessionMeta>> { Ok(None) }
+    async fn get_session(&self, id: &str) -> PmResult<Option<SessionMeta>> { Ok(self.chats.lock().unwrap().get(id).cloned()) }
     async fn upsert_session(&self, _: &SessionMeta) -> PmResult<()> { Ok(()) }
     async fn delete_session(&self, _: &str) -> PmResult<()> { Ok(()) }
     async fn child_sessions(&self, _: &str) -> PmResult<Vec<SessionMeta>> { Ok(vec![]) }

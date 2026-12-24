@@ -144,15 +144,32 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-/// Code of a run that was refused because the automation's project folder is not there ("Run now" uses the same one).
-const FOLDER_NOT_FOUND: &str = "folder_not_found";
-/// The reason as it is recorded (English, around the folder) and as a Turkish window shows it.
-const FOLDER_MISSING_EN: (&str, &str) = ("the project folder '", "' does not exist");
-const FOLDER_MISSING_TR: (&str, &str) = ("'", "' proje klasörü bulunamadı.");
+/// Why the scheduler refuses a run because of its folder.
+struct Refusal {
+    code: &'static str,
+    /// The reason around the folder: as it is recorded (English), and as a Turkish window shows it.
+    en: (&'static str, &'static str),
+    tr: (&'static str, &'static str),
+    /// For the log and the webhook's caller: they do not get the path of a folder on this computer.
+    short: &'static str,
+}
 
-/// The folder in a recorded "folder is missing" reason; `None` for any other error.
-fn missing_folder_of(error: &str) -> Option<&str> {
-    error.strip_prefix(FOLDER_MISSING_EN.0)?.strip_suffix(FOLDER_MISSING_EN.1)
+const FOLDER_MISSING: Refusal = Refusal {
+    code: "folder_not_found",
+    en: ("the project folder '", "' does not exist"),
+    tr: ("'", "' proje klasörü bulunamadı."),
+    short: "the project folder does not exist",
+};
+const FOLDER_NO_ANSWER: Refusal = Refusal {
+    code: "folder_no_answer",
+    en: ("the project folder '", "' did not answer in time"),
+    tr: ("'", "' proje klasörü zamanında yanıt vermedi."),
+    short: "the project folder did not answer in time",
+};
+
+/// The refusal a recorded error is, and its folder; `None` for any other error.
+fn refusal_of(error: &str) -> Option<(&'static Refusal, &str)> {
+    [&FOLDER_MISSING, &FOLDER_NO_ANSWER].into_iter().find_map(|r| Some((r, error.strip_prefix(r.en.0)?.strip_suffix(r.en.1)?)))
 }
 
 /// What one execution produced (the run record is built from it).
@@ -429,18 +446,37 @@ impl Gateway {
         }
         match res.outcome {
             Ok((sid, _)) => Ok(sid),
-            // for the log and the webhook's caller: they do not get the path of a folder on this computer
-            Err(e) if missing_folder_of(&e).is_some() => Err(PmError::Other("the project folder does not exist".into())),
-            Err(e) => Err(PmError::Other(e)),
+            Err(e) => Err(PmError::Other(refusal_of(&e).map_or(e.clone(), |(r, _)| r.short.into()))),
         }
     }
 
     /// Code and text (English or Turkish) of a recorded run error that the scheduler itself gave as the reason;
     /// `None` for the errors of the engine and the providers.
     pub fn run_refusal(error: &str, turkish: bool) -> Option<(&'static str, String)> {
-        let dir = missing_folder_of(error)?;
-        let (pre, post) = if turkish { FOLDER_MISSING_TR } else { FOLDER_MISSING_EN };
-        Some((FOLDER_NOT_FOUND, format!("{pre}{dir}{post}")))
+        let (r, dir) = refusal_of(error)?;
+        let (pre, post) = if turkish { r.tr } else { r.en };
+        Some((r.code, format!("{pre}{dir}{post}")))
+    }
+
+    /// Why a run of `a` would be refused now because of its folder (see [`Gateway::run_refusal`]). Checked when the
+    /// automation was saved, but the folder may be gone since (removed, a drive that is not connected), and whose role
+    /// the run's chat has could then not be told. A run that continues a chat works in the folder of that chat.
+    pub async fn folder_refusal(&self, a: &Automation) -> Option<String> {
+        let own = a.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from);
+        let chat = match &a.delivery {
+            Delivery::Session { session_id: Some(id) } => self.store.get_session(id).await.ok().flatten().and_then(|m| m.cwd),
+            _ => None,
+        };
+        let chat = chat.filter(|c| !c.as_os_str().is_empty() && own.as_ref() != Some(c));
+        for dir in own.iter().chain(&chat) {
+            let r = match self.folders.state(dir).await {
+                crate::FolderState::There => continue,
+                crate::FolderState::Missing => &FOLDER_MISSING,
+                crate::FolderState::NoAnswer => &FOLDER_NO_ANSWER,
+            };
+            return Some(format!("{}{}{}", r.en.0, truncate(&dir.to_string_lossy(), 200), r.en.1));
+        }
+        None
     }
 
     async fn record_run(&self, run: &AutomationRun) -> PmResult<()> {
@@ -541,14 +577,8 @@ impl Gateway {
         let now_str = Local::now().format("%Y-%m-%d %H:%M %Z").to_string();
         let prompt = render_prompt(&a.prompt, &now_str, payload.as_ref());
         let cwd = a.cwd.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(PathBuf::from);
-        // Checked when it was saved, but it may be gone since (a removed folder, a drive that is not connected): the
-        // run is refused before it makes a chat, whose role could not be told. The next run checks again.
-        let missing = match &cwd {
-            Some(dir) if !tokio::fs::metadata(dir).await.is_ok_and(|m| m.is_dir()) => {
-                Some(format!("{}{}{}", FOLDER_MISSING_EN.0, truncate(&dir.to_string_lossy(), 200), FOLDER_MISSING_EN.1))
-            }
-            _ => None,
-        };
+        // before the run makes a chat; the next run checks again
+        let refused = self.folder_refusal(a).await;
         let sid_in = match &a.delivery {
             Delivery::Session { session_id } => session_id.clone(),
             _ => None,
@@ -565,7 +595,7 @@ impl Gateway {
         let report: crate::SessionReport = Box::new(move |sid: &str| {
             sessions.lock().unwrap().insert(auto_id, sid.to_string());
         });
-        let run = match missing {
+        let run = match refused {
             Some(reason) => Err(PmError::Other(reason)),
             None => self.runner.run_outcome_reporting(&prompt, a.target.clone(), a.agent_profile_id.as_deref(), cwd, sid_in, a.permissions.clone(), report).await,
         };
@@ -973,11 +1003,89 @@ mod tests {
         std::fs::remove_dir(&dir).unwrap();
     }
 
+    /// S2-295: a run that continues a chat works in that chat's folder. Without it, scheduled and webhook runs are
+    /// refused, until it is back.
+    #[tokio::test]
+    async fn a_run_that_continues_a_chat_needs_the_folder_of_the_chat() {
+        use crate::tests_support::*;
+        let runner = Arc::new(EchoRunner::default());
+        let store = Arc::new(MemStore::default());
+        let gw = Gateway::new(FakeRouter::new(vec![]), store.clone(), Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        gw.init().await.unwrap();
+        let dir = std::env::temp_dir().join(format!("pm-sched-chat-{}", new_id()));
+        store.add_chat("chat", Some(dir.clone()));
+        store.add_chat("nowhere", None);
+        gw.save_automation(automation("goes-on", "chat", None)).await.unwrap();
+        let a = gw.get_automation("goes-on").unwrap();
+        let reason = format!("the project folder '{}' does not exist", dir.display());
+
+        for (payload, manual, trigger) in [(None, false, "schedule"), (Some(json!({"a": 1})), true, "webhook"), (None, true, "manual")] {
+            let e = gw.run_automation(a.clone(), payload, manual).await.unwrap_err().to_string();
+            assert_eq!(e, "the project folder does not exist");
+            let runs = gw.list_automation_runs(Some("goes-on")).await;
+            let run = runs.iter().find(|r| r.trigger == trigger).expect("recorded");
+            assert_eq!((run.status.as_str(), run.error.as_deref()), ("error", Some(reason.as_str())));
+        }
+        assert!(runner.calls.lock().unwrap().is_empty());
+
+        std::fs::create_dir(&dir).unwrap();
+        gw.run_automation(a.clone(), None, false).await.unwrap();
+        gw.run_automation(a, Some(json!({"a": 1})), true).await.unwrap();
+        // a chat without a folder, and one that is gone, are for the engine to judge
+        for chat in ["nowhere", "deleted"] {
+            assert_eq!(gw.folder_refusal(&automation("x", chat, None)).await, None, "{chat}");
+        }
+        assert_eq!(runner.calls.lock().unwrap().len(), 2);
+        gw.shutdown().await;
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
+    /// S2-294: a run whose folder does not answer is refused after the time limit; other runs go on meanwhile.
+    #[tokio::test]
+    async fn a_folder_that_hangs_holds_up_no_other_run() {
+        use crate::tests_support::*;
+        let runner = Arc::new(EchoRunner::default());
+        let gw = Gateway::new(FakeRouter::new(vec![]), Arc::new(MemStore::default()), Arc::new(MemSecrets::default()), EventSink::noop(), runner.clone());
+        gw.init().await.unwrap();
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let held = std::sync::Mutex::new(held);
+        let look = move |p: &std::path::Path| {
+            if p.ends_with("hangs") {
+                let _ = held.lock().unwrap().recv();
+            }
+            true
+        };
+        gw.set_folder_lookup(Arc::new(look), Duration::from_secs(2));
+        for id in ["hangs", "fine"] {
+            let mut a = automation(id, "s", None);
+            a.cwd = Some(format!("/drive/{id}"));
+            a.delivery = Delivery::None;
+            gw.save_automation(a).await.unwrap();
+            gw.automations.lock().unwrap().get_mut(id).unwrap().next_run_at = Some(now_ms() - 1);
+        }
+        gw.sched_notify.notify_one();
+        assert!(wait_for(|| runner.calls.lock().unwrap().len() == 1 && !gw.running_automations().contains_key("fine")).await);
+        assert_eq!(gw.list_automation_runs(Some("fine")).await[0].status, "ok");
+        assert!(wait_for(|| gw.get_automation("hangs").unwrap().last_run_at.is_some() && !gw.running_automations().contains_key("hangs")).await);
+        let runs = gw.list_automation_runs(Some("hangs")).await;
+        assert_eq!(runs[0].error.as_deref(), Some("the project folder '/drive/hangs' did not answer in time"));
+        assert!(runs[0].started_at <= gw.list_automation_runs(Some("fine")).await[0].finished_at, "both ran at the same time");
+        assert_eq!(runner.calls.lock().unwrap().len(), 1, "no chat was started for it");
+
+        release.send(()).unwrap();
+        gw.set_folder_lookup(Arc::new(|_| true), Duration::from_secs(20));
+        gw.run_automation(gw.get_automation("hangs").unwrap(), None, false).await.unwrap();
+        gw.shutdown().await;
+    }
+
     #[test]
     fn the_missing_folder_reason_has_a_code_and_both_languages() {
         let e = "the project folder '/work/it's here' does not exist";
         assert_eq!(Gateway::run_refusal(e, false), Some(("folder_not_found", e.to_string())));
         assert_eq!(Gateway::run_refusal(e, true), Some(("folder_not_found", "'/work/it's here' proje klasörü bulunamadı.".to_string())));
+        let e = "the project folder '/mnt/nas' did not answer in time";
+        assert_eq!(Gateway::run_refusal(e, false), Some(("folder_no_answer", e.to_string())));
+        assert_eq!(Gateway::run_refusal(e, true), Some(("folder_no_answer", "'/mnt/nas' proje klasörü zamanında yanıt vermedi.".to_string())));
         assert_eq!(Gateway::run_refusal("no model answered", true), None);
     }
 

@@ -4,6 +4,7 @@
 mod anthropic;
 mod channels;
 mod common;
+mod folders;
 mod http;
 mod openai;
 mod outbound;
@@ -30,6 +31,7 @@ use tokio::task::JoinHandle;
 pub const AUTOMATION_NOTICE: &str = "automation_notice";
 
 pub use channels::{ChannelTest, PairingInfo};
+pub use folders::{FolderLookup, FolderState};
 pub use routing::{parse_single as parse_model_id, target_from as route_target_from};
 pub use sched::{compute_next, in_active_hours, next_cron_in, parse_active_hours, validate_schedule};
 
@@ -142,6 +144,7 @@ pub struct Gateway {
     /// Serialises automation map changes with their store writes, so the saved row always matches the latest
     /// in-memory state (a run finishing while the user saves or deletes cannot write back an older copy).
     pub(crate) auto_persist: tokio::sync::Mutex<()>,
+    pub(crate) folders: folders::Folders,
 }
 
 const CFG_KEY: &str = "gateway/config";
@@ -202,6 +205,7 @@ impl Gateway {
             auto_started: Mutex::new(Default::default()),
             auto_sessions: Arc::new(Mutex::new(Default::default())),
             auto_persist: tokio::sync::Mutex::new(()),
+            folders: Default::default(),
         })
     }
 
@@ -338,6 +342,17 @@ impl Gateway {
 
     pub async fn approve_pairing(&self, channel_id: &str, code: &str) -> PmResult<()> {
         self.approve_pairing_impl(channel_id, code).await
+    }
+
+    /// Whether a folder is there, with a time limit.
+    pub async fn folder_state(&self, dir: &std::path::Path) -> FolderState {
+        self.folders.state(dir).await
+    }
+
+    /// For tests: another way to look folders up, and its time limit.
+    #[doc(hidden)]
+    pub fn set_folder_lookup(&self, look: FolderLookup, limit: Duration) {
+        self.folders.set(look, limit);
     }
 
     // --------------------------------------------------- automations ----

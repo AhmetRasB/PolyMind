@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 pub const DEFAULT_TOOL_TIMEOUT_SECS: u64 = 120;
 
 /// Cached description of a server tool.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ToolMeta {
     pub name: String,
     pub description: String,
@@ -38,6 +38,8 @@ impl ToolMeta {
 
 pub struct McpTool {
     pub(crate) server: String,
+    /// The start of the server this tool came from; a restarted server is another one.
+    pub(crate) instance: u64,
     pub(crate) registry_name: String,
     pub(crate) meta: ToolMeta,
     pub(crate) peer: Peer<RoleClient>,
@@ -49,6 +51,10 @@ pub struct McpTool {
 }
 
 impl McpTool {
+    /// Whether `o` is this tool of the same running server, to be called and asked for in the same way.
+    pub(crate) fn same_as(&self, o: &McpTool) -> bool {
+        self.instance == o.instance && self.server == o.server && self.registry_name == o.registry_name && self.meta == o.meta && self.timeout == o.timeout && self.needs_prompt == o.needs_prompt
+    }
     pub fn server(&self) -> &str {
         &self.server
     }

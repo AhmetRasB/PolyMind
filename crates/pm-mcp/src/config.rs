@@ -9,6 +9,7 @@ use pm_types::{McpCatalogEntry, McpServerConfig, McpTransport, PmError, PmResult
 use serde_json::Value;
 
 use crate::mask::{address_has_placeholder, args_have_placeholder, has_mask, is_placeholder};
+use crate::naming::same_prefix;
 
 const CATALOG_JSON: &str = include_str!("../../../catalog/mcp.json");
 
@@ -169,6 +170,11 @@ pub enum BadServer {
     LongName(String),
     /// Another server has this name; spaces around a name do not count.
     DuplicateName(String),
+    /// The tools of another server would have the same names: the two differ only in signs a tool name cannot have.
+    SimilarName {
+        name: String,
+        other: String,
+    },
     /// The address is not `http(s)://host`.
     BadAddress(String),
     /// The address is longer than [`ADDRESS_MAX`].
@@ -202,6 +208,7 @@ impl BadServer {
             Self::NoCommandOrUrl(_) => "server_no_command_or_url",
             Self::LongName(_) => "server_name_too_long",
             Self::DuplicateName(_) => "server_name_duplicate",
+            Self::SimilarName { .. } => "server_name_similar",
             Self::BadAddress(_) => "server_bad_address",
             Self::LongAddress(_) => "server_address_too_long",
             Self::MaskedValue(_) => "MCP_VALUE_NEEDED",
@@ -220,6 +227,9 @@ impl std::fmt::Display for BadServer {
             Self::NoCommandOrUrl(n) => write!(f, "server '{n}': needs either `command` or `url`"),
             Self::LongName(n) => write!(f, "the name of the server '{n}…' is too long ({SERVER_NAME_MAX} characters at most)"),
             Self::DuplicateName(n) => write!(f, "there is already a tool server named '{n}'"),
+            Self::SimilarName { name, other } => {
+                write!(f, "the name '{}' is too close to '{}': their tools would have the same names. Choose a name that differs in the letters a-z, digits or '-'", escape_hidden(name), escape_hidden(other))
+            }
             Self::BadAddress(n) => write!(f, "server '{n}': the address must start with https:// or http:// and name a host"),
             Self::LongAddress(n) => write!(f, "server '{n}': the address is too long ({ADDRESS_MAX} characters at most)"),
             Self::MaskedValue(n) => write!(f, "server '{n}': a value is hidden ({MASK}); enter the real value"),
@@ -256,11 +266,36 @@ pub fn check_name(name: &str) -> Result<(), BadServer> {
     Ok(())
 }
 
+/// Refuse the name of a new server when its tools would have the names of those of another one (`my srv` and `my_srv`): an
+/// approval of a tool must never count for the tool of another server. `others` may contain the name itself.
+pub fn check_distinct<'a>(name: &str, others: impl IntoIterator<Item = &'a str>) -> Result<(), BadServer> {
+    let name = name.trim();
+    match others.into_iter().map(str::trim).find(|o| *o != name && same_prefix(o, name)) {
+        Some(other) => Err(BadServer::SimilarName { name: name.into(), other: other.into() }),
+        None => Ok(()),
+    }
+}
+
+/// Refuse settings that are never saved: the mask shown instead of a secret, and an address no server can have. What `old`,
+/// the saved server of that name, has already may stay.
+pub fn check_settings(new: &McpServerConfig, old: Option<&McpServerConfig>) -> Result<(), BadServer> {
+    if holds_mask(&new.transport) && old.is_none_or(|o| o.transport != new.transport) {
+        return Err(BadServer::MaskedValue(new.name.clone()));
+    }
+    if let McpTransport::StreamableHttp { url, .. } | McpTransport::Sse { url, .. } = &new.transport {
+        let kept = old.is_some_and(|o| matches!(&o.transport, McpTransport::StreamableHttp { url: u, .. } | McpTransport::Sse { url: u, .. } if u == url));
+        if !kept {
+            check_address(&new.name, url)?;
+        }
+    }
+    Ok(())
+}
+
 /// Shown instead of a secret. A form that sends it back means "unchanged"; it is never saved as a value.
 pub const MASK: &str = "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 
 /// Whether any setting of `t` holds the mask instead of its value (see [`has_mask`]).
-pub(crate) fn holds_mask(t: &McpTransport) -> bool {
+fn holds_mask(t: &McpTransport) -> bool {
     match t {
         McpTransport::Stdio { command, args, env } => has_mask(command) || args.iter().chain(env.values()).any(|v| has_mask(v)),
         McpTransport::StreamableHttp { url, headers } | McpTransport::Sse { url, headers } => has_mask(url) || headers.values().any(|v| has_mask(v)),
@@ -547,6 +582,14 @@ pub fn parse_import_full(json: &str) -> PmResult<Vec<ImportedServer>> {
             out[i].config = Err(BadServer::DuplicateName(name));
         }
     }
+    // Of two names that give the same tool names only the first is taken.
+    for i in 1..out.len() {
+        let Ok(c) = &out[i].config else { continue };
+        let earlier = out[..i].iter().filter_map(|o| o.config.as_ref().ok()).map(|c| c.name.as_str());
+        if let Err(why) = check_distinct(&c.name, earlier) {
+            out[i].config = Err(why);
+        }
+    }
     if out.is_empty() {
         return Err(PmError::Invalid("no servers found in JSON".into()));
     }
@@ -629,6 +672,19 @@ mod tests {
         }
         let each = parse_import_each(r#"{"mcpServers":{" d":{"command":"x"},"d ":{"command":"y"}}}"#).unwrap();
         assert_eq!(each.iter().filter(|(_, r)| r.is_ok()).count(), 1);
+    }
+
+    #[test]
+    fn names_that_give_the_same_tool_names_are_refused() {
+        let similar = |name: &str, other: &str| Err(BadServer::SimilarName { name: name.into(), other: other.into() });
+        assert_eq!(check_distinct("my_srv", ["x", "my srv"]), similar("my_srv", "my srv"));
+        assert_eq!(check_distinct(" şay ", ["çay"]), similar("şay", "çay"));
+        for (name, others) in [("my srv", vec!["my srv", " my srv "]), ("my-srv", vec!["my srv"]), ("fs", vec!["Fs", "fs (work)", "fs2"]), ("a", vec![])] {
+            assert_eq!(check_distinct(name, others), Ok(()), "{name}");
+        }
+        let r = parse_import_each(r#"{"mcpServers":{"a b":{"command":"x"},"a_b":{"command":"y"},"c":{"command":"z"}}}"#).unwrap();
+        let bad: Vec<_> = r.iter().filter_map(|(_, r)| r.as_ref().err()).collect();
+        assert_eq!((bad.len(), bad[0].code(), r.len()), (1, "server_name_similar", 3));
     }
 
     #[test]

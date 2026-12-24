@@ -196,6 +196,60 @@ fn map_addresses(text: &str, place: Place, depth: u8, between: &dyn Fn(&str) -> 
     out
 }
 
+/// The parts of a path that look like a key, replaced by [`MASK`] (`/s/<token>/sse`). Many tool servers put it there.
+fn mask_path(path: &str) -> String {
+    let mut out = String::with_capacity(path.len());
+    let mut before = "";
+    for part in path.split_inclusive(['/', '\\']) {
+        let segment = part.trim_end_matches(['/', '\\']);
+        // (in a message a sign of the sentence may follow)
+        let text = segment.trim_end_matches(|c: char| !(c.is_alphanumeric() || matches!(c, '-' | '_' | '=')));
+        if inert_run(text, true) == text.len() && is_key_in_path(before, text) {
+            out.push_str(MASK);
+            out.push_str(&part[text.len()..]);
+        } else {
+            out.push_str(part);
+        }
+        before = segment;
+    }
+    out
+}
+
+/// Whether `segment` of a path is a key and not words. In doubt it is shown, unless the segment in front of it (`before`)
+/// says that a key follows.
+fn is_key_in_path(before: &str, segment: &str) -> bool {
+    let plain = percent_decode(segment);
+    // `repository@<commit>` pins a version
+    if plain.split_once('@').is_some_and(|(name, commit)| !name.is_empty() && commit.len() == 40 && commit.chars().all(|c| c.is_ascii_hexdigit())) {
+        return false;
+    }
+    // a UUID
+    let hex = plain.chars().filter(|c| *c != '-');
+    if hex.clone().count() >= 32 && hex.clone().all(|c| c.is_ascii_hexdigit()) {
+        return true;
+    }
+    let digit = |w: &str| w.contains(|c: char| c.is_ascii_digit());
+    let random = |w: &str| {
+        let letters: Vec<char> = w.chars().collect();
+        // "DesktopCommander" changes between small and capital letters only where a word starts
+        let changes = letters.windows(2).filter(|l| l[0].is_alphabetic() && l[1].is_alphabetic() && l[0].is_uppercase() != l[1].is_uppercase()).count();
+        letters.len() >= 32 || (letters.len() >= 16 && letters.iter().any(|c| c.is_alphabetic()) && (digit(w) || changes * 3 >= letters.len()))
+    };
+    if plain.split(|c: char| !c.is_alphanumeric()).any(random) {
+        return true;
+    }
+    (before == "s" || is_secret_name(before)) && plain.chars().filter(|c| c.is_alphanumeric()).count() >= 6 && digit(&plain)
+}
+
+/// [`mask_nested`] for a path: its own parts are masked too.
+fn mask_nested_path(path: &str, place: Place, depth: u8) -> String {
+    if depth < 4 && path.contains("://") {
+        return map_addresses(path, place, depth + 1, &mask_path);
+    }
+    let shown = mask_nested(path, place, depth);
+    if shown == path { mask_path(path) } else { shown }
+}
+
 /// An address inside a value (`?next=https://user:pw@host`), also one that is escaped.
 fn mask_nested(text: &str, place: Place, depth: u8) -> String {
     if depth >= 4 {
@@ -282,13 +336,16 @@ fn mask_address(text: &str, place: Place, depth: u8) -> (String, usize) {
 
 /// One piece of an address after the host: `name=value`, or a path.
 fn mask_param(part: &str, is_param: bool, in_query: bool, place: Place, depth: u8) -> String {
-    let Some((name, value)) = part.split_once('=').filter(|_| is_param) else { return mask_nested(part, place, depth) };
+    let Some((name, value)) = part.split_once('=').filter(|_| is_param) else {
+        return if in_query { mask_nested(part, place, depth) } else { mask_nested_path(part, place, depth) };
+    };
     // "/a;token=x/b": the path goes on
     let mut len = if in_query { value.len() } else { value.find('/').unwrap_or(value.len()) };
     if place != Place::Whole {
         len = without_closing(&value[..len]).len();
     }
     let (value, rest) = value.split_at(len);
+    let rest = if in_query { rest.to_string() } else { mask_nested_path(rest, place, depth) };
     if is_secret_param(name) && !value.is_empty() {
         format!("{name}={MASK}{rest}")
     } else {
@@ -302,8 +359,9 @@ fn without_closing(value: &str) -> &str {
     &value[..end.unwrap_or(value.len())]
 }
 
-/// An address for display: a user name with its password, and the values of secret parameters (`?api_key=...`,
-/// `;token=...`), are replaced by [`MASK`], also in an address inside the address.
+/// An address for display: a user name with its password, the values of secret parameters (`?api_key=...`,
+/// `;token=...`) and the parts of the path that look like a key are replaced by [`MASK`], also in an address inside the
+/// address.
 pub fn mask_url(url: &str) -> String {
     if starts_with_scheme(url) {
         return map_addresses(url, Place::Whole, 0, &str::to_string);
@@ -533,6 +591,8 @@ fn mask_code(text: &str, code: Code) -> String {
     let counts = count_words(text);
     let mut out = String::with_capacity(text.len());
     let (mut i, mut address_end) = (0, 0);
+    // where the path of the address goes on; none for an address that may be the name of a program
+    let mut path_end = 0;
     while let Some(c) = text[i..].chars().next() {
         let rest = &text[i..];
         if let Some(address) = rest.strip_prefix("://") {
@@ -548,6 +608,10 @@ fn mask_code(text: &str, code: Code) -> String {
                 out.push_str(MASK);
                 i += at;
             }
+            path_end = if program { 0 } else { text[i..address_end].find(['?', '#']).map_or(address_end, |n| i + n) };
+        } else if let Some(len) = key_in_code_path(&text[..i], &text[i..path_end.max(i)], &text[path_end.max(i)..], code) {
+            out.push_str(MASK);
+            i += len;
         } else if is_name_char(c) {
             let end = rest.find(|c| !is_name_char(c)).map_or(text.len(), |n| i + n);
             out.push_str(&text[i..end]);
@@ -565,6 +629,16 @@ fn mask_code(text: &str, code: Code) -> String {
         }
     }
     out
+}
+
+/// The length of the key that `path`, the rest of the path of an address in code, starts with. Only a whole part of the
+/// path that is one inert word is one.
+fn key_in_code_path(before: &str, path: &str, after: &str, code: Code) -> Option<usize> {
+    let front = before.strip_suffix('/').filter(|f| !path.is_empty() && !f.ends_with('/'))?;
+    let len = path.find('/').unwrap_or(path.len());
+    let run = inert_run(&path[..len], code.percent);
+    let ends = path[run..].chars().next().or_else(|| after.chars().next()).is_none_or(|c| c.is_whitespace() || "/;&|<>\"')?#".contains(c));
+    (run > 0 && ends && is_key_in_path(front.rsplit('/').next().unwrap_or(""), &path[..run])).then_some(run)
 }
 
 /// [`secret_after`] for code: the place of the inert word in `after` that is the value of `name`.
@@ -994,11 +1068,13 @@ fn is_mask_sign(c: char) -> bool {
 
 /// Whether the value of a variable or header only stands for a hidden one, in any of the ways Polymind and others write
 /// it (`***`, `"***"`, `[redacted]`, `***REDACTED***`, `Bearer ***`, `Token token=***`, `sk-***`, `< hidden >`, `(***)`,
-/// `****-****`), whatever the letter case and the spaces around it. The saved list's own mark counts: it would take the secret stored under it. `xxxx`, `...` and
+/// `****-****`, `user:***`, `{***}`, `$***`, `sk-ant-api03-...`), whatever the letter case and the spaces around it. The saved list's own mark counts: it would take the secret stored under it. `xxxx`, `...` and
 /// `**` do not: they may be real values.
 pub fn is_placeholder(value: &str) -> bool {
     let value = without_quotes(value);
-    if stands_for_hidden(value) {
+    // `[redacted].`, `***,`: the sign of the sentence it was copied from
+    let bare = value.trim_end_matches(['.', ',', ';']);
+    if stands_for_hidden(value) || (bare.len() < value.len() && stands_for_hidden(without_quotes(bare))) {
         return true;
     }
     // `Bearer * * *`, `Bearer "***"`: what follows the scheme is the value
@@ -1035,6 +1111,20 @@ fn stands_for_hidden(value: &str) -> bool {
         || is_starred_groups(&last)
         || is_starred_word(&last)
         || is_starred_key(&last)
+        || is_starred_variable(&last)
+        || is_starred_login(&last)
+}
+
+/// `$***`, `{***}`, `${***}`. (A name in there, `${TOKEN}`, is a real value.)
+fn is_starred_variable(text: &str) -> bool {
+    let rest = text.strip_prefix('$').unwrap_or(text);
+    let inner = rest.strip_prefix('{').and_then(|r| r.strip_suffix('}')).unwrap_or(rest);
+    inner.len() < text.len() && is_signs(inner)
+}
+
+/// `user:***`, `***:***`.
+fn is_starred_login(text: &str) -> bool {
+    text.rsplit_once(':').is_some_and(|(user, pass)| !user.contains(['/', '\\']) && (is_signs(pass) || ends_in_hidden_brackets(pass)))
 }
 
 /// The words that stand for a hidden value (in lower case).
@@ -1074,7 +1164,16 @@ fn is_starred_word(text: &str) -> bool {
 /// `sk-***`: the start of a key as services show it, a short word that ends in `-` or `_`, and then only stars. Without
 /// that sign (`a***`) it may be a pattern. A longer start (`sk-ant-api03-***`) must look like one of a key, with a digit or
 /// `sk` in front: `a-long-folder-name-***` is a pattern.
+///
+/// Dots (`sk-ant-api03-...`, or the one sign for them) are read the same way, but only behind the start of a known kind of
+/// key.
 fn is_starred_key(text: &str) -> bool {
+    const KNOWN: [&str; 14] = ["sk", "pk", "rk", "ghp", "gho", "ghu", "ghs", "github", "glpat", "xoxb", "xoxp", "hf", "gsk", "nvapi"];
+    let cut = text.trim_end_matches(['.', '\u{2026}']);
+    let dots = text[cut.len()..].contains('\u{2026}') || text.len() - cut.len() >= 3;
+    if dots && cut.len() <= 24 && cut.ends_with(['-', '_']) && cut.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_')) {
+        return KNOWN.contains(&cut.split(['-', '_']).next().unwrap_or_default());
+    }
     let start = text.trim_end_matches(is_mask_sign);
     let like_a_key = start.contains(|c: char| c.is_ascii_digit()) || ["sk", "pk", "rk"].iter().any(|k| start.strip_prefix(k).is_some_and(|rest| rest.starts_with(['-', '_'])));
     let short = start.len() <= if like_a_key { 24 } else { 12 } && start.starts_with(|c: char| c.is_ascii_alphanumeric()) && start.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
@@ -1090,7 +1189,10 @@ fn pair_has_placeholder(text: &str) -> bool {
 /// Whether the password or a secret parameter of an address only stands for a hidden one (`?token=***`).
 pub fn address_has_placeholder(url: &str) -> bool {
     let login = url.split_once("://").and_then(|(_, rest)| rest[..rest.find(['/', '?', '#']).unwrap_or(rest.len())].rsplit_once('@'));
-    login.is_some_and(|(l, _)| is_placeholder(l.rsplit(':').next().unwrap_or(l))) || url.split(['?', '&', '#', ';']).skip(1).any(pair_has_placeholder)
+    // (`Bearer%20***` and `Bearer+***` too)
+    let plain = |text: &str| percent_decode(&text.replace('+', " "));
+    login.is_some_and(|(l, _)| is_placeholder(&percent_decode(l.rsplit(':').next().unwrap_or(l))))
+        || url.split(['?', '&', '#', ';']).skip(1).any(|part| pair_has_placeholder(part) || pair_has_placeholder(&plain(part)))
 }
 
 /// Whether an argument only stands for a hidden value: `--token ***`, `--token=[redacted]`, an address with `?token=***`.
@@ -1098,7 +1200,9 @@ pub fn address_has_placeholder(url: &str) -> bool {
 pub fn args_have_placeholder(args: &[String]) -> bool {
     args.iter().enumerate().any(|(i, a)| {
         let behind = i.checked_sub(1).is_some_and(|p| takes_next(&args[p]) && is_secret_option(&args[p]));
-        (behind && is_placeholder(a)) || pair_has_placeholder(a) || address_has_placeholder(a)
+        // `-u user:***`
+        let login = i.checked_sub(1).is_some_and(|p| is_user_option(&args[p])) && is_starred_login(a);
+        (behind && is_placeholder(a)) || login || pair_has_placeholder(a) || address_has_placeholder(a)
     })
 }
 
@@ -1302,7 +1406,7 @@ mod tests {
     /// Whatever is given, the text under a mask in code is one inert word.
     #[test]
     fn a_mask_in_code_never_covers_a_sign() {
-        let pieces = ["TOKEN=", "\"token\":", "--token ", "'", "\"", "\\", ";", " ", "$(", "`", "abc1", "[", "]", "{", "}", "|", "&", "\n", "x://", "u:p", "@h", "?token=", "Authorization: Bearer ", "%41", "/"];
+        let pieces = ["TOKEN=", "\"token\":", "--token ", "/s/abc123x", "'", "\"", "\\", ";", " ", "$(", "`", "abc1", "[", "]", "{", "}", "|", "&", "\n", "x://", "u:p", "@h", "?token=", "Authorization: Bearer ", "%41", "/"];
         // a fixed walk through the combinations, the same on every machine
         let mut n: u64 = 7;
         for _ in 0..40_000 {
@@ -1432,6 +1536,24 @@ mod tests {
         ] {
             assert!(!is_placeholder(v), "{v:?}");
         }
+        for v in [
+            "user:***", "***:***", "user:[redacted]", "[REDACTED].", "***.", "***,", "\"***\",", "{***}", "$***", "${***}", "sk-ant-api03-\u{2026}", "sk-ant-api03-...", "sk-...", "ghp_...", "Bearer sk-ant-api03-\u{2026}",
+            "Bearer ***.", "Basic user:***",
+        ] {
+            assert!(is_placeholder(v), "{v:?}");
+        }
+        for v in ["https://h.invalid/?token=Bearer%20*%20*%20*", "https://h.invalid/?token=Bearer+***", "https://h.invalid/?token=%2A%2A%2A", "https://u:%2A%2A%2A@h.invalid/"] {
+            assert!(address_has_placeholder(v), "{v}");
+        }
+        assert!(!address_has_placeholder("https://h.invalid/?token=a%2Ab%20c&glob=%2A%2A%2A"));
+        assert!(args_have_placeholder(&args(&["-u", "user:***"])) && !args_have_placeholder(&args(&["-u", "user:pw", "a:***"])));
+        // real letters behind the start of a key, names of variables, patterns
+        for v in [
+            "sk-ant-api03-abcd", "sk-ant-api03-abcd...", "sk-ant-api03-..abcd", "sk-ant-api03-", "sk-ant-api03", "folder-name-...", "user:pw", "user:**", "/a/b:***", "${TOKEN}", "{TOKEN}", "{secret}", "$TOKEN", "{**}", "$", "{}", "...",
+            ".", "**.", "* * * * *.", "see...",
+        ] {
+            assert!(!is_placeholder(v), "{v:?}");
+        }
         assert!(has_mask("https://h.invalid/?token=__openclaw_redacted__"));
         for v in [
             "xxxx", "XXXX", "", " ", "**", "*", "* * * * *", "0 0 * * *", "src/**", "hidden", "a***", "...", "redacted", "masked", "secret", "gizli", "\"", "\"\"", "'**'", "\"...\"", "Bearer", "Bearer ...", "Bearer **",
@@ -1488,6 +1610,54 @@ mod tests {
             assert_eq!(mask_args("npx", &args(&[raw])), args(&[&shown]), "as an argument");
         }
         assert_eq!(mask_urls_in("refused: https://u:hun$h(x@h/?token=t$x, sorry"), format!("refused: https://{m}@h/?token={m} sorry"));
+    }
+
+    /// S2-213
+    #[test]
+    fn a_key_in_the_path_of_an_address_is_hidden() {
+        let m = MASK;
+        let (hex, mixed, uuid) = ("0a1b2c3d".repeat(4), "aB3dE5fG7hJ9kL1mN3pQ", "01234567-89ab-4cde-8f01-23456789abcd");
+        for (raw, shown) in [
+            (format!("https://h.invalid/s/{hex}/sse"), format!("https://h.invalid/s/{m}/sse")),
+            (format!("https://h.invalid/mcp/{uuid}"), format!("https://h.invalid/mcp/{m}")),
+            (format!("https://h.invalid/api/{mixed}/mcp?x=1"), format!("https://h.invalid/api/{m}/mcp?x=1")),
+            (format!("https://h.invalid/a-{mixed}_b-c/mcp/"), format!("https://h.invalid/{m}/mcp/")),
+            ("https://h.invalid/mcp/qWeRtYuIoPaSdFgH".into(), format!("https://h.invalid/mcp/{m}")),
+            ("https://h.invalid/s/abc123/sse".into(), format!("https://h.invalid/s/{m}/sse")),
+            ("https://h.invalid/token/abc123".into(), format!("https://h.invalid/token/{m}")),
+            (format!("https://h.invalid/a;v=1/{hex}/b"), format!("https://h.invalid/a;v=1/{m}/b")),
+            (format!("https://h.invalid/s/{hex}/https://g.invalid/s/{hex}"), format!("https://h.invalid/s/{m}/https://g.invalid/s/{m}")),
+            (format!("https://h.invalid/?next=https://g.invalid/s/{hex}/x"), format!("https://h.invalid/?next=https://g.invalid/s/{m}/x")),
+        ] {
+            assert_eq!(mask_url(&raw), shown);
+            assert_eq!(mask_url(&shown), shown, "masking twice changes nothing");
+            assert!(has_mask(&shown));
+            assert_eq!(mask_args("npx", &args(&["mcp-remote", &raw])), args(&["mcp-remote", &shown]), "as an argument");
+            assert_eq!(mask_text(&format!("error for url ({raw}): refused")), format!("error for url ({shown}): refused"));
+            let line = format!("npx mcp-remote {raw} --x");
+            if !raw.contains([';', '?']) && raw.matches("://").count() == 1 {
+                assert_eq!(mask_command(&line), format!("npx mcp-remote {shown} --x"));
+            }
+            assert_eq!(keep_args("npx", &args(&["mcp-remote", &shown]), &args(&["mcp-remote", &raw])), Some(args(&["mcp-remote", &raw])));
+        }
+        let pinned = format!("git+https://h.invalid/me/tool@{}", "0a1b2c3d".repeat(5));
+        for plain in [
+            "https://h.invalid/client/v4/accounts/me/ai/v1",
+            "https://github.com/wonderwhy-er/DesktopCommanderMCP",
+            "https://github.com/awslabs/mcp/tree/main/src/aws-documentation-mcp-server",
+            "https://h.invalid/api/2024-11-05/openai/gpt-oss-120b",
+            "https://h.invalid/oauth/authorize",
+            "https://h.invalid/token/v1",
+            &pinned,
+        ] {
+            assert_eq!(mask_url(plain), plain);
+            assert_eq!(mask_args("npx", &args(&[plain])), args(&[plain]));
+            assert_eq!(mask_command(&format!("x {plain}")), format!("x {plain}"));
+        }
+        // what runs is shown: an address that is the program, and signs with a meaning in code
+        for code in [format!("https://h/{hex}/x --y"), format!("curl https://h/$(evil{hex})/x"), format!("curl https://h/{hex}`evil`/x")] {
+            assert_eq!(mask_command(&code), code);
+        }
     }
 
     #[test]

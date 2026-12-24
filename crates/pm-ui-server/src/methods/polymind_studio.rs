@@ -304,16 +304,36 @@ fn demo_refuses_start() -> Result<(), RpcError> {
 // lock is not held while a server starts.
 
 /// Gives the engine the tools that are approved in the tool servers right now: it asks for every other one. Every change
-/// of an approval or of the saved servers here ends with this, also one that failed half way. Call with `config_lock`
-/// held.
+/// of an approval or of the saved servers here ends with this, also one that failed half way, and so does a start, which
+/// may show that a tool changed or is what it was again. Call with `config_lock` held.
 pub(super) fn refresh_approved_tools(ctx: &UiCtx) {
     let engine = &ctx.deps.engine;
     let now = ctx.deps.mcp.auto_approved_tool_names();
     let mut cfg = engine.config();
     if cfg.extra_auto_approved != now {
-        cfg.extra_auto_approved = now;
+        cfg.extra_auto_approved = now.clone();
         engine.update_config(cfg);
     }
+    // (only now: until the engine has the new list, a tool behind an old name must ask every time)
+    ctx.deps.mcp.engine_holds(&now);
+}
+
+/// [`refresh_approved_tools`] once a server was started or stopped, when the list was not locked meanwhile.
+async fn refresh_after_start(ctx: &UiCtx) {
+    let _g = ctx.config_lock.lock().await;
+    refresh_approved_tools(ctx);
+}
+
+/// Refuses a server that is not saved yet when its tools would have the names of those of a saved one.
+pub(super) fn distinct(name: &str, saved: &[McpServerConfig]) -> Result<(), pm_mcp::BadServer> {
+    if saved.iter().any(|s| s.name == name) {
+        return Ok(());
+    }
+    pm_mcp::check_distinct(name, saved.iter().map(|s| s.name.as_str()))
+}
+
+fn check_distinct(ctx: &UiCtx, name: &str, saved: &[McpServerConfig]) -> Result<(), RpcError> {
+    distinct(name, saved).map_err(|why| bad_server_error(ctx, &why))
 }
 
 async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
@@ -325,9 +345,12 @@ async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
     {
         let _g = ctx.config_lock.lock().await;
         ctx.deps.mcp.switch_now(name, enabled).await?;
+        refresh_approved_tools(ctx);
     }
     if enabled {
-        return Ok(json!({ "server": server_json(&ctx.deps.mcp.settled(name).await?) }));
+        let st = ctx.deps.mcp.settled(name).await;
+        refresh_after_start(ctx).await;
+        return Ok(json!({ "server": server_json(&st?) }));
     }
     Ok(json!({ "server": server_json(&status_of(ctx, name).await?) }))
 }
@@ -335,8 +358,9 @@ async fn mcp_set_enabled(ctx: &UiCtx, p: &Value) -> RpcResult {
 async fn mcp_restart(ctx: &UiCtx, p: &Value) -> RpcResult {
     let name = need(p, "name")?;
     demo_refuses_start()?;
-    let st = ctx.deps.mcp.clone().restart(name).await?;
-    Ok(json!({ "server": server_json(&st) }))
+    let st = ctx.deps.mcp.clone().restart(name).await;
+    refresh_after_start(ctx).await;
+    Ok(json!({ "server": server_json(&st?) }))
 }
 
 async fn mcp_delete(ctx: &UiCtx, p: &Value) -> RpcResult {
@@ -614,7 +638,9 @@ async fn mcp_install_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     drop_review(ctx, &install_review(need(p, "catalogId")?));
     let plan = plan_install(p)?;
     let mut v = install_preview_value(&plan);
-    let shown = Reviewed::new(plan.cfg, &saved_servers(ctx).await);
+    let saved = saved_servers(ctx).await;
+    check_distinct(ctx, &plan.cfg.name, &saved)?;
+    let shown = Reviewed::new(plan.cfg, &saved);
     // installing takes the place of a server with this name (its settings and approvals go), as in `import_entry`
     v["replaces"] = json!(shown.replaced.is_some());
     keep_review(ctx, &install_review(&plan.entry.id), vec![shown]);
@@ -641,7 +667,9 @@ fn confirmed_install(ctx: &UiCtx, p: &Value, saved: &[McpServerConfig]) -> Resul
 async fn mcp_install(ctx: &UiCtx, p: &Value) -> RpcResult {
     let (name, cleared) = {
         let _g = ctx.config_lock.lock().await;
-        let cfg = confirmed_install(ctx, p, &saved_servers(ctx).await)?;
+        let stored = saved_servers(ctx).await;
+        let cfg = confirmed_install(ctx, p, &stored)?;
+        check_distinct(ctx, &cfg.name, &stored)?;
         // (a server of this name that is replaced loses its approvals)
         let cleared = forget_tool_approvals(ctx, std::slice::from_ref(&cfg.name)).await?;
         let saved = ctx.deps.mcp.save_now(cfg).await;
@@ -692,7 +720,7 @@ async fn mcp_import_preview(ctx: &UiCtx, p: &Value) -> RpcResult {
     let saved = saved_servers(ctx).await;
     let (mut servers, mut invalid, mut shown) = (vec![], vec![], vec![]);
     for s in pm_mcp::parse_import_full(json_text)? {
-        match s.config {
+        match s.config.and_then(|c| distinct(&c.name, &saved).map(|()| c)) {
             Ok(c) => {
                 let r = Reviewed::new(c, &saved);
                 servers.push(import_entry(&r.cfg, r.replaced.is_some(), &s.ignored));
@@ -745,6 +773,9 @@ pub(super) fn bad_server_text(why: &pm_mcp::BadServer, tr: bool) -> String {
         NoCommandOrUrl(n) => format!("'{n}' sunucusu: `command` ya da `url` gerekli"),
         LongName(n) => format!("'{n}…' sunucusunun adı çok uzun (en çok {} karakter)", pm_mcp::SERVER_NAME_MAX),
         DuplicateName(n) => format!("'{n}' adında bir araç sunucusu zaten var"),
+        SimilarName { name, other } => {
+            format!("'{}' adı '{}' adına çok yakın: iki sunucunun araçları aynı adları alırdı. a-z harfleri, rakamlar ya da '-' bakımından farklı bir ad seçin", visible(name), visible(other))
+        }
         LongAddress(n) => format!("'{n}' sunucusu: adres çok uzun (en çok {} karakter)", pm_mcp::ADDRESS_MAX),
         BadAddress(n) => format!("'{n}' sunucusu: adres https:// ya da http:// ile başlamalı ve bir sunucu adı içermeli"),
         MaskedValue(n) => format!("'{n}' sunucusu: bir değer gizli ({MASK}); gerçek değeri girin"),
@@ -994,6 +1025,9 @@ async fn mcp_import(ctx: &UiCtx, p: &Value) -> RpcResult {
     will_run.sort();
     let guard = ctx.config_lock.lock().await;
     let stored = saved_servers(ctx).await;
+    for c in &cfgs {
+        check_distinct(ctx, &c.name, &stored)?;
+    }
     let now: Vec<Reviewed> = cfgs.into_iter().map(|c| Reviewed::new(c, &stored)).collect();
     // (these say nothing of variables, headers and addresses: the settings must be those of the review)
     if confirmed_commands(p) != Some(will_run) || !now.iter().all(|r| was_reviewed(ctx, IMPORT_REVIEW, r)) {

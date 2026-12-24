@@ -497,6 +497,35 @@ async fn an_import_reports_a_name_that_differs_only_by_spaces() {
     h.server.stop().await;
 }
 
+/// An import takes no server whose tools would have the names of those of another one.
+#[tokio::test]
+async fn an_import_refuses_a_name_too_close_to_a_saved_one() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let one = |name: &str| json!({ "mcpServers": { name: { "command": "one", "disabled": true } } }).to_string();
+    let import = |doc: &str| json!({ "json": doc, "confirmed": true, "confirmedCommands": ["one"] });
+    for _ in 0..2 {
+        // the second time it replaces itself
+        c.request("polymind.mcp.importPreview", json!({ "json": one("my srv") })).await;
+        c.request("polymind.mcp.import", import(&one("my srv"))).await;
+    }
+    let mut texts = vec![];
+    for locale in ["en", "tr"] {
+        c.request("polymind.window.setLanguage", json!({ "locale": locale })).await;
+        for method in ["polymind.mcp.importPreview", "polymind.mcp.import"] {
+            let r = c.request_raw(method, import(&one("my_srv"))).await;
+            assert_eq!(r["error"]["details"]["code"], "server_name_similar", "{r}");
+            texts.push(r["error"]["message"].clone());
+        }
+    }
+    assert!(texts[0] == texts[1] && texts[2] == texts[3] && texts[0] != texts[2], "{texts:?}");
+    let doc = json!({ "mcpServers": { "my_srv": { "command": "one", "disabled": true }, "z": { "command": "one", "disabled": true } } }).to_string();
+    let pv = c.request("polymind.mcp.importPreview", json!({ "json": doc })).await;
+    assert_eq!((&pv["servers"][0]["name"], &pv["invalid"][0]["code"]), (&json!("z"), &json!("server_name_similar")), "{pv}");
+    assert_eq!(c.request("polymind.mcp.list", json!({})).await["servers"].as_array().unwrap().len(), 1);
+    h.server.stop().await;
+}
+
 #[tokio::test]
 async fn media_models_generate_read_and_files_policy() {
     let h = harness().await;

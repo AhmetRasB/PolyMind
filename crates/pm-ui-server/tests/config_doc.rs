@@ -1,6 +1,7 @@
 //! `config.get/patch/set` for tool (MCP) servers over the real WebSocket protocol: what is refused before anything is
 //! saved, hidden values, renaming, and the defaults of a setting taken out. No network, no program is started.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -36,16 +37,69 @@ impl ProviderFactory for NoFactory {
     }
 }
 
+/// A database that can refuse to delete an "Always allow".
+struct Stuck {
+    db: Arc<SqliteStore>,
+    keeps_grants: AtomicBool,
+}
+
+macro_rules! pass_on {
+    ($($name:ident($($arg:ident: $ty:ty),*) -> $out:ty;)*) => {
+        #[async_trait::async_trait]
+        impl Store for Stuck {
+            async fn delete_session_grant(&self, session_id: &str, grant_key: &str) -> PmResult<bool> {
+                if self.keeps_grants.load(Ordering::SeqCst) {
+                    return Err(PmError::Other("the database cannot be written".into()));
+                }
+                self.db.delete_session_grant(session_id, grant_key).await
+            }
+            $(async fn $name(&self, $($arg: $ty),*) -> PmResult<$out> {
+                self.db.$name($($arg),*).await
+            })*
+        }
+    };
+}
+
+pass_on! {
+    list_projects() -> Vec<Project>;
+    upsert_project(p: &Project) -> ();
+    delete_project(id: &str) -> ();
+    list_sessions(project_id: Option<&str>, include_archived: bool) -> Vec<SessionMeta>;
+    get_session(id: &str) -> Option<SessionMeta>;
+    upsert_session(s: &SessionMeta) -> ();
+    delete_session(id: &str) -> ();
+    child_sessions(parent_id: &str) -> Vec<SessionMeta>;
+    list_messages(session_id: &str) -> Vec<Message>;
+    append_message(session_id: &str, m: &Message) -> ();
+    update_message(session_id: &str, m: &Message) -> ();
+    truncate_after(session_id: &str, message_id: &str) -> ();
+    search_messages(query: &str, limit: usize) -> Vec<(SessionMeta, Message)>;
+    list_agents() -> Vec<AgentProfile>;
+    upsert_agent(a: &AgentProfile) -> ();
+    delete_agent(id: &str) -> ();
+    list_checkpoints(session_id: &str) -> Vec<Checkpoint>;
+    add_checkpoint(c: &Checkpoint) -> ();
+    record_usage(u: &UsageRecord) -> ();
+    usage_summary(q: &UsageQuery) -> UsageSummary;
+    recent_usage(limit: usize) -> Vec<UsageRecord>;
+    kv_get(key: &str) -> Option<Value>;
+    kv_set(key: &str, value: &Value) -> ();
+    kv_delete(key: &str) -> ();
+    kv_list(prefix: &str) -> Vec<(String, Value)>;
+    list_session_grants() -> Vec<SessionGrant>;
+    put_session_grant(g: &SessionGrant) -> ();
+}
+
 struct Harness {
     server: UiServer,
     mcp: Arc<pm_mcp::McpManager>,
     engine: Arc<Engine>,
-    store: Arc<SqliteStore>,
+    store: Arc<Stuck>,
     port: u16,
 }
 
 async fn harness() -> Harness {
-    let store = SqliteStore::open_in_memory().unwrap();
+    let store = Arc::new(Stuck { db: SqliteStore::open_in_memory().unwrap(), keeps_grants: AtomicBool::new(false) });
     let hub = UiEventHub::new();
     let gate = Arc::new(UiPermissionGate::new());
     let router = Router::new(store.clone(), Arc::new(MemorySecrets::new()), Arc::new(NoFactory), Router::builtin_catalog()).await.unwrap();
@@ -366,5 +420,105 @@ async fn a_section_taken_out_goes_back_to_its_defaults_and_refusals_follow_the_w
         assert_eq!(code(&r), want, "{r}");
         assert!(r["error"]["message"].as_str().unwrap().contains(text), "{r}");
     }
+    h.server.stop().await;
+}
+
+/// A document that is refused because approvals cannot be removed saves nothing: no setting, no server, no approval.
+#[tokio::test]
+async fn a_document_refused_for_its_approvals_saves_nothing() {
+    let h = harness().await;
+    let mut c = Client::open(&h, "en").await;
+    let program = json!({ "command": "definitely-not-installed", "enabled": false });
+    assert_eq!(c.servers(json!({ "f1": program, "f2": program, "f3": program })).await["ok"], true);
+    let mut cfg = h.mcp.list().await.into_iter().find(|s| s.config.name == "f2").unwrap().config;
+    cfg.auto_approve = vec!["a".into(), "b".into()];
+    h.mcp.save(cfg).await.unwrap();
+    let mut cfg = h.engine.config();
+    cfg.auto_approve.mcp_tool_allowlist = vec!["mcp__f1__a".into(), "mcp__f2__a".into()];
+    h.engine.update_config(cfg);
+    let chat = h.engine.create_session(Default::default()).await.unwrap().id;
+    h.store.put_session_grant(&SessionGrant { session_id: chat, grant_key: "mcp__f1__a|Mcp|".into(), tool: "mcp__f1__a".into(), approval_id: None, created_at: 1 }).await.unwrap();
+
+    let doc = json!({
+        "polymind": { "maxTurns": 77, "globalInstructions": "new" },
+        "ui": { "prefs": { "theme": "x" } },
+        "mcp": { "servers": { "f1": { "args": ["other"] }, "f2": { "autoApprove": ["a"], "timeoutSecs": 9 }, "f3": null, "f4": program } },
+    });
+    // (not the note of where the folder of a chat is, which any look at the chats may write)
+    let saved = async || h.store.kv_list("").await.unwrap().into_iter().filter(|(k, _)| !k.starts_with("access/home/")).collect::<Vec<_>>();
+    let before = (c.request("config.get", json!({})).await["payload"].clone(), json!(h.mcp.list().await), saved().await);
+    h.store.keeps_grants.store(true, Ordering::SeqCst);
+    let r = c.patch(doc.clone()).await;
+    assert_eq!(code(&r), "approvals_not_removed", "{r}");
+    let after = (c.request("config.get", json!({})).await["payload"].clone(), json!(h.mcp.list().await), saved().await);
+    assert_eq!(before, after);
+    assert_eq!(h.engine.config().max_turns, EngineConfig::default().max_turns);
+    assert_eq!(h.store.list_session_grants().await.unwrap().len(), 1);
+
+    // the same document once the database can be written
+    h.store.keeps_grants.store(false, Ordering::SeqCst);
+    let r = c.patch(doc).await;
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!((&r["payload"]["notices"][0]["code"], &r["payload"]["notices"][0]["servers"]), (&json!("MCP_APPROVALS_CLEARED"), &json!(["f1"])), "{r}");
+    assert_eq!(h.engine.config().max_turns, 77);
+    assert_eq!(h.engine.config().auto_approve.mcp_tool_allowlist, ["mcp__f2__a"]);
+    let list = h.mcp.list().await;
+    let f2 = &list.iter().find(|s| s.config.name == "f2").unwrap().config;
+    assert_eq!((list.len(), f2.auto_approve.as_slice(), f2.timeout_secs), (3, ["a".to_string()].as_slice(), Some(9)));
+    h.server.stop().await;
+}
+
+/// Two servers whose tools would have the same names are never both saved.
+#[tokio::test]
+async fn a_name_that_gives_the_tool_names_of_another_server_is_refused() {
+    let h = harness().await;
+    let mut en = Client::open(&h, "en").await;
+    let mut tr = Client::open(&h, "tr").await;
+    let program = json!({ "command": "definitely-not-installed", "enabled": false });
+    assert_eq!(en.servers(json!({ "my srv": program })).await["ok"], true);
+    let doc = json!({ "polymind": { "maxTurns": 77 }, "mcp": { "servers": { "my_srv": program } } });
+    let (e, t) = (en.patch(doc.clone()).await, tr.patch(doc).await);
+    assert_eq!((code(&e), code(&t)), ("server_name_similar", "server_name_similar"), "{e}");
+    assert!(e["error"]["message"].as_str().unwrap().contains("too close to 'my srv'"), "{e}");
+    assert!(t["error"]["message"].as_str().unwrap().contains("'my srv' adına çok yakın"), "{t}");
+    assert_eq!(code(&en.servers(json!({ "çay": program, "şay": program })).await), "server_name_similar");
+    assert_eq!((h.mcp.list().await.len(), h.engine.config().max_turns), (1, EngineConfig::default().max_turns));
+    // a new name for the same server is fine
+    let r = en.servers(json!({ "my srv": null, "my_srv": program })).await;
+    assert_eq!(r["ok"], true, "{r}");
+    let list = h.mcp.list().await;
+    assert_eq!((list.len(), list[0].config.name.as_str()), (1, "my_srv"));
+    h.server.stop().await;
+}
+
+/// A command for a server that has an address is not used, and the answer says so.
+#[tokio::test]
+async fn settings_the_kind_of_server_does_not_use_are_named() {
+    let h = harness().await;
+    let mut en = Client::open(&h, "en").await;
+    let mut tr = Client::open(&h, "tr").await;
+    let web = json!({ "url": "http://127.0.0.1:9/mcp", "headers": { "X-Mode": "a" }, "enabled": false });
+    let r = en.servers(json!({ "web": web })).await;
+    assert!(r["ok"] == true && r["payload"]["notices"].is_null(), "{r}");
+    let saved = json!(h.mcp.list().await[0].config);
+    let patch = json!({ "web": { "command": "definitely-not-installed", "args": ["a"], "env": {} } });
+    let (e, t) = (en.servers(patch.clone()).await, tr.servers(patch).await);
+    for (r, text) in [(&e, "were not saved"), (&t, "kaydedilmedi")] {
+        let n = &r["payload"]["notices"];
+        assert_eq!((&r["payload"]["noop"], n.as_array().unwrap().len()), (&json!(true), 1), "{r}");
+        assert_eq!((&n[0]["code"], &n[0]["servers"]), (&json!("MCP_SETTINGS_IGNORED"), &json!(["web"])));
+        let message = n[0]["message"].as_str().unwrap();
+        assert!(message.contains(text) && message.contains("web (command, args)"), "{message}");
+    }
+    assert_eq!(json!(h.mcp.list().await[0].config), saved);
+    // beside a real change
+    let r = en.servers(json!({ "web": { "timeoutSecs": 9, "command": "x" } })).await;
+    assert!(r["payload"]["noop"].is_null() && r["payload"]["notices"][0]["code"] == "MCP_SETTINGS_IGNORED", "{r}");
+    // with the other kind the command counts; the address left over from before was not written by the user
+    let r = en.servers(json!({ "web": { "transport": "stdio", "command": "definitely-not-installed" } })).await;
+    assert!(r["ok"] == true && r["payload"]["notices"].is_null(), "{r}");
+    assert!(matches!(&h.mcp.list().await[0].config.transport, McpTransport::Stdio { command, .. } if command == "definitely-not-installed"));
+    let r = en.servers(json!({ "web": { "transport": "stdio", "url": "http://127.0.0.1:9/other" } })).await;
+    assert!(r["payload"]["notices"][0]["message"].as_str().unwrap().contains("web (url)"), "{r}");
     h.server.stop().await;
 }

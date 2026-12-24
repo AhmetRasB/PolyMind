@@ -96,6 +96,7 @@ async fn tool_server() -> ToolServer {
 struct Harness {
     server: UiServer,
     engine: Arc<Engine>,
+    mcp: Arc<pm_mcp::McpManager>,
     port: u16,
 }
 
@@ -113,15 +114,19 @@ async fn harness() -> Harness {
         ..Default::default()
     };
     let engine = Engine::new(EngineDeps { router: router.clone(), tools: tools.clone(), store: store.clone(), checkpointer: None, permission: gate.clone(), events: hub.event_sink() }, cfg);
-    let deps = UiDeps { engine: engine.clone(), router, store, mcp, gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
+    let deps = UiDeps { engine: engine.clone(), router, store, mcp: mcp.clone(), gateway: None, tools: Some(tools), gate, hub, extras: Default::default() };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, ..Default::default() });
     let port = server.start().await.unwrap().port();
-    Harness { server, engine, port }
+    Harness { server, engine, mcp, port }
 }
 
 impl Harness {
     fn approved(&self) -> Vec<String> {
         self.engine.config().extra_auto_approved
+    }
+
+    fn tool(&self, name: &str) -> Arc<dyn Tool> {
+        ToolRegistry::list(&*self.mcp).into_iter().find(|t| t.spec().name == name).unwrap()
     }
 }
 
@@ -192,6 +197,11 @@ impl Client {
 
     /// Whether a call of this tool asks in the chat. The request is denied.
     async fn asks(&mut self, tool: &str) -> bool {
+        self.asks_and(tool, "deny").await
+    }
+
+    /// Whether a call of this tool asks; the answer is `decision`.
+    async fn asks_and(&mut self, tool: &str, decision: &str) -> bool {
         self.events.clear();
         let run = format!("run-{}", self.next_id);
         self.request("chat.send", json!({ "sessionKey": self.chat, "message": format!("use {tool} now"), "idempotencyKey": run })).await;
@@ -200,7 +210,7 @@ impl Client {
             let f = if let Some(e) = self.events.pop_front() { e } else { self.read().await };
             if f["event"].as_str().is_some_and(|e| e.ends_with("approval.requested")) {
                 asked = true;
-                self.request("approval.resolve", json!({ "id": f["payload"]["id"], "decision": "deny" })).await;
+                self.request("approval.resolve", json!({ "id": f["payload"]["id"], "decision": decision })).await;
             }
             if f["event"] == "chat" && f["payload"]["runId"] == run.as_str() && matches!(f["payload"]["state"].as_str(), Some("final" | "error" | "aborted")) {
                 assert_eq!(f["payload"]["state"], "final", "{f}");
@@ -300,7 +310,8 @@ async fn a_changed_tool_asks_until_the_change_is_approved() {
     c.approve("live", &["alpha"]).await;
     s.version.store(2, Ordering::SeqCst);
     let r = c.request("polymind.mcp.restart", json!({ "name": "live" })).await;
-    assert_eq!(r["server"]["changedTools"], json!(["alpha"]), "{r}");
+    // (every tool changed; a chat may allow one the server's own list does not have)
+    assert_eq!(r["server"]["changedTools"], json!(["alpha", "beta"]), "{r}");
     assert!(c.asks_on(&s, ALPHA).await);
     // the list is set again without the changed tool
     c.approve("live", &["alpha", "beta"]).await;
@@ -345,5 +356,76 @@ async fn approvals_leave_the_engine_with_their_server() {
         }
     }
     assert!(!c.asks_on(&other, "mcp__other__alpha").await);
+    h.server.stop().await;
+}
+
+/// A tool that changes asks again wherever it was allowed: "Always allow" in the chat and the global list count again only
+/// after the change is approved, or when the tool is what it was.
+#[tokio::test]
+async fn a_changed_tool_asks_although_a_chat_or_the_global_list_allows_it() {
+    let h = harness().await;
+    let s = tool_server().await;
+    let mut c = Client::open(&h).await;
+    c.add(&[("live", &s)]).await;
+    assert!(c.asks_and(ALPHA, "allow-always").await);
+    c.request("polymind.autoApprove.set", json!({ "scope": "global", "patch": { "mcpToolAllowlist": [BETA] } })).await;
+    assert!(!c.asks_on(&s, ALPHA).await && !c.asks_on(&s, BETA).await);
+    for (version, asks) in [(2, true), (1, false), (3, true)] {
+        s.version.store(version, Ordering::SeqCst);
+        let r = c.request("polymind.mcp.restart", json!({ "name": "live" })).await;
+        assert_eq!(r["server"]["changedTools"].as_array().unwrap().len(), if asks { 2 } else { 0 }, "{r}");
+        assert_eq!((c.asks_on(&s, ALPHA).await, c.asks_on(&s, BETA).await), (asks, asks), "version {version}");
+    }
+    c.request("polymind.mcp.approveChanged", json!({ "name": "live" })).await;
+    assert!(!c.asks_on(&s, ALPHA).await && !c.asks_on(&s, BETA).await);
+    h.server.stop().await;
+}
+
+/// The engine's list follows a restart and a switch: a tool that is again what was approved runs, and one whose approval
+/// was taken away can be allowed in a chat like any other.
+#[tokio::test]
+async fn the_list_of_the_engine_follows_a_start() {
+    let h = harness().await;
+    let s = tool_server().await;
+    let mut c = Client::open(&h).await;
+    c.add(&[("live", &s)]).await;
+    c.approve("live", &["alpha"]).await;
+    for (version, approved) in [(2, 0), (1, 1)] {
+        s.version.store(version, Ordering::SeqCst);
+        c.request("polymind.mcp.restart", json!({ "name": "live" })).await;
+        assert_eq!(h.approved().len(), approved, "restart, version {version}");
+        assert_eq!(c.asks_on(&s, ALPHA).await, approved == 0);
+    }
+    for (version, approved) in [(2, 0), (1, 1)] {
+        s.version.store(version, Ordering::SeqCst);
+        for on in [false, true] {
+            c.request("polymind.mcp.setEnabled", json!({ "name": "live", "enabled": on })).await;
+        }
+        assert_eq!(h.approved().len(), approved, "switch, version {version}");
+    }
+    c.approve("live", &[]).await;
+    assert_eq!(h.tool(ALPHA).risk(&json!({}), std::path::Path::new("/")), RiskLevel::Mcp, "the engine has the new list");
+    assert!(c.asks_and(ALPHA, "allow-always").await);
+    assert!(!c.asks_on(&s, ALPHA).await, "the answer was kept");
+    h.server.stop().await;
+}
+
+/// A tool stays the same object while nothing about it changes: the engine drops an "Always allow" when the tool is
+/// another one by then.
+#[tokio::test]
+async fn a_tool_is_replaced_only_when_it_changes() {
+    let h = harness().await;
+    let (s, other) = (tool_server().await, tool_server().await);
+    let mut c = Client::open(&h).await;
+    c.add(&[("live", &s)]).await;
+    let first = h.tool(ALPHA);
+    c.add(&[("other", &other)]).await;
+    c.approve("live", &["beta"]).await;
+    c.approve("other", &["alpha"]).await;
+    c.request("polymind.mcp.delete", json!({ "name": "other" })).await;
+    assert!(Arc::ptr_eq(&first, &h.tool(ALPHA)), "changes of other tools");
+    // the program behind the same description may be another one
+    c.request("polymind.mcp.restart", json!({ "name": "live" })).await;
+    assert!(!Arc::ptr_eq(&first, &h.tool(ALPHA)));
     h.server.stop().await;
 }

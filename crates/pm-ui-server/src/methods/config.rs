@@ -6,7 +6,7 @@
 //! masked the way the MCP page masks them. A hidden value that cannot be restored is refused, never saved or dropped.
 //! Nobody reviews a tool server that is written here, so one that is new or runs something else is saved switched off
 //! (`notices` in the answer say so), and its tools are approved by the rules of `polymind.mcp.setAutoApprove`. A server
-//! that does not say `enabled` stays as it is.
+//! that does not say `enabled` stays as it is. A document that is refused saves nothing.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -108,6 +108,26 @@ fn str_map(v: Option<&Value>) -> BTreeMap<String, String> {
         .unwrap_or_default()
 }
 
+/// How the server of a document entry is reached.
+fn transport_name(e: &Value) -> &str {
+    e.get("transport").and_then(Value::as_str).unwrap_or(if e.get("url").is_some() { "streamable-http" } else { "stdio" })
+}
+
+/// The settings `e` gives anew (they are not in the saved entry `was`) that a server of its kind does not use: a command for
+/// one that has an address, an address for one that runs a command.
+fn ignored_settings(e: &Value, was: Option<&Value>) -> Vec<&'static str> {
+    let unused: &[&'static str] = if transport_name(e) == "stdio" { &["url", "headers"] } else { &["command", "args", "env"] };
+    let empty = |v: &Value| match v {
+        Value::Null => true,
+        Value::String(s) => s.trim().is_empty(),
+        Value::Array(a) => a.is_empty(),
+        Value::Object(o) => o.is_empty(),
+        _ => false,
+    };
+    let given = |k: &&&str| e.get(**k).is_some_and(|v| !empty(v) && was.and_then(|w| w.get(**k)) != Some(v));
+    unused.iter().filter(given).copied().collect()
+}
+
 /// The server config behind a document entry. An error names the setting it is about (empty: the whole entry). What an
 /// older version saved stays valid as long as it is not changed. Without `enabled` a saved server stays as it is; a new
 /// one is saved switched off in any case ([`server_change`]).
@@ -118,7 +138,7 @@ fn mcp_from_entry(tr: bool, name: &str, e: &Value, old: Option<&McpServerConfig>
             return Err((k, say(tr, "a name in it is empty or has invisible characters", "içindeki bir ad boş ya da görünmeyen karakter içeriyor")));
         }
     }
-    let transport_name = e.get("transport").and_then(Value::as_str).unwrap_or(if e.get("url").is_some() { "streamable-http" } else { "stdio" });
+    let transport_name = transport_name(e);
     let transport = match transport_name {
         "stdio" => {
             let command = e.get("command").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).ok_or_else(|| ("command", say(tr, "command required for stdio servers", "stdio sunucuları için komut gerekli")))?;
@@ -643,6 +663,17 @@ pub(super) fn cleared_notice(tr: bool, names: &[String]) -> Value {
     json!({ "code": "MCP_APPROVALS_CLEARED", "servers": names, "message": text })
 }
 
+/// Tells the reader which settings of the document have no effect, server by server.
+fn ignored_notice(tr: bool, ignored: &[(String, Vec<&'static str>)]) -> Value {
+    let list = ignored.iter().map(|(n, keys)| format!("{} ({})", brief(n), keys.join(", "))).collect::<Vec<_>>().join("; ");
+    let text = say(
+        tr,
+        format!("These settings were not saved, because they do not fit how the server is reached: {list}. A server with an address uses `url` and `headers`; one that runs a program uses `command`, `args` and `env`. Set `transport` to change it (`stdio` runs a program)."),
+        format!("Şu ayarlar, sunucuya ulaşma biçimine uymadığı için kaydedilmedi: {list}. Adresi olan sunucu `url` ve `headers` kullanır; program çalıştıran sunucu `command`, `args` ve `env` kullanır. Değiştirmek için `transport` ayarını verin (`stdio` program çalıştırır)."),
+    );
+    json!({ "code": "MCP_SETTINGS_IGNORED", "servers": ignored.iter().map(|(n, _)| n).collect::<Vec<_>>(), "message": text })
+}
+
 /// Validate `new` and apply the differences to Polymind. Returns the changed paths, and notices for the reader about what
 /// was not saved as written.
 async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String>, Vec<Value>), RpcError> {
@@ -655,12 +686,22 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     }
     check_form(tr, "", &document_schema(), old, new)?;
     let existing = ctx.deps.mcp.list().await;
+    // (before an entry that comes out as the saved one is written like it)
+    let ignored: Vec<(String, Vec<&'static str>)> = new
+        .pointer("/mcp/servers")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .map(|(name, e)| (name.trim().to_string(), ignored_settings(e, old.pointer("/mcp/servers").and_then(|s| s.get(name)))))
+        .filter(|(_, keys)| !keys.is_empty())
+        .collect();
+    let mut notices: Vec<Value> = (!ignored.is_empty()).then(|| ignored_notice(tr, &ignored)).into_iter().collect();
     let mut settled = new.clone();
     settle_unchanged(&mut settled, old, &existing);
     let new = &settled;
     let paths = changed_paths(old, new);
     if paths.is_empty() {
-        return Ok((paths, vec![]));
+        return Ok((paths, notices));
     }
     if old.pointer("/agents/entries") != new.pointer("/agents/entries") {
         return Err(issue(tr, "agents.entries", say(tr, "agent profiles are managed in Polymind (Agents), not through the config document", "ajan profilleri yapılandırma belgesinden değil, Polymind'deki Ajanlar sayfasından yönetilir")));
@@ -787,6 +828,7 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         if prev.is_none_or(|p| p.transport != cfg_new.transport) {
             others.push(name.trim().to_string());
         }
+        pm_mcp::check_settings(&cfg_new, prev).map_err(|why| bad_server(tr, &why))?;
         let change = server_change(tr, cfg_new, prev, status.map(|s| s.tools.as_slice()).unwrap_or_default())?;
         if change.kept_off {
             kept_off.push(name.trim().to_string());
@@ -812,17 +854,37 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     }
     let removed: Vec<String> = old_servers.keys().filter(|k| !new_servers.contains_key(*k)).cloned().collect();
 
-    // First, while nothing else is saved: this one can still be refused, when a server takes a tool away meanwhile.
+    // What can still refuse the document comes first, while nothing of it is saved. (A server may have taken a tool away
+    // meanwhile.)
+    let mut checked = vec![];
     for (name, tools) in approvals {
-        let st = ctx.deps.mcp.set_auto_approve(&name, &tools).await.map_err(|e| match e {
+        checked.push(ctx.deps.mcp.check_auto_approve(&name, &tools).map_err(|e| match e {
             PmError::Invalid(m) if m == pm_mcp::UNKNOWN_TOOL => super::polymind_studio::unknown_tool(tr),
             other => other.into(),
-        })?;
-        if let Some(c) = to_save.iter_mut().find(|c| c.name == name) {
-            c.auto_approve = st.config.auto_approve;
+        })?);
+    }
+    others.extend(removed.iter().cloned());
+    let mut lost = super::polymind_coding::forget_tool_approvals(ctx, &others).await?;
+    // (`cfg` was read before that, and the document may name these tools as well)
+    cfg.auto_approve.mcp_tool_allowlist.retain(|tool| {
+        let mut of = others.iter().filter(|s| pm_mcp::is_tool_of(s, tool)).peekable();
+        let keep = of.peek().is_none();
+        lost.extend(of.cloned());
+        keep
+    });
+    for name in others {
+        if lost.contains(&name) && !cleared.contains(&name) {
+            cleared.push(name);
         }
     }
 
+    // From here on only a failing store stops it.
+    for approvals in checked {
+        if let Some(c) = to_save.iter_mut().find(|c| c.name == approvals.server()) {
+            c.auto_approve = approvals.tools().to_vec();
+        }
+        ctx.deps.mcp.apply_auto_approve(approvals).await?;
+    }
     if old.pointer("/ui/prefs") != new.pointer("/ui/prefs") {
         // missing or null: the user took the settings out (any other type was refused above)
         let prefs = match new.pointer("/ui/prefs") {
@@ -852,13 +914,6 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
     }
     ctx.deps.store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
 
-    // (before a new program can start, and after the new global list is stored: it may name these tools as well)
-    others.extend(removed.iter().cloned());
-    for name in super::polymind_coding::forget_tool_approvals(ctx, &others).await? {
-        if !cleared.contains(&name) {
-            cleared.push(name);
-        }
-    }
     for name in removed {
         ctx.deps.mcp.delete(&name).await?;
     }
@@ -866,21 +921,26 @@ async fn apply(ctx: &Arc<UiCtx>, old: &Value, new: &Value) -> Result<(Vec<String
         ctx.deps.mcp.set_enabled(&name, enabled).await?;
     }
     save_servers(ctx, tr, to_save).await?;
-    let notices = [(kept_off, kept_off_notice as fn(bool, &[String]) -> Value), (cleared, cleared_notice)];
-    let notices = notices.into_iter().filter(|(names, _)| !names.is_empty()).map(|(names, notice)| notice(tr, &names)).collect();
+    let more = [(kept_off, kept_off_notice as fn(bool, &[String]) -> Value), (cleared, cleared_notice)];
+    notices.extend(more.into_iter().filter(|(names, _)| !names.is_empty()).map(|(names, notice)| notice(tr, &names)));
     Ok((paths, notices))
 }
 
-/// Refuses the name of a new server that nobody can read, that is too long, or that another server of the document has
-/// (spaces around a name do not count: saving removes them, and one server would replace the other).
+fn bad_server(tr: bool, why: &pm_mcp::BadServer) -> RpcError {
+    RpcError::invalid(super::polymind_studio::bad_server_text(why, tr)).with_detail_code(why.code())
+}
+
+/// Refuses the name of a new server that nobody can read, that is too long, that another server of the document has
+/// (spaces around a name do not count: saving removes them, and one server would replace the other), or that gives its
+/// tools the names of those of another server.
 fn check_new_server_name(tr: bool, name: &str, servers: &Map<String, Value>) -> Result<(), RpcError> {
-    let bad = |why: pm_mcp::BadServer| RpcError::invalid(super::polymind_studio::bad_server_text(&why, tr)).with_detail_code(why.code());
+    let bad = |why: pm_mcp::BadServer| bad_server(tr, &why);
     pm_mcp::check_name(name).map_err(bad)?;
     let trimmed = name.trim();
     if servers.keys().any(|k| k != name && k.trim() == trimmed) {
         return Err(bad(pm_mcp::BadServer::DuplicateName(trimmed.to_string())));
     }
-    Ok(())
+    pm_mcp::check_distinct(name, servers.keys().map(String::as_str)).map_err(bad)
 }
 
 /// Saves (and starts) the servers. Starting goes on in the background; a server that cannot be saved is an error.
@@ -1273,7 +1333,7 @@ mod tests {
         let old = json!({"mcp":{"servers":{
             "web":{"url":"https://h.invalid/?token=s1","headers":{"Authorization":"Bearer s2"}},
             "cmd":{"command":"x","args":["--token","s3"],"env":{"API_KEY":"s4"}}}}});
-        for text in ["\"***\"", "Bearer * * *", "***REDACTED***", "[masked]", "<gizli>", "sk-***", "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}", "__openclaw_redacted__", "******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK, "<hidden>", "* * *", " @Keychain ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}"] {
+        for text in ["\"***\"", "Bearer * * *", "***REDACTED***", "[masked]", "<gizli>", "sk-***", "\u{2588}\u{2588}\u{2588}\u{2588}\u{2588}", "__openclaw_redacted__", "******", "***", "Bearer ***", "[REDACTED]", "Bearer [redacted]", "<redacted>", "@keychain", REDACTED, pm_mcp::MASK, "<hidden>", "* * *", " @Keychain ", "\u{FF0A}\u{FF0A}\u{FF0A}", "\u{25CF}\u{25CF}\u{25CF}\u{25CF}", "user:***", "***:***", "[REDACTED].", "***.", "***,", "{***}", "$***", "sk-ant-api03-\u{2026}", "sk-ant-api03-..."] {
             let s = sent_back(&old, |m| {
                 m["web"]["headers"]["Authorization"] = json!(text);
                 m["cmd"]["env"]["API_KEY"] = json!(text);

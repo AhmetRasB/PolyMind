@@ -1,6 +1,8 @@
 //! Tool / server name sanitising (`mcp__<server>__<tool>`, `[A-Za-z0-9_-]`, max 64 chars).
 
 pub const MAX_TOOL_NAME_LEN: usize = 64;
+/// Where [`tool_name`] cuts a name that is too long, to put a hash behind it.
+const CUT_LEN: usize = MAX_TOOL_NAME_LEN - 9;
 
 /// Replace every character outside `[A-Za-z0-9_-]` with `_`.
 pub fn sanitize_segment(s: &str) -> String {
@@ -38,14 +40,52 @@ pub fn tool_name(server: &str, tool: &str) -> String {
     format!("{}{}", &full[..keep], suffix)
 }
 
+/// The start of every tool name of `server`.
+fn prefix(server: &str) -> String {
+    format!("mcp__{}__", sanitize_segment(server))
+}
+
+/// Whether the names of the tools of both servers start the same (`my srv` and `my_srv`).
+pub fn same_prefix(a: &str, b: &str) -> bool {
+    sanitize_segment(a) == sanitize_segment(b)
+}
+
+/// The registry name of a tool of `server`, given the names of all `saved` servers. It depends on nothing else, so it
+/// stays the same whichever servers run. A name that a tool of another saved server could have as well is given to
+/// neither: it carries a mark made of the real names.
+pub fn registry_name<'a>(server: &str, tool: &str, saved: impl Iterator<Item = &'a str>) -> String {
+    let start = prefix(server);
+    let full = format!("{start}{}", sanitize_segment(tool));
+    let shared = saved.filter(|other| *other != server).map(prefix).any(|other| {
+        // the same start, or that of a server whose name goes on where this one ends (`fs` and `fs__work`)
+        other == start || (other.starts_with(&start) && full.starts_with(&other))
+    });
+    if !shared {
+        return tool_name(server, tool);
+    }
+    // (cut as in `tool_name`, so that `is_tool_of` knows it)
+    let kept = &start[..start.len().min(CUT_LEN)];
+    let mark = &mark_of(server, tool)[..12.min(MAX_TOOL_NAME_LEN - kept.len())];
+    let mut name = format!("{kept}{mark}_{}", sanitize_segment(tool));
+    name.truncate(MAX_TOOL_NAME_LEN);
+    name
+}
+
+fn mark_of(server: &str, tool: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(server.as_bytes());
+    h.update([0]);
+    h.update(tool.as_bytes());
+    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// Whether `registry_name` is a name a tool of `server` can have: also a cut one, and one with a number at its end. Two
 /// servers whose names become the same (`my server` and `my_server`), or where one name goes on where the other ends (`a`
 /// and `a__b`), cannot be told apart by it: the answer is yes for both.
 pub fn is_tool_of(server: &str, registry_name: &str) -> bool {
-    let start = format!("mcp__{}__", sanitize_segment(server));
-    // `tool_name` cuts a long name here and puts a hash behind it
-    let kept = MAX_TOOL_NAME_LEN - 9;
-    registry_name.starts_with(&start) || (start.len() > kept && registry_name.len() == MAX_TOOL_NAME_LEN && registry_name.starts_with(&start[..kept]))
+    let start = prefix(server);
+    registry_name.starts_with(&start) || (start.len() > CUT_LEN && registry_name.len() == MAX_TOOL_NAME_LEN && registry_name.starts_with(&start[..CUT_LEN]))
 }
 
 #[cfg(test)]
@@ -65,6 +105,33 @@ mod tests {
         for other in ["mcp__fs2__read", "mcp__fs_read", "read", "mcp__", ""] {
             assert!(!is_tool_of("fs", other), "{other}");
         }
+    }
+
+    #[test]
+    fn two_saved_servers_never_share_a_tool_name() {
+        let long = "s".repeat(80);
+        let (long_a, long_b) = (format!("{long} "), format!("{long}_"));
+        for (a, b) in [("my srv", "my_srv"), ("çay", "şay"), (long_a.as_str(), long_b.as_str())] {
+            assert!(same_prefix(a, b));
+            for tool in ["a", "read-file", &"x".repeat(70)] {
+                let (one, two) = (registry_name(a, tool, [a, b].into_iter()), registry_name(b, tool, [b, a].into_iter()));
+                assert_ne!(one, two);
+                for (server, name) in [(a, &one), (b, &two)] {
+                    // the plain name belongs to neither, so an old approval of it covers nobody
+                    assert_ne!(*name, tool_name(server, tool));
+                    assert!(is_tool_of(server, name) && name.len() <= MAX_TOOL_NAME_LEN, "{name}");
+                    assert_eq!(registry_name(server, tool, [server].into_iter()), tool_name(server, tool), "alone it is the plain name");
+                }
+            }
+        }
+        // only the one tool that reaches into the names of the other server
+        let saved = ["fs", "fs (work)", "other"];
+        let name = |server, tool| registry_name(server, tool, saved.into_iter());
+        assert_eq!(tool_name("fs", "work___read"), tool_name("fs (work)", "read"));
+        assert_eq!(name("fs (work)", "read"), tool_name("fs (work)", "read"));
+        assert!(!is_tool_of("fs (work)", &name("fs", "work___read")) && is_tool_of("fs", &name("fs", "work___read")));
+        assert_eq!(name("fs", "read"), "mcp__fs__read");
+        assert!(!same_prefix("fs", "fs (work)"));
     }
 
     #[test]

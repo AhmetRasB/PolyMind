@@ -1310,6 +1310,12 @@ fn shown_of(entries: &[McpEntry], saved: &[McpServerConfig]) -> Shown {
     entries.iter().filter_map(config).collect()
 }
 
+/// A new server whose tools would have the names of those of a saved one cannot be imported.
+fn distinct_entries(entries: Vec<McpEntry>, saved: &[McpServerConfig]) -> Vec<McpEntry> {
+    let checked = |c: McpServerConfig| super::polymind_studio::distinct(&c.name, saved).map(|()| c);
+    entries.into_iter().map(|(n, c)| (n, c.and_then(checked))).collect()
+}
+
 /// The folder of an installed plugin, and the text of its `.mcp.json`.
 async fn plugin_mcp(ctx: &UiCtx, name: &str) -> Result<(PathBuf, String), RpcError> {
     let r = roots(ctx, None);
@@ -1345,6 +1351,7 @@ async fn mcp_preview(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         }
         kept.push((key, shown_of(&entries, &servers)));
     }
+    let mut entries = distinct_entries(entries, &servers);
     for why in mcp_lists_ignored(&text) {
         ignored.push(vec![]);
         entries.push((super::polymind_studio::list_name(&why), Err(why)));
@@ -1404,6 +1411,7 @@ async fn mcp_import(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let tr = crate::translate::prefers_turkish(ctx);
     let mut errors = vec![];
     let mut imported = vec![];
+    let entries = distinct_entries(entries, &saved);
     let existing: HashSet<String> = saved.into_iter().map(|s| s.name).collect();
     let comes = |c: &&McpServerConfig| overwrite || !existing.contains(&c.name);
     let new: Vec<String> = entries.iter().filter(|(n, _)| names.contains(n)).filter_map(|(_, c)| c.as_ref().ok()).filter(comes).map(|c| c.name.clone()).collect();
@@ -1566,6 +1574,45 @@ mod tests {
             assert!(read.len() == 1 && read[0].0 == name && read[0].1.is_ok(), "{file}: {read:?}");
             assert!(mcp_lists_ignored(&file.to_string()).is_empty());
         }
+    }
+
+    /// A server of a plugin whose tools would have the names of those of a saved one is refused with its code, in the
+    /// review and in the import, and the approvals of the saved one stay.
+    #[tokio::test]
+    async fn a_plugin_server_too_close_to_a_saved_one_is_refused() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let home = tempfile::tempdir().unwrap();
+        ctx.deps.engine.set_home_dir(Some(home.path().to_path_buf()));
+        let dir = home.path().join(".polymind/plugins/pack");
+        write(&dir.join(".claude-plugin/plugin.json"), &json!({ "name": "pack" }).to_string());
+        let off = json!({ "command": "definitely-not-installed", "disabled": true });
+        write(&dir.join(".mcp.json"), &json!({ "mcpServers": { "my_srv": off, "other": off } }).to_string());
+        let preview = json!({ "plugin": "pack" });
+        let rows = mcp_preview(&ctx, &preview).await.unwrap()["servers"].clone();
+        assert!(rows.as_array().unwrap().iter().all(|r| r["problem"].is_null()), "{rows}");
+        // another window saves the look-alike after the review
+        let transport = McpTransport::Stdio { command: "mine".into(), args: vec![], env: Default::default() };
+        ctx.deps.mcp.save(McpServerConfig { name: "my srv".into(), transport, enabled: false, auto_approve: vec![], timeout_secs: None, catalog_id: None }).await.unwrap();
+        let mut cfg = ctx.deps.engine.config();
+        cfg.auto_approve.mcp_tool_allowlist = vec!["mcp__my_srv__a".into()];
+        ctx.deps.engine.update_config(cfg);
+        let line = "definitely-not-installed";
+        let import = json!({ "plugin": "pack", "names": ["my_srv", "other"], "confirmed": true, "confirmedCommands": [line, line], "overwrite": true });
+        let r = mcp_import(&ctx, &import).await.unwrap();
+        assert_eq!((r["servers"].as_array().unwrap().len(), &r["servers"][0]["name"]), (1, &json!("other")), "{r}");
+        assert_eq!((r["errors"].as_array().unwrap().len(), &r["errors"][0]["name"], &r["errors"][0]["code"]), (1, &json!("my_srv"), &json!("server_name_similar")), "{r}");
+        let why = pm_mcp::check_distinct("my_srv", ["my srv"]).unwrap_err();
+        let (en, tr) = (super::super::polymind_studio::bad_server_text(&why, false), super::super::polymind_studio::bad_server_text(&why, true));
+        assert!(r["errors"][0]["message"] == en.as_str() && en != tr, "{r}");
+        assert!(r["notices"].is_null(), "{r}");
+        assert_eq!(ctx.deps.engine.config().auto_approve.mcp_tool_allowlist, ["mcp__my_srv__a"]);
+        let mut names: Vec<_> = mcp_configs(&ctx).await.into_iter().map(|c| c.name).collect();
+        names.sort();
+        assert_eq!(names, ["my srv", "other"]);
+        // the next review says so
+        let rows = mcp_preview(&ctx, &preview).await.unwrap()["servers"].clone();
+        let row = rows.as_array().unwrap().iter().find(|r| r["name"] == "my_srv").unwrap();
+        assert_eq!((&row["problemCode"], &row["problem"]), (&json!("server_name_similar"), &json!(en)));
     }
 
     /// What the user allowed in a chat for the tools of a server goes when a plugin brings another one of that name, and

@@ -2698,6 +2698,90 @@ async fn regenerate_asks_the_council_again() {
     assert!(after[1].text().starts_with("## Council answers"), "{}", after[1].text());
 }
 
+/// S2-219: a team task is given to the same team again, however the team was started.
+#[tokio::test]
+async fn regenerate_asks_the_team_again() {
+    // the models asked since request `from`
+    let asked = |h: &H, from: usize| {
+        let mut v: Vec<String> = h.router.recorded()[from..].iter().map(|(t, _)| if let RouteTarget::Model { model, .. } = t { model.to_string() } else { "auto".into() }).collect();
+        v.sort();
+        v
+    };
+    let members = ["anthropic/claude", "openai/gpt-x"];
+    for command in [true, false] {
+        let h = simple(|_, _, _| text_events("ok"));
+        let s = new_session(&h).await;
+        let args = RunTeamArgs {
+            session_id: s.id.clone(),
+            task: "compare [a] and b".into(),
+            members: members.iter().map(|m| format!("model:{m}")).collect(),
+            mode: TeamMode::Council,
+            synthesizer: Some(model_target("fake/m")),
+        };
+        let run = if command { h.engine.send(SendArgs::text(&s.id, "/team pipeline @claude @gpt : compare [a] and b")).await.unwrap() } else { h.engine.run_team(args).await.unwrap() };
+        wait_finished(&h, &run).await;
+        let before = msgs(&h, &s.id).await;
+        let first = asked(&h, 0);
+        assert_eq!(first, if command { members.to_vec() } else { vec!["anthropic/claude", "fake/m", "openai/gpt-x"] });
+        crate::msgmeta::mark_unanswered(&*h.store, &s.id, &before[0].id).await;
+
+        let n = h.router.recorded().len();
+        assert_eq!(h.engine.regenerate_as(&s.id, None, "my-run".into()).await.unwrap(), "my-run");
+        assert!(matches!(wait_finished(&h, "my-run").await, AgentEvent::RunFinished { stop_reason: StopReason::EndTurn, error: None, .. }));
+        assert_eq!(asked(&h, n), first, "command {command}");
+        assert!(h.router.recorded()[n].1.messages.last().unwrap().text().contains("compare [a] and b"));
+        let after = msgs(&h, &s.id).await;
+        assert_eq!((after.len(), &after[0].id), (2, &before[0].id), "the task is not added twice: {after:?}");
+        assert_ne!(after[1].id, before[1].id);
+        assert_eq!(after[1].agent.as_deref(), Some("team"));
+        assert_eq!(after[1].text().contains("## Pipeline steps"), command, "the same mode: {}", after[1].text());
+        assert_eq!(mark(&h, &s.id, &after[0], crate::msgmeta::UNANSWERED).await, None, "it has an answer now");
+
+        // a copy of the chat asks the team too, and answers in the copy
+        let fork = h.engine.fork(&s.id, &after[0].id).await.unwrap();
+        let n = h.router.recorded().len();
+        let run = h.engine.regenerate(&fork.id, None).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(asked(&h, n), first, "command {command}");
+        assert_eq!((msgs(&h, &fork.id).await.len(), msgs(&h, &s.id).await.len()), (2, 2));
+
+        // a model chosen for the retry is the only one asked
+        let n = h.router.recorded().len();
+        let run = h.engine.regenerate(&s.id, Some(model_target("fake/m"))).await.unwrap();
+        wait_finished(&h, &run).await;
+        assert_eq!(asked(&h, n), ["fake/m"]);
+    }
+}
+
+/// A member that is gone is named and the old answer stays; a message that only looks like a team task is a message.
+#[tokio::test]
+async fn regenerate_keeps_the_answer_when_a_team_member_is_gone() {
+    let h = simple(|_, _, _| text_events("ok"));
+    let scout: AgentProfile = serde_json::from_value(json!({ "id": "a1", "handle": "scout", "name": "Scout", "target": model_target("fake/m") })).unwrap();
+    h.store.upsert_agent(&scout).await.unwrap();
+    let s = new_session(&h).await;
+    let run = h.engine.send(SendArgs::text(&s.id, "/team @claude @scout : do it")).await.unwrap();
+    wait_finished(&h, &run).await;
+    let (n, before) = (h.router.recorded().len(), msgs(&h, &s.id).await);
+    assert_eq!(h.engine.missing_team_member(&s.id, &before[0]).await.unwrap(), None);
+    h.store.0.lock().unwrap().agents.clear();
+    assert_eq!(h.engine.missing_team_member(&s.id, &before[0]).await.unwrap().as_deref(), Some("@scout"));
+    let err = h.engine.regenerate(&s.id, None).await.unwrap_err().to_string();
+    assert!(err.contains("unknown team member '@scout'"), "{err}");
+    assert_eq!(h.router.recorded().len(), n, "nobody is asked");
+    let ids = |v: &[Message]| v.iter().map(|m| m.id.clone()).collect::<Vec<_>>();
+    assert_eq!(ids(&msgs(&h, &s.id).await), ids(&before));
+
+    let s = new_session(&h).await;
+    let plain = Message::user_text("[Team: parallel] do it");
+    h.store.append_message(&s.id, &plain).await.unwrap();
+    assert_eq!(h.engine.missing_team_member(&s.id, &plain).await.unwrap(), None);
+    let run = h.engine.regenerate(&s.id, None).await.unwrap();
+    wait_finished(&h, &run).await;
+    assert_eq!(h.router.recorded().len(), n + 1, "the chat's model answers");
+    assert!(h.store.child_sessions(&s.id).await.unwrap().is_empty());
+}
+
 // ------------------------------------------------------------------ "Always allow" and a tool that changed
 
 /// A registry whose tools can be replaced, as those of a tool server are: at once, or right after the next `get`.

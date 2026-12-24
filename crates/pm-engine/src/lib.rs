@@ -258,6 +258,9 @@ fn grant_use_key(session_id: &str, key: &str) -> String {
 /// One of several answers side by side: the model, its agent profile and the label its messages carry.
 pub(crate) type FanTarget = (RouteTarget, Option<AgentProfile>, String);
 
+/// What the host does with a chat made under another one (see [`Engine::set_on_child_made`]).
+type OnChildMade = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, PmResult<()>> + Send + Sync>;
+
 /// Bookkeeping for a live run.
 #[derive(Clone)]
 pub(crate) struct RunInfo {
@@ -293,6 +296,9 @@ pub struct Engine {
     notice_origins: Mutex<VecDeque<(String, NoticeOrigin)>>,
     /// Held while a chat's stored record is read, changed and written back (see [`Engine::update_session`]).
     session_rows: tokio::sync::Mutex<()>,
+    /// See [`Engine::rules_lock`].
+    rules: tokio::sync::Mutex<()>,
+    on_child_made: Mutex<Option<OnChildMade>>,
     pub(crate) me: Weak<Engine>,
     home: Mutex<Option<PathBuf>>,
     /// Token saver (terse replies, tool-output compaction); `None` = off. POLYMIND: compact
@@ -311,6 +317,8 @@ impl Engine {
             headless_policy: Mutex::new(HashMap::new()),
             notice_origins: Mutex::new(VecDeque::new()),
             session_rows: tokio::sync::Mutex::new(()),
+            rules: tokio::sync::Mutex::new(()),
+            on_child_made: Mutex::new(None),
             me: me.clone(),
             home: Mutex::new(context::default_home()),
             compaction: Mutex::new(None),
@@ -422,6 +430,40 @@ impl Engine {
         self.session_rows.lock().await
     }
 
+    /// Held while the auto-approve rules of chats change together with what the host notes about them, and while a chat is
+    /// made from another one: the copy has the rules from before such a change and is changed with the others, or those
+    /// from after it. Taken before the lock of [`Engine::update_session`]. Do not make a chat with a parent, and do not
+    /// wait for a run, while holding it.
+    pub fn rules_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.rules
+    }
+
+    /// `hook` gets the id of every chat made under another one, before anybody hears of the chat. [`Engine::rules_lock`] is
+    /// held from the copy of the parent's rules until the hook is done, so it must not take that lock itself. When it
+    /// fails the chat is not made. A second call replaces the first. The hook must not keep the engine alive.
+    pub fn set_on_child_made<F, Fut>(&self, hook: F)
+    where
+        F: Fn(String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = PmResult<()>> + Send + 'static,
+    {
+        *lock(&self.on_child_made) = Some(Arc::new(move |id| Box::pin(hook(id))));
+    }
+
+    /// The new chat `child` after the host's hook, if there is one. Call with [`Engine::rules_lock`] held.
+    async fn child_made(&self, child: SessionMeta) -> PmResult<SessionMeta> {
+        let hook = lock(&self.on_child_made).clone();
+        let Some(hook) = hook else { return Ok(child) };
+        if let Err(e) = hook(child.id.clone()).await {
+            // it has a copy of rules nobody could check
+            let _rows = self.session_rows.lock().await;
+            if let Err(e) = self.deps.store.delete_session(&child.id).await {
+                tracing::warn!("a chat whose rules could not be checked is still there: {e}");
+            }
+            return Err(e);
+        }
+        self.load_session(&child.id).await
+    }
+
     pub(crate) async fn find_profile(&self, key: &str) -> Option<AgentProfile> {
         let k = key.trim().trim_start_matches('@').to_lowercase();
         if k.is_empty() {
@@ -481,6 +523,10 @@ impl Engine {
 
     pub async fn create_session(&self, args: CreateSessionArgs) -> PmResult<SessionMeta> {
         let cfg = self.config();
+        let _rules = match &args.parent_id {
+            Some(_) => Some(self.rules.lock().await),
+            None => None,
+        };
         let parent = match &args.parent_id {
             Some(p) => Some(self.load_session(p).await?),
             None => None,
@@ -542,6 +588,8 @@ impl Engine {
             }
             self.deps.store.upsert_session(&s).await?;
         }
+        let s = if parent.is_some() { self.child_made(s).await? } else { s };
+        drop(_rules);
         self.emit(AgentEvent::SessionUpdated { session: s.clone() });
         Ok(s)
     }
@@ -733,6 +781,49 @@ impl Engine {
             }
         };
         in_memory || stored
+    }
+
+    /// Forget every remembered grant that `gone` picks, in memory and in the store: all of them or, with an error, none.
+    /// Returns them.
+    pub async fn revoke_session_grants(&self, gone: impl Fn(&SessionGrant) -> bool + Send + Sync) -> PmResult<Vec<SessionGrant>> {
+        self.ensure_grants_loaded().await;
+        let store = &self.deps.store;
+        let mut grants: Vec<SessionGrant> = store.list_session_grants().await?.into_iter().filter(|g| gone(g)).collect();
+        // the store first: one that stayed there would be back after a restart
+        let removed = async {
+            for g in &grants {
+                store.delete_session_grant(&g.session_id, &g.grant_key).await?;
+            }
+            match store.list_session_grants().await?.iter().any(&gone) {
+                true => Err(PmError::Other("a grant is still in the store".into())),
+                false => Ok(()),
+            }
+        };
+        if let Err(e) = removed.await {
+            for g in &grants {
+                if let Err(e) = store.put_session_grant(g).await {
+                    tracing::warn!("standing grant {} of session {} could not be put back: {e}", g.grant_key, g.session_id);
+                }
+            }
+            return Err(e);
+        }
+        {
+            let mut map = lock(&self.session_allow);
+            for g in map.values().flat_map(|s| s.values()).filter(|g| gone(g)) {
+                if !grants.iter().any(|x| x.session_id == g.session_id && x.grant_key == g.grant_key) {
+                    grants.push(g.clone());
+                }
+            }
+            for s in map.values_mut() {
+                s.retain(|_, g| !gone(g));
+            }
+            map.retain(|_, s| !s.is_empty());
+        }
+        for g in &grants {
+            lock(&self.grant_use).remove(&format!("{}|{}", g.session_id, g.grant_key));
+            let _ = store.kv_delete(&grant_use_key(&g.session_id, &g.grant_key)).await;
+        }
+        Ok(grants)
     }
 
     pub fn cancel_session(&self, session_id: &str) {
@@ -998,7 +1089,8 @@ impl Engine {
     }
 
     /// Answer the last user message again: what follows it is dropped. The models it names (`@model`, a Compare chat,
-    /// `/council`) are asked again; `target` asks that one model instead.
+    /// `/council`, a team) are asked again; `target` asks that one model instead. Nothing is dropped when a member of the
+    /// team no longer exists.
     pub async fn regenerate(self: &Arc<Self>, session_id: &str, target: Option<RouteTarget>) -> PmResult<String> {
         self.regenerate_as(session_id, target, new_id()).await
     }
@@ -1012,6 +1104,7 @@ impl Engine {
             .iter()
             .rposition(|m| m.role == Role::User)
             .ok_or_else(|| PmError::Invalid("nothing to regenerate".into()))?;
+        let team = if target.is_none() { self.stored_team(session_id, &msgs[last_user]).await? } else { None };
         self.rewind_to(session_id, &msgs, last_user).await?;
         let mut rp = agentloop::RunParams::new(run_id, session_id.to_string(), CancellationToken::new());
         if target.is_some() {
@@ -1019,9 +1112,14 @@ impl Engine {
             return Ok(self.launch(&session, rp));
         }
         let text = msgs[last_user].text();
-        // the only command stored as it was typed: the council answers it again
-        if let Some(question) = text.strip_prefix(slash::COUNCIL_PREFIX) {
-            let action = slash::SlashAction::Council { question: question.to_string(), stored: Some(msgs[last_user].id.clone()) };
+        let stored = Some(msgs[last_user].id.clone());
+        // `/council` is the only command stored as it was typed; a team task has its team stored beside it
+        let action = match (team, text.strip_prefix(slash::COUNCIL_PREFIX)) {
+            (Some(args), _) => Some(slash::SlashAction::Team { args, stored }),
+            (None, Some(question)) => Some(slash::SlashAction::Council { question: question.to_string(), stored }),
+            (None, None) => None,
+        };
+        if let Some(action) = action {
             let run_id = rp.run_id.clone();
             self.register_run(&run_id, &session, 0, &rp.cancel, false);
             let e = self.clone();

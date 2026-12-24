@@ -326,8 +326,9 @@ pub(crate) async fn subscribe(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Ok(json!({ "subscribed": true }))
 }
 
-/// The `permissionMode` param, checked. `null` is the same as leaving it out (`policy::check_params` relies on that);
-/// a blank or a value of another type is refused, or the caller would believe the mode was set.
+/// The `permissionMode` param, checked. `None` when it is left out or `null`: a new chat then has no mode of its own, and
+/// [`patch`] tells the two apart (`policy::check_params` relies on both). A blank or a value of another type is refused,
+/// or the caller would believe the mode was set.
 fn permission_mode_param(ctx: &UiCtx, p: &Value) -> Result<Option<(AgentMode, AutoApprove)>, RpcError> {
     let v = match p.get("permissionMode") {
         None | Some(Value::Null) => return Ok(None),
@@ -365,11 +366,11 @@ pub(crate) enum RulesFrom {
     Role(AutoApprove, bool),
 }
 
-/// Held while the rules of a chat and the note about who set them change together. Taken after every other lock of this
-/// module and of `config_lock`; only the engine's own record lock is taken under it.
-pub(crate) fn rules_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+/// Held while the rules of a chat and the note about who set them change together, and by the engine while a chat is made
+/// from another one (`Engine::rules_lock`). Taken after every other lock of this module and after `config_lock`; only the
+/// engine's own record lock is taken under it.
+pub(crate) async fn lock_rules(ctx: &UiCtx) -> tokio::sync::MutexGuard<'_, ()> {
+    ctx.deps.engine.rules_lock().lock().await
 }
 
 /// Who set the rules of a chat. `None`: not known (a chat from before this was noted, or one without own rules).
@@ -395,23 +396,32 @@ pub(crate) async fn set_rules_from(ctx: &UiCtx, id: &str, from: Option<&RulesFro
     Ok(())
 }
 
-/// A chat made under another one starts with a copy of its rules: note where they came from as well. Call with
-/// [`rules_lock`] held.
+/// A chat made under another one starts with a copy of its rules: note where they came from as well. When the user took the
+/// rules off the parent, the new chat stays on the global ones too, unless it is in another place or has another agent:
+/// what those give it was never taken off. Call with [`lock_rules`] held.
 pub(crate) async fn inherit_rules_from(ctx: &UiCtx, child: &SessionMeta) -> Result<(), RpcError> {
-    let (Some(_), Some(parent)) = (&child.auto_approve, &child.parent_id) else { return Ok(()) };
-    if rules_from(ctx, &child.id).await?.is_none() {
-        if let Some(from) = rules_from(ctx, parent).await? {
-            set_rules_from(ctx, &child.id, Some(&from)).await?;
+    let Some(parent) = &child.parent_id else { return Ok(()) };
+    if rules_from(ctx, &child.id).await?.is_some() {
+        return Ok(());
+    }
+    let Some(from) = rules_from(ctx, parent).await? else { return Ok(()) };
+    if child.auto_approve.is_none() {
+        let Some(parent) = ctx.deps.store.get_session(parent).await? else { return Ok(()) };
+        let same_agent = child.agent_profile_id.is_none() || child.agent_profile_id == parent.agent_profile_id;
+        let same_place = child.cwd == parent.cwd && child.project_id == parent.project_id;
+        if from != RulesFrom::User || parent.auto_approve.is_some() || !same_agent || !same_place {
+            return Ok(());
         }
     }
-    Ok(())
+    set_rules_from(ctx, &child.id, Some(&from)).await
 }
 
-/// Store the permission mode the user picked for a chat. No role takes it away again.
-async fn choose_permissions(ctx: &UiCtx, id: &str, mode: AgentMode, rules: AutoApprove) -> Result<(), RpcError> {
-    let _rules = rules_lock().lock().await;
+/// Store the permission mode the user picked for a chat. No role takes it away again. `None`: the chat has no rules of its
+/// own and follows the global ones.
+async fn choose_permissions(ctx: &UiCtx, id: &str, mode: AgentMode, rules: Option<AutoApprove>) -> Result<(), RpcError> {
+    let _rules = lock_rules(ctx).await;
     set_rules_from(ctx, id, Some(&RulesFrom::User)).await?;
-    Ok(ctx.deps.engine.set_permissions(id, mode, Some(rules)).await?)
+    Ok(ctx.deps.engine.set_permissions(id, mode, rules).await?)
 }
 
 /// Fields of a call this server does not know are refused where a misspelled one would change the meaning.
@@ -568,6 +578,7 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         (Some(_), _) => Some(SessionKind::SubChat),
         _ => None,
     };
+    super::feat_access::roles::settle_new_children(ctx);
     // "Fork" (session menu, /fork): a child chat that starts with a copy of the parent's history.
     let mut fork_name = None;
     let forked = if fork {
@@ -618,12 +629,9 @@ pub(crate) async fn create(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcErro
         })
         .await?,
     };
-    match permissions {
-        Some((mode, aa)) => choose_permissions(ctx, &meta.id, mode, aa).await?,
-        None => {
-            let _rules = rules_lock().lock().await;
-            inherit_rules_from(ctx, &meta).await?;
-        }
+    // (a chat with a parent has the rules that count now already, see `roles::settle_new_children`)
+    if let Some((mode, aa)) = permissions {
+        choose_permissions(ctx, &meta.id, mode, Some(aa)).await?;
     }
     super::feat_access::roles::apply_to_new_session(ctx, &meta.id).await;
     if let Some(c) = category {
@@ -697,7 +705,12 @@ pub(crate) async fn patch(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let store = &ctx.deps.store;
     check_permission_field(ctx, p)?;
     // checked first, so a refused mode does not leave the rest of the patch half applied
-    let permissions = permission_mode_param(ctx, p)?;
+    let permissions = match permission_mode_param(ctx, p)? {
+        Some((mode, rules)) => Some((mode, Some(rules))),
+        // "Agent default" in the permission picker: back to the global rules, and out of Plan mode, which is no default
+        None if p_has(p, "permissionMode") => Some((AgentMode::Act, None)),
+        None => None,
+    };
     let meta = ctx.resolve_session(key, p_str(p, "agentId"), true).await?;
     // The pinned Main session is where new work lands: archiving it would hide it. Refused before anything changes.
     if p_bool(p, "archived") == Some(true) && ctx.is_main(&meta.id) {

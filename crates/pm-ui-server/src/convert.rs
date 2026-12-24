@@ -173,12 +173,30 @@ const MAX_INLINE_IMAGE_B64: usize = 12_000_000;
 const MAX_INLINE_IMAGES_TOTAL_B64: usize = 16_000_000;
 const MAX_FILE_TEXT: usize = 8_000;
 
-fn clip(s: &str, max: usize) -> String {
+fn clip(s: &str, max: usize, turkish: bool) -> String {
     if s.chars().count() <= max {
         return s.to_string();
     }
     let t: String = s.chars().take(max).collect();
-    format!("{t}\n[truncated]")
+    format!("{t}\n{}", if turkish { "[kısaltıldı]" } else { "[truncated]" })
+}
+
+fn image_omitted(media_type: &str, turkish: bool) -> String {
+    if turkish {
+        format!("[görsel gösterilmiyor: {media_type}, geçmiş için çok büyük]")
+    } else {
+        format!("[image omitted: {media_type}, too large for history]")
+    }
+}
+
+/// Whether [`convert_message`] adds a note to a user message (a cut file, an image left out), so that the result differs
+/// between the two languages.
+pub(crate) fn has_cut_parts(m: &Message) -> bool {
+    let images = || m.parts.iter().filter_map(|p| if let ContentPart::Image { data_base64, .. } = p { Some(data_base64.len()) } else { None });
+    m.role == Role::User
+        && (images().any(|n| n > MAX_INLINE_IMAGE_B64)
+            || images().sum::<usize>() > MAX_INLINE_IMAGES_TOTAL_B64
+            || m.parts.iter().any(|p| matches!(p, ContentPart::File { text, .. } if text.chars().count() > MAX_FILE_TEXT)))
 }
 
 fn basename(p: &str) -> &str {
@@ -230,7 +248,7 @@ pub struct ConvertOpts {
     pub tool_result_max_chars: Option<usize>,
     /// Stored facts of the message (`pm_engine::msgmeta`): `{stop?, route?}`.
     pub meta: Option<Value>,
-    /// Texts meant for the user (the fallback reason) in Turkish.
+    /// Texts meant for the user (the fallback reason, "[truncated]") in Turkish.
     pub turkish: bool,
 }
 
@@ -260,7 +278,7 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                     ContentPart::Text { text } => blocks.push(text_block(&command_display(text).unwrap_or_else(|| text.clone()))),
                     ContentPart::Image { media_type, data_base64 } => {
                         if data_base64.len() > MAX_INLINE_IMAGE_B64 || image_bytes + data_base64.len() > MAX_INLINE_IMAGES_TOTAL_B64 {
-                            blocks.push(text_block(&format!("[image omitted: {media_type}, too large for history]")));
+                            blocks.push(text_block(&image_omitted(media_type, o.turkish)));
                         } else {
                             image_bytes += data_base64.len();
                             blocks.push(json!({ "type": "image", "data": data_base64, "mimeType": media_type }));
@@ -270,7 +288,7 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                         // a file chip (name, type, readable preview) instead of the text pasted into the bubble
                         let name = basename(path);
                         let mime = mime_for_name(name);
-                        let preview = clip(text, MAX_FILE_TEXT);
+                        let preview = clip(text, MAX_FILE_TEXT, o.turkish);
                         let url = format!("data:{mime};base64,{}", base64::engine::general_purpose::STANDARD.encode(preview.as_bytes()));
                         blocks.push(json!({
                             "type": "attachment",
@@ -354,7 +372,7 @@ pub fn convert_message(m: &Message, o: &ConvertOpts) -> Vec<Value> {
                 .map(|(i, p)| {
                     let ContentPart::ToolResult { call_id, name, content, is_error } = p else { unreachable!() };
                     let text = match o.tool_result_max_chars {
-                        Some(max) => clip(content, max),
+                        Some(max) => clip(content, max, o.turkish),
                         None => content.clone(),
                     };
                     let id = if n == 1 { m.id.clone() } else { format!("{}:{}", m.id, i) };
@@ -844,6 +862,36 @@ mod tests {
         let raw = "rate limited: {\"error\":\"secret account detail\"}";
         assert!(!fallback_notice("a/x", "b/y", fallback_reason_code(raw), false).contains("secret"));
         assert!(route_wire(&json!({ "from": "", "to": "b/y" }), false).is_none());
+    }
+
+    #[test]
+    fn notes_about_cut_parts_follow_the_window() {
+        let convert = |m: &Message, turkish: bool| convert_message(m, &ConvertOpts { turkish, tool_result_max_chars: Some(3), ..Default::default() }).remove(0);
+        let image = |n: usize| ContentPart::Image { media_type: "image/png".into(), data_base64: "A".repeat(n) };
+        let file = |n: usize| ContentPart::File { path: "/x/a.txt".into(), text: "a".repeat(n) };
+
+        let m = Message::new(Role::User, vec![image(MAX_INLINE_IMAGE_B64 + 1)]);
+        assert!(has_cut_parts(&m));
+        assert_eq!(convert(&m, false)["content"][0]["text"], "[image omitted: image/png, too large for history]");
+        assert_eq!(convert(&m, true)["content"][0]["text"], "[görsel gösterilmiyor: image/png, geçmiş için çok büyük]");
+
+        let m = Message::new(Role::User, vec![file(MAX_FILE_TEXT + 1)]);
+        assert!(has_cut_parts(&m));
+        for (turkish, end) in [(false, "a\n[truncated]"), (true, "a\n[kısaltıldı]")] {
+            let v = convert(&m, turkish);
+            let url = v["content"][0]["attachment"]["url"].as_str().unwrap();
+            let raw = base64::engine::general_purpose::STANDARD.decode(url.rsplit(',').next().unwrap()).unwrap();
+            assert!(String::from_utf8(raw).unwrap().ends_with(end), "{end}");
+        }
+
+        let r = ContentPart::ToolResult { call_id: "a".into(), name: "bash".into(), content: "abcdef".into(), is_error: false };
+        let m = Message::new(Role::Tool, vec![r]);
+        assert_eq!(convert(&m, false)["content"][0]["text"], "abc\n[truncated]");
+        assert_eq!(convert(&m, true)["content"][0]["text"], "abc\n[kısaltıldı]");
+
+        let m = Message::new(Role::User, vec![image(10), file(MAX_FILE_TEXT)]);
+        assert!(!has_cut_parts(&m));
+        assert_eq!(convert(&m, true)["content"], convert(&m, false)["content"]);
     }
 
     #[test]

@@ -1,7 +1,9 @@
 //! Small per-message facts the `Message` type has no field for, kept in the store's key-value table:
-//! whether an assistant answer was stopped before it finished, and which model answered instead of the one asked
-//! for (and why). One key per message and field (`msgmeta/<session>/<message>/<field>`), so two writers never
-//! overwrite each other. `pm-store` drops a session's keys together with the session.
+//! whether an assistant answer was stopped before it finished, which model answered instead of the one asked for (and
+//! why), how the answer was produced, whether a question was left without an answer, and which team a task was given to
+//! (`team`, on the user message: its members, mode and synthesizer, so a retry asks the same team). One key per
+//! message and field (`msgmeta/<session>/<message>/<field>`), so two writers never overwrite each other. `pm-store` drops
+//! a session's keys together with the session.
 
 use std::collections::HashMap;
 

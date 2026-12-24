@@ -30,7 +30,8 @@ pub(crate) enum SlashAction {
     NewTask,
     /// `stored`: the id of the question when it is already in the chat (answered again), else it is added.
     Council { question: String, stored: Option<String> },
-    Team(RunTeamArgs),
+    /// `stored`: as for the council.
+    Team { args: RunTeamArgs, stored: Option<String> },
 }
 
 const BUILTINS: &[(&str, &str)] = &[
@@ -252,7 +253,7 @@ impl Engine {
                 }
             }
             "team" => match parse_team(&session.id, args) {
-                Ok(a) => Slash::Action(SlashAction::Team(a)),
+                Ok(a) => Slash::Action(SlashAction::Team { args: a, stored: None }),
                 Err(m) => Slash::Note(NoticeLevel::Info, m),
             },
             // never a model call: stop what runs in this chat, or say that nothing does (a new chat)
@@ -312,7 +313,7 @@ impl Engine {
             mode: session.mode,
         });
         // these two answer in this chat, so a Stop leaves its mark there
-        let answers_here = matches!(action, SlashAction::Council { .. } | SlashAction::Team(_));
+        let answers_here = matches!(action, SlashAction::Council { .. } | SlashAction::Team { .. });
         let result: Result<String, String> = match action {
             SlashAction::Compact => {
                 let target = self.resolve_target(&session, &rp, None);
@@ -324,7 +325,7 @@ impl Engine {
             }
             SlashAction::NewTask => self.new_task_from(&session, &rp, turkish).await.map_err(|e| e.to_string()),
             SlashAction::Council { question, stored } => self.slash_council(&session, &rp, &question, stored).await.map(|_| String::new()).map_err(|e| e.to_string()),
-            SlashAction::Team(args) => match self.run_team_inner(args, rp.clone()).await {
+            SlashAction::Team { args, stored } => match self.run_team_inner(args, stored, rp.clone()).await {
                 Ok(_) => Ok(String::new()),
                 Err(e) => Err(e.to_string()),
             },

@@ -382,16 +382,16 @@ async fn a_permission_mode_chosen_for_a_chat_wins_over_global_yolo() {
         assert_eq!(got["effective"]["mcp"], false, "{mode}: {got}");
         assert_eq!(got["global"]["yolo"], true);
     }
-    // a value that is no mode is refused with a code and changes nothing; null is the same as leaving it out
+    // a value that is no mode is refused with a code and changes nothing; null in a patch goes back to the global rules
     for bad in [json!(""), json!(" "), json!(5), json!({ "mode": "full" }), json!("yolo")] {
         for (method, p) in [("sessions.patch", json!({ "key": key, "permissionMode": bad })), ("sessions.create", json!({ "permissionMode": bad }))] {
             let r = c.request_raw(method, p).await;
             assert_eq!(r["error"]["details"]["code"], "bad_permission_mode", "{method} {bad}: {r}");
         }
     }
-    let before = h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve;
+    assert!(h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve.is_some());
     c.request("sessions.patch", json!({ "key": key, "permissionMode": null })).await;
-    assert_eq!(h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve, before);
+    assert!(h.store.get_session(&meta.id).await.unwrap().unwrap().auto_approve.is_none(), "null takes the chat's own rules off");
     h.server.stop().await;
 }
 

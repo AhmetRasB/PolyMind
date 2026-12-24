@@ -280,6 +280,7 @@ impl UiCtx {
                 }
             }
         });
+        crate::methods::feat_access::roles::settle_new_children(&ctx);
         ctx
     }
 
@@ -531,11 +532,22 @@ impl UiCtx {
 
     // ------------------------------------------------------------------ rows
 
+    /// The runs going on in a chat, by the ids the client knows, oldest first. A run the engine has started counts
+    /// before its first event was handled, so a chat reads as running as soon as `chat.send` answers (S2-228).
     pub fn active_runs_of(&self, session_id: &str) -> Vec<String> {
+        // `runs` stays locked over all of it (then `pending`, the order `ensure_run` uses): the end of a run cannot be
+        // handled in between, which would list a run that is gone
         let runs = lk(&self.runs);
-        let mut v: Vec<&RunState> = runs.values().filter(|r| r.session_id == session_id && !r.terminal_sent).collect();
-        v.sort_by_key(|r| r.started_at);
-        v.into_iter().map(|r| r.oc_run_id.clone()).collect()
+        let mut seen: Vec<&RunState> = runs.values().filter(|r| r.session_id == session_id && !r.terminal_sent).collect();
+        seen.sort_by_key(|r| r.started_at);
+        let mut out: Vec<String> = seen.into_iter().map(|r| r.oc_run_id.clone()).collect();
+        let unseen: Vec<String> = self.deps.engine.active_runs().into_iter().filter(|(e, s)| s == session_id && !runs.contains_key(e)).map(|(e, _)| e).collect();
+        if !unseen.is_empty() {
+            let pending = lk(&self.pending);
+            let waiting = pending.get(session_id);
+            out.extend(unseen.into_iter().map(|e| waiting.and_then(|q| q.iter().find(|(k, _)| *k == e)).map_or(e, |(_, oc)| oc.clone())));
+        }
+        out
     }
 
     pub fn session_status_of(&self, session_id: &str) -> (Option<&'static str>, Option<String>, Option<String>) {
@@ -636,8 +648,10 @@ impl UiCtx {
         self.row(meta, &agents, pk)
     }
 
-    /// Minimal row used inside run/message events.
-    pub fn row_snapshot(&self, session_id: &str, key: &str, agent: &str) -> Value {
+    /// Minimal row used inside run/message events. `updatedAt` is the stored time, as in the full rows: the UI refuses a
+    /// row older than the one it holds, so the time of the event would make it refuse later rows (a changed model).
+    pub async fn row_snapshot(&self, session_id: &str, key: &str, agent: &str) -> Value {
+        let stored = self.deps.store.get_session(session_id).await.ok().flatten().map(|m| m.updated_at);
         let active = self.active_runs_of(session_id);
         let (status, last_run, last_err) = self.session_status_of(session_id);
         let mut r = json!({
@@ -645,10 +659,12 @@ impl UiCtx {
             "kind": "direct",
             "agentId": agent,
             "sessionId": self.wire_session_id(session_id),
-            "updatedAt": now(),
             "hasActiveRun": !active.is_empty(),
             "activeRunIds": active,
         });
+        if let Some(t) = stored {
+            r["updatedAt"] = json!(t);
+        }
         if let Some(s) = status {
             r["status"] = json!(s);
         }

@@ -40,6 +40,12 @@ pub(crate) struct ChildSpec {
     pub label: String,
 }
 
+/// How a team task is stored in the chat: `[Team: <mode>] <task>`.
+const TEAM_PREFIX: &str = "[Team: ";
+/// Message fact (see [`crate::msgmeta`]) of a team task: the [`RunTeamArgs`] it was given to, without the task (that is
+/// the text of the message), so a retry asks the same team.
+const TEAM_FACT: &str = "team";
+
 type BeforeChildRun = Arc<dyn Fn(String) -> futures::future::BoxFuture<'static, PmResult<()>> + Send + Sync>;
 
 /// What each engine's host does before a child chat runs (see [`Engine::set_before_child_run`]).
@@ -404,7 +410,7 @@ impl Engine {
                 agent: Some("team".into()),
                 mode: session.mode,
             });
-            let out = match e.run_team_inner(args, rp.clone()).await {
+            let out = match e.run_team_inner(args, None, rp.clone()).await {
                 Ok(t) => {
                     let mut out = LoopOutcome { text: t, stop: StopReason::EndTurn, error: None, usage: Usage::default() };
                     e.settle_stop(&rp, &mut out).await;
@@ -431,7 +437,47 @@ impl Engine {
         Ok(Member { label: raw.trim_start_matches('@').to_string(), target: t, profile: None })
     }
 
-    pub(crate) async fn run_team_inner(self: &Arc<Self>, args: RunTeamArgs, rp: RunParams) -> PmResult<String> {
+    /// The team that answers the stored message `m` when it is retried: the members, mode and synthesizer it was first
+    /// given to. `None` when it is no team task, or one stored before teams were remembered. An error when a member no
+    /// longer exists.
+    pub(crate) async fn stored_team(&self, session_id: &str, m: &Message) -> PmResult<Option<RunTeamArgs>> {
+        let args = self.stored_team_args(session_id, m).await;
+        for member in args.iter().flat_map(|a| &a.members) {
+            self.resolve_member(member).await?;
+        }
+        Ok(args)
+    }
+
+    /// The first member of the team of the stored message `m` that no longer exists, as the user typed it. `None` when
+    /// everyone can be asked, or when [`Engine::regenerate`] would not ask a team. For callers that remove messages
+    /// before they call it.
+    pub async fn missing_team_member(&self, session_id: &str, m: &Message) -> PmResult<Option<String>> {
+        let args = self.stored_team_args(session_id, m).await;
+        for member in args.iter().flat_map(|a| &a.members) {
+            match self.resolve_member(member).await {
+                Ok(_) => {}
+                Err(PmError::Invalid(_)) => return Ok(Some(member.trim().trim_start_matches("model:").to_string())),
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The team stored beside the message `m`, whether its members still exist or not.
+    async fn stored_team_args(&self, session_id: &str, m: &Message) -> Option<RunTeamArgs> {
+        let text = m.text();
+        let (_, task) = text.strip_prefix(TEAM_PREFIX).and_then(|t| t.split_once("] "))?;
+        let facts = crate::msgmeta::load_session(&*self.deps.store, session_id).await;
+        let team = facts.get(&m.id)?.get(TEAM_FACT)?;
+        let mut args = serde_json::from_value::<RunTeamArgs>(team.clone()).ok()?;
+        // a fork copies the fact of the parent chat
+        args.session_id = session_id.to_string();
+        args.task = task.to_string();
+        Some(args)
+    }
+
+    /// `stored`: the id of the task when it is already in the chat (answered again), else it is added.
+    pub(crate) async fn run_team_inner(self: &Arc<Self>, args: RunTeamArgs, stored: Option<String>, rp: RunParams) -> PmResult<String> {
         let parent = self.load_session(&args.session_id).await?;
         let mut members = Vec::new();
         for m in &args.members {
@@ -441,11 +487,19 @@ impl Engine {
             return Err(PmError::Invalid("a team needs at least one member".into()));
         }
         let mode_name = format!("{:?}", args.mode).to_lowercase();
-        let um = Message::user_text(format!("[Team: {mode_name}] {}", args.task));
-        self.deps.store.append_message(&parent.id, &um).await?;
-        self.title_from_first_message(&parent.id).await;
-        let task_id = um.id.clone();
-        self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: um });
+        let task_id = match stored {
+            Some(id) => id,
+            None => {
+                let um = Message::user_text(format!("{TEAM_PREFIX}{mode_name}] {}", args.task));
+                let team = RunTeamArgs { task: String::new(), ..args.clone() };
+                crate::msgmeta::put(&*self.deps.store, &parent.id, &um.id, TEAM_FACT, json!(team)).await;
+                self.deps.store.append_message(&parent.id, &um).await?;
+                let id = um.id.clone();
+                self.title_from_first_message(&parent.id).await;
+                self.emit(AgentEvent::MessageCompleted { session_id: parent.id.clone(), message: um });
+                id
+            }
+        };
 
         let run_member = |m: &Member, task: String, extra: Option<String>| {
             let spec = ChildSpec {

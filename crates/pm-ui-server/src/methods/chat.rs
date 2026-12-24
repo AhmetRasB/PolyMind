@@ -15,7 +15,8 @@ pub(crate) async fn send(ctx: &Arc<UiCtx>, p: &Value) -> Result<Reply, RpcError>
     let key = p_str(p, "sessionKey").ok_or_else(|| RpcError::invalid("sessionKey required"))?;
     let idem = p_str(p, "idempotencyKey").ok_or_else(|| RpcError::invalid("idempotencyKey required"))?.to_string();
     if let Some(message_id) = p_str(p, "retryMessageId") {
-        // answer a message of this chat again, in place (S2-29); `retryRemoves` = the user agreed to remove that many
+        // answer a message of this chat again, in place (S2-29); `retryRemoves` = the user agreed to remove that many.
+        // Never from a phone: `policy::check_params` refuses the field there (S2-218).
         let session = ctx.resolve_session(key, p_str(p, "agentId"), false).await?;
         let req = RetryRequest { run_id: idem, message_id: message_id.to_string(), removes: p_u64(p, "retryRemoves") };
         let (run_id, status) = retry_in_place(ctx, &session, req).await?;
@@ -221,9 +222,11 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
         }
     }
     // A run in progress: the streaming bubble is seeded from here after a reconnect.
-    let in_flight = {
+    let (known, in_flight) = {
         let runs = lk(&ctx.runs);
-        runs.values()
+        let known = runs.values().any(|r| r.session_id == session.id && !r.terminal_sent);
+        let seeded = runs
+            .values()
             .filter(|r| r.session_id == session.id && !r.terminal_sent && r.parent.is_none())
             .min_by_key(|r| r.started_at)
             .map(|r| {
@@ -237,7 +240,14 @@ async fn history_inner(ctx: &Arc<UiCtx>, p: &Value, with_metadata: bool) -> RpcR
                     v["textThroughEventSeq"] = json!(r.chat_seq - 1);
                 }
                 v
-            })
+            });
+        (known, seeded)
+    };
+    // The engine has started a run whose first event was not handled yet: it has no text so far. `hasActiveRun` already
+    // counts it, and the two belong together.
+    let in_flight = match in_flight {
+        None if !known && row["hasActiveRun"] == true => ctx.active_runs_of(&session.id).first().map(|id| json!({ "runId": id, "text": "", "startedAt": now() })),
+        f => f,
     };
     if let Some(f) = in_flight {
         out["inFlightRun"] = f;

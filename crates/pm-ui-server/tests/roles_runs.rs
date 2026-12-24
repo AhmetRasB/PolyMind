@@ -504,25 +504,56 @@ async fn a_sub_agent_has_the_role_of_its_agent_from_its_first_run() {
     h.server.stop().await;
 }
 
-/// S2-248: when the role of a sub-agent cannot be found out it does not run.
+/// S2-248: when the role of a sub-agent cannot be found out it does not run: its chat is not made, or it does nothing there.
 #[tokio::test]
 async fn a_sub_agent_does_not_run_when_its_role_cannot_be_found_out() {
+    // the reads fail from the making of its chat on, or from after that
+    for working in [0, 1] {
+        let h = harness().await;
+        let mut c = Client::open(&h, "en").await;
+        // the chat above runs edits unasked and asks for the dangerous tool; the sub-agent starts with a copy of these rules
+        let project = c.register(&h.folder("p")).await;
+        c.assign("coder", "project", &project).await;
+        let (key, id) = c.chat(json!({ "projectId": project })).await;
+        c.send(&key, "wipe it, then delegate to zetabot", "run").await;
+        let question = c.question().await;
+        // from here on, in the middle of the run of the chat above it
+        h.store.fail("access/roles", working);
+        c.deny(question).await;
+        let (asked, end) = c.end_of("run").await;
+        assert_eq!((asked, &end["state"]), (0, &json!("final")), "{end}");
+        assert!(h.store.repair() > 0);
+        assert_eq!(h.ran(), 0);
+        let children = h.store.child_sessions(&id).await.unwrap();
+        assert!(children.len() <= working, "{children:?}");
+        for child in children {
+            assert_eq!(h.texts(&child.id).await, ["edit it"], "it has its task and did nothing");
+        }
+        h.server.stop().await;
+    }
+}
+
+/// A fork or sub-chat whose rules cannot be checked is not made: it would keep a copy that follows no role.
+#[tokio::test]
+async fn a_chat_whose_rules_cannot_be_checked_is_not_made_from_another() {
     let h = harness().await;
-    let mut c = Client::open(&h, "en").await;
-    // the chat above runs edits unasked and asks for the dangerous tool; the sub-agent starts with a copy of these rules
-    let project = c.register(&h.folder("p")).await;
-    c.assign("coder", "project", &project).await;
-    let (key, id) = c.chat(json!({ "projectId": project })).await;
-    c.send(&key, "wipe it, then delegate to zetabot", "run").await;
-    let question = c.question().await;
-    // from here on, in the middle of the run of the chat above it
-    h.store.fail("access/roles", 0);
-    c.deny(question).await;
-    let (asked, end) = c.end_of("run").await;
-    assert_eq!((asked, &end["state"]), (0, &json!("final")), "{end}");
-    assert!(h.store.repair() > 0);
-    let child = h.store.child_sessions(&id).await.unwrap().remove(0);
-    assert_eq!((h.ran(), h.texts(&child.id).await), (0, vec!["edit it".to_string()]), "it has its task and did nothing");
+    let project = h.folder("p");
+    for (locale, text) in [("en", "The new chat was not made"), ("tr", "sohbet oluşturulmadı")] {
+        let mut c = Client::open(&h, locale).await;
+        let project = c.register(&project).await;
+        c.assign("full", "project", &project).await;
+        let (key, id) = c.chat(json!({ "projectId": project })).await;
+        h.store.append_message(&id, &Message::user_text("question")).await.unwrap();
+        for fork in [true, false] {
+            h.store.fail("access/roles", 0);
+            let r = c.request_raw("sessions.create", json!({ "parentSessionKey": key, "fork": fork })).await;
+            assert!(h.store.repair() > 0);
+            assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains(text)), "{r}");
+            assert!(h.store.child_sessions(&id).await.unwrap().is_empty());
+        }
+        c.chat(json!({ "parentSessionKey": key, "fork": true })).await;
+        assert_eq!(h.store.child_sessions(&id).await.unwrap().len(), 1);
+    }
     h.server.stop().await;
 }
 
@@ -590,7 +621,7 @@ async fn tool_server() -> String {
     url
 }
 
-/// S2-284: a role approves no tool that nobody has seen, as the global list does. A name it has may stay.
+/// S2-284: a role approves no tool that nobody has seen, as the global list does. A name it has may stay, also in a copy.
 #[tokio::test]
 async fn a_role_takes_no_tool_that_no_server_lists() {
     let h = harness().await;
@@ -618,17 +649,19 @@ async fn a_role_takes_no_tool_that_no_server_lists() {
     let saved = en.request("polymind.roles.save", role(None, "Mine", &[&tools[0]])).await;
     assert_eq!(saved["role"]["autoApprove"]["mcpToolAllowlist"], json!([tools[0]]));
 
-    // the server is off and lists nothing: what the role has stays, nothing is added, another role does not get it
+    // the server is off and lists nothing: what the role has stays, also in a copy; nothing is added
     en.request("polymind.mcp.setEnabled", json!({ "name": "live", "enabled": false })).await;
     let kept = en.request("polymind.roles.save", role(Some("mine"), "Renamed", &[&tools[0]])).await;
     assert_eq!(kept["role"]["autoApprove"]["mcpToolAllowlist"], json!([tools[0]]));
-    for bad in [role(Some("mine"), "Again", &[&tools[0], ghost]), role(None, "Copy", &[&tools[0]])] {
+    let copy = en.request("polymind.roles.save", role(None, "Copy", &[&tools[0]])).await;
+    assert_eq!(copy["role"]["autoApprove"]["mcpToolAllowlist"], json!([tools[0]]));
+    for bad in [role(Some("mine"), "Again", &[&tools[0], ghost]), role(None, "New", &[&tools[1]])] {
         let r = en.request_raw("polymind.roles.save", bad).await;
         assert_eq!(r["error"]["details"]["code"], "MCP_UNKNOWN_TOOL", "{r}");
     }
     let roles = en.request("polymind.roles.list", json!({})).await["roles"].clone();
     let own: Vec<&Value> = roles.as_array().unwrap().iter().filter(|r| r["builtin"] == false).collect();
-    assert_eq!((own.len(), &own[0]["name"]), (1, &json!("Renamed")), "a refused role is not saved");
+    assert_eq!(own.iter().map(|r| r["name"].as_str().unwrap()).collect::<Vec<_>>(), ["Copy", "Renamed"], "a refused role is not saved");
     h.server.stop().await;
 }
 

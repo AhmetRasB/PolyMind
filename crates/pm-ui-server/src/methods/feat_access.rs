@@ -112,6 +112,7 @@ fn ensure_background(ctx: &Arc<UiCtx>) {
             return;
         }
     }
+    roles::settle_new_children(ctx);
     let weak = Arc::downgrade(ctx);
     let mut rx = ctx.deps.hub.subscribe();
     // Saved Labs switches are applied once, then every new session gets the role policy of its agent / project.

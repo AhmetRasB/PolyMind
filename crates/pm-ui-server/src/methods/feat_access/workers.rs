@@ -118,14 +118,14 @@ pub(super) async fn stop(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "id").ok_or_else(|| refused(ctx, "BACKGROUND_RUN_ID_REQUIRED", "id required", "Kimlik gerekli."))?;
     match kind {
         "run" => {
-            // Only runs that really are windowless can be stopped from here.
-            if !ctx.deps.engine.headless_runs().iter().any(|(r, _, _)| r == id) {
+            // Only runs that really are windowless can be stopped from here. The engine ends the run as cancelled; an
+            // automation's history then records it as stopped (`Engine::run_headless_outcome`). `cancel` says false
+            // when the run ended between the two calls.
+            let engine = &ctx.deps.engine;
+            if !engine.headless_runs().iter().any(|(r, _, _)| r == id) || !engine.cancel(id) {
                 // usually the run just finished on its own while the user confirmed the stop
                 return Err(refused(ctx, "BACKGROUND_RUN_ENDED", "This run has already finished.", "Bu çalıştırma zaten bitti."));
             }
-            // The engine ends the run as cancelled; an automation's history then records it as stopped
-            // (`Engine::run_headless_outcome`).
-            ctx.deps.engine.cancel(id);
             Ok(json!({ "kind": kind, "id": id, "stopped": true }))
         }
         "council" => {

@@ -242,7 +242,9 @@ pub(crate) async fn send_message(ctx: &Arc<UiCtx>, session: &SessionMeta, req: S
         }
     }
     let tr = crate::translate::prefers_turkish(ctx);
-    let built = build_attachments(&req.attachments, tr).await?;
+    // `/stop` takes no files: one that cannot be sent (unreadable, too many, too large) must not keep the reply going
+    let files: &[Value] = if pm_engine::slash_text::is_stop_command(&text) { &[] } else { &req.attachments };
+    let built = build_attachments(files, tr).await?;
     if text.trim().is_empty() && built.images.is_empty() && built.files.is_empty() {
         return Err(RpcError::invalid(if tr { "Mesaj boş." } else { "message is empty" }).with_detail_code("message_empty"));
     }
@@ -448,6 +450,16 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
             "Seçilen modellere (@) yazılan bir mesaj ya da bir komut ancak yeni bir mesaj olarak yeniden gönderilebilir.",
         ));
     }
+    // A team is asked again as a team. When one of its members is gone nothing is removed, and the user is not asked to
+    // agree to it either.
+    if let Some(member) = ctx.deps.engine.missing_team_member(sid, &msgs[idx]).await? {
+        return Err(retry_refused(
+            "unknown_team_member",
+            tr,
+            &format!("This team cannot be asked again: its member '{member}' no longer exists. Nothing was removed."),
+            &format!("Bu ekibe yeniden sorulamıyor: '{member}' adlı üyesi artık yok. Hiçbir şey silinmedi."),
+        ));
+    }
     let removes = (msgs.len() - idx - 1) as u64;
     if removes > 0 && req.removes != Some(removes) {
         let e = retry_refused(
@@ -500,7 +512,7 @@ pub(crate) async fn retry_in_place(ctx: &Arc<UiCtx>, session: &SessionMeta, req:
 /// What [`abort_session`] stopped.
 #[derive(Debug, Default)]
 pub(crate) struct Aborted {
-    /// Runs told to stop (the ids the client knows).
+    /// Runs that were still going and were told to stop (the ids the client knows).
     pub runs: Vec<String>,
     /// Queued messages dropped before they started.
     pub dropped: Vec<String>,
@@ -529,10 +541,13 @@ pub(crate) async fn abort_session(ctx: &Arc<UiCtx>, session_id: &str, run_id: Op
             targets.push((eid, oc));
         }
     }
-    for (eid, _) in &targets {
-        ctx.deps.engine.cancel(eid);
+    // Only runs that were still going count as stopped. One whose end is on its way to the windows is over: its answer
+    // is complete, and calling it stopped would show a "Stopped" that is gone after a reload (S2-217).
+    targets.retain(|(eid, _)| {
+        let was_going = ctx.deps.engine.cancel(eid);
         ctx.deps.gate.cancel_run(eid);
-    }
+        was_going
+    });
     // Stop keeps messages typed while the run was going (they start next) unless the caller asks to drop them; a
     // queued message named by its own run id is dropped.
     let dropped: Vec<QueuedSend> = {

@@ -1130,7 +1130,6 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     None => return,
                 },
             };
-            let lower = message.to_lowercase();
             let tr = prefers_turkish(ctx);
             let mut out = None;
             {
@@ -1140,13 +1139,8 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                     Some(r) => {
                         let shown = slash_notice_text(&message, tr);
                         let code = notice_code(&message);
-                        let f = if lower.contains("compact") {
-                            r.agent("compaction", json!({ "phase": "end", "message": shown, "code": code }))
-                        } else if level == NoticeLevel::Info {
-                            r.agent("notice", json!({ "phase": "info", "message": shown, "code": code }))
-                        } else {
-                            r.agent("notice", json!({ "phase": "warning", "message": shown, "code": code }))
-                        };
+                        let (stream, phase) = notice_stream(level, code);
+                        let f = r.agent(stream, json!({ "phase": phase, "message": shown, "code": code }));
                         out = Some(in_both(f, tr, |p| p["data"]["message"] = json!(slash_notice_text(&message, !tr))));
                     }
                     // raised before its run started
@@ -1157,6 +1151,17 @@ pub(crate) async fn process_event(ctx: &Arc<UiCtx>, ev: AgentEvent) {
                 ctx.emit(f);
             }
         }
+    }
+}
+
+/// The `agent` stream and phase a notice goes out with. Only a compaction that was done is a `compaction` event; one that
+/// failed is a warning like any other, which the phone shows too.
+fn notice_stream(level: NoticeLevel, code: Option<&str>) -> (&'static str, &'static str) {
+    match (code, level) {
+        (Some("compacted"), _) => ("compaction", "end"),
+        (Some("compaction_failed"), _) => ("notice", "warning"),
+        (_, NoticeLevel::Info) => ("notice", "info"),
+        _ => ("notice", "warning"),
     }
 }
 
@@ -1639,17 +1644,23 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
         }
         meta = pm_engine::msgmeta::load_one(&*ctx.deps.store, &session_id, &message.id).await;
     }
-    let converted = convert_message(
-        &message,
-        &ConvertOpts {
-            seq_start: seq,
-            run_id: oc_run.clone(),
-            idempotency_key: if message.role == Role::User { pending_idem.clone() } else { None },
-            tool_result_max_chars: None,
-            meta,
-            turkish: prefers_turkish(ctx),
-        },
-    );
+    let tr = prefers_turkish(ctx);
+    let mut opts = ConvertOpts {
+        seq_start: seq,
+        run_id: oc_run.clone(),
+        idempotency_key: if message.role == Role::User { pending_idem.clone() } else { None },
+        tool_result_max_chars: None,
+        meta,
+        turkish: tr,
+    };
+    let converted = convert_message(&message, &opts);
+    // a note about a cut file or image: each window gets it in its own language
+    let other = if has_cut_parts(&message) {
+        opts.turkish = !tr;
+        convert_message(&message, &opts)
+    } else {
+        Vec::new()
+    };
     let mut frames = route_frames;
     if message.role == Role::Assistant {
         if let Some(r) = run_engine.as_ref() {
@@ -1658,7 +1669,7 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
             }
         }
     }
-    let snapshot = ctx.row_snapshot(&session_id, &key, &agent);
+    let snapshot = ctx.row_snapshot(&session_id, &key, &agent).await;
     for (i, m) in converted.iter().enumerate() {
         let mut f = OutFrame::new(
             "session.message",
@@ -1673,6 +1684,9 @@ async fn on_message_completed(ctx: &Arc<UiCtx>, session_id: String, message: Mes
             }),
         );
         f.run_key = oc_run.clone();
+        if let Some(o) = other.get(i) {
+            f = in_both(f, tr, |p| p["message"] = o.clone());
+        }
         frames.push(f);
     }
     if message.role == Role::Assistant {
@@ -2001,6 +2015,20 @@ mod tests {
         stash("kept-run-3", "old");
         take_pending_notices("kept-run-4", t0 + RUN_NOTICE_WINDOW_MS + 1);
         assert!(!lk(pending_notices()).contains_key("kept-run-3"));
+    }
+
+    #[test]
+    fn a_failed_compaction_is_a_warning_and_not_a_compaction() {
+        let stream = |level, m: &str| notice_stream(level, notice_code(m));
+        for level in [NoticeLevel::Info, NoticeLevel::Warn, NoticeLevel::Error] {
+            assert_eq!(stream(level, "Compaction failed: no model answered"), ("notice", "warning"));
+        }
+        for m in ["Conversation compacted: older turns were summarized.", "Conversation compacted to fit the context window"] {
+            assert_eq!(stream(NoticeLevel::Info, m), ("compaction", "end"));
+        }
+        // the word alone does not make it one
+        assert_eq!(stream(NoticeLevel::Info, "Nothing to compact yet."), ("notice", "info"));
+        assert_eq!(stream(NoticeLevel::Warn, "Model error: compact model not found"), ("notice", "warning"));
     }
 
     #[test]

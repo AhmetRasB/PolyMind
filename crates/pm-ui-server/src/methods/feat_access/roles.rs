@@ -17,17 +17,19 @@
 //!   last time it was found. That place is noted for every chat (`sessions::KV_HOME`).
 //! * When the walk finds no role, it is made once more from the project the chat was opened in by its id. The link that
 //!   project's folder may be by now is followed too; while it leads nowhere, the walk goes by the registered path.
-//! * Two projects can be the same folder (a registered folder was replaced by a link to another one). Then the
-//!   stricter of their roles counts: the one that asks about everything the other asks about, and about more. When neither
-//!   is stricter, the project registered first counts. Which one was opened last never matters.
+//! * Several projects can be the same folder (a registered folder was replaced by a link to another one). Then the chat may
+//!   do only what all their roles allow, so one more role never loosens it. Projects without a role do not count, and
+//!   neither does the order in which they were registered or opened.
 //! * Limit: this is looked at before a run starts, not during it, so when a link is moved while a run is going (or waits
 //!   for an approval), that run goes on in the new place with the rules of the old one.
 //!
 //! The role of the chat's agent comes before that of a project. A chat that carries rules of a role and has none by this
-//! rule follows the chats above it, whose rules it started with.
+//! rule follows the chats above it, whose rules it started with. A chat made under one whose rules the user took off stays
+//! on the global rules like that one (`sessions::inherit_rules_from`).
 //!
 //! Every chat is brought in line with it on every change of a role ([`commit`]), when a project is registered or removed
-//! ([`ProjectsChange`]), when a chat is made ([`apply_to_new_session`]) and before a run starts ([`before_send`]). A chat
+//! ([`ProjectsChange`]), when a chat is made ([`apply_to_new_session`], and [`settle_new_children`] for one made under
+//! another) and before a run starts ([`before_send`]). A chat
 //! that has no role any more gets the global rules back, without YOLO; one that never had one is left alone.
 //!
 //! The same goes for the global rules: what the user changes in the approvals settings while the global role is on is
@@ -48,7 +50,7 @@ use super::kv_put;
 use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::methods::feat_channels::{hidden_in_text, nothing_to_see, WRONG_TYPE};
 use crate::methods::polymind_coding::{check_allowlist, listed_tools};
-use crate::methods::sessions::{inherit_rules_from, is_internal, only_fields, parse_rules_from, project_not_found, rules_lock, set_rules_from, unknown_field, forget_chat, RulesFrom, KV_HOME, KV_RULES_FROM};
+use crate::methods::sessions::{inherit_rules_from, is_internal, lock_rules, only_fields, parse_rules_from, project_not_found, set_rules_from, unknown_field, forget_chat, RulesFrom, KV_HOME, KV_RULES_FROM};
 use crate::methods::users::clean_path;
 use crate::translate::prefers_turkish;
 use crate::wire::*;
@@ -328,9 +330,10 @@ pub(super) async fn save(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     if before.roles.iter().any(|r| !r.builtin && same_name(&r.name, name) && r.id != id) {
         return Err(refuse(ctx, "ROLE_NAME_TAKEN", "a role with this name exists already", "Bu adda bir rol zaten var."));
     }
-    // read under the lock: a server that changes takes its tools out of the roles (`forget_tool_approvals`)
-    let had = before.role(&id).map(|r| r.aa.mcp_tool_allowlist.as_slice()).unwrap_or_default();
-    check_allowlist(&json!(aa.mcp_tool_allowlist), had, &listed_tools(ctx), prefers_turkish(ctx))?;
+    // Names a saved role has may stay, also in a copy of it, when their server is off and lists nothing. Read under the
+    // lock: a server that changes takes its tools out of the roles (`forget_tool_approvals`).
+    let had: Vec<String> = before.roles.iter().flat_map(|r| r.aa.mcp_tool_allowlist.iter().cloned()).collect();
+    check_allowlist(&json!(aa.mcp_tool_allowlist), &had, &listed_tools(ctx), prefers_turkish(ctx))?;
     m.insert(id.clone(), json!({ "id": id, "name": name, "description": description, "autoApprove": serde_json::to_value(&aa).unwrap_or(Value::Null), "tools": tools }));
     kv_put(ctx, KV_ROLES, m).await?;
     let role = role_by_id(ctx, &id).await?.ok_or_else(|| RpcError::invalid("role not saved"))?;
@@ -388,10 +391,12 @@ struct Book {
     projects: Vec<(String, PathBuf)>,
 }
 
-/// The rules a role gives a chat, and the target they come from (`("agents" | "projects", id)`).
+/// The rules the roles give a chat, and the targets they come from (`"agents" | "projects"` and the ids: more than one when
+/// several projects are one folder).
 struct Given<'a> {
-    by: (&'static str, &'a str),
-    rules: &'a AutoApprove,
+    kind: &'static str,
+    ids: Vec<&'a str>,
+    rules: AutoApprove,
 }
 
 impl Book {
@@ -432,20 +437,22 @@ impl Book {
         self.asg.get("projects").and_then(Value::as_object).is_some_and(|m| !m.is_empty())
     }
 
-    /// Which project role a chat has: the first one on its way outward (see the top of this file). `outward`: the projects
-    /// around the chat, folder by folder, the closest first ([`Places`]). Nothing else decides about project roles.
-    fn project_role(&self, outward: &[Vec<String>]) -> Option<(&str, &Role)> {
+    /// Which project role a chat has: that of the first folder with one on its way outward (see the top of this file), with
+    /// the projects it comes from. `outward`: the projects around the chat, folder by folder, the closest first
+    /// ([`Places`]). Nothing else decides about project roles.
+    fn project_role(&self, outward: &[Vec<String>]) -> Option<Given<'_>> {
         outward.iter().find_map(|same_folder| {
             let here = self.projects.iter().map(|(id, _)| id).filter(|id| same_folder.contains(id));
             let roles: Vec<(&str, &Role)> = here.filter_map(|id| self.assigned("projects", id).map(|r| (id.as_str(), r))).collect();
-            roles.iter().find(|(_, r)| !roles.iter().any(|(_, other)| asks_more(&other.aa, &r.aa))).copied()
+            let rules = roles.iter().map(|(_, r)| r.aa.clone()).reduce(|a, b| stricter(&a, &b))?;
+            Some(Given { kind: "projects", ids: roles.iter().map(|(id, _)| *id).collect(), rules })
         })
     }
 
     /// The rules a role gives this chat itself: the role of its agent first, then of its project.
     fn own<'a>(&'a self, s: &'a SessionMeta, places: &'a Places) -> Option<Given<'a>> {
-        let agent = s.agent_profile_id.as_deref().and_then(|a| self.assigned("agents", a).map(|r| Given { by: ("agents", a), rules: &r.aa }));
-        agent.or_else(|| self.project_role(places.outward(&s.id)).map(|(id, r)| Given { by: ("projects", id), rules: &r.aa }))
+        let agent = s.agent_profile_id.as_deref().and_then(|a| self.assigned("agents", a).map(|r| Given { kind: "agents", ids: vec![a], rules: r.aa.clone() }));
+        agent.or_else(|| self.project_role(places.outward(&s.id)))
     }
 
     /// Like [`Book::own`]. A chat with rules may have them from the chats above it: a chat made under another one starts
@@ -609,7 +616,15 @@ fn stricter(a: &AutoApprove, b: &AutoApprove) -> AutoApprove {
     let list = match (a.yolo, b.yolo) {
         (true, _) => b.mcp_tool_allowlist.clone(),
         (false, true) => a.mcp_tool_allowlist.clone(),
-        _ => a.mcp_tool_allowlist.iter().filter(|t| b.mcp_tool_allowlist.contains(t)).cloned().collect(),
+        // a tool counts as allowed when it is listed, or when every tool is
+        _ => {
+            let mut list: Vec<String> = a.mcp_tool_allowlist.iter().filter(|t| b.mcp || b.mcp_tool_allowlist.contains(t)).cloned().collect();
+            if a.mcp && !b.mcp {
+                let more: Vec<String> = b.mcp_tool_allowlist.iter().filter(|t| !list.contains(t)).cloned().collect();
+                list.extend(more);
+            }
+            list
+        }
     };
     AutoApprove {
         read_project: both(|r| r.read_project),
@@ -630,17 +645,6 @@ fn stricter(a: &AutoApprove, b: &AutoApprove) -> AutoApprove {
 /// `rules` allow nothing that `other` does not.
 fn within(rules: &AutoApprove, other: &AutoApprove) -> bool {
     AutoApprove { notify: rules.notify, ..stricter(rules, other) } == *rules
-}
-
-/// `a` is stricter than `b`: it approves nothing unasked that `b` asks about, and `b` approves something that `a` asks
-/// about. Goes by what the rules do, not by how the switches are set (one that needs another is nothing without it).
-fn asks_more(a: &AutoApprove, b: &AutoApprove) -> bool {
-    use pm_types::RiskLevel::*;
-    let covers = |wide: &AutoApprove, rules: &AutoApprove| {
-        [ReadOnly, ReadExternal, Write, WriteExternal, ExecuteSafe, Execute, Browser, Network, Mcp, Dangerous].into_iter().all(|r| wide.allows(r) || !rules.allows(r))
-            && (wide.allows(Mcp) || rules.mcp_tool_allowlist.iter().all(|t| wide.mcp_tool_allowlist.contains(t)))
-    };
-    covers(b, a) && !covers(a, b)
 }
 
 /// The new rules of a chat and the note about who set them.
@@ -686,7 +690,7 @@ fn settle(current: Option<&AutoApprove>, from: Option<&RulesFrom>, was: Option<&
     }
 }
 
-/// Settle one chat and store it. Call with [`rules_lock`] held. Returns the chat when its rules changed. `yolo_held` counts
+/// Settle one chat and store it. Call with [`lock_rules`] held. Returns the chat when its rules changed. `yolo_held` counts
 /// a chat that lost its role and would run everything unasked if it followed the global rules again.
 async fn settle_chat(ctx: &UiCtx, meta: &SessionMeta, from: Option<&RulesFrom>, was: Option<&AutoApprove>, now: Option<&AutoApprove>, reach: Reach, yolo_held: &mut usize) -> Result<Option<SessionMeta>, RpcError> {
     let id = &meta.id;
@@ -742,7 +746,7 @@ pub(crate) struct Done {
 }
 
 /// Bring every chat in line with the roles and projects as they are now. `before` is how they were, `assigned` the target a
-/// role was just put on (`("agents" | "projects", id)`). Call with [`rules_lock`] held: a chat made meanwhile gets its role
+/// role was just put on (`("agents" | "projects", id)`). Call with [`lock_rules`] held: a chat made meanwhile gets its role
 /// either from here or from [`apply_to_new_session`].
 async fn settle_all(ctx: &UiCtx, before: &Book, assigned: Option<(&str, &str)>) -> Result<Done, RpcError> {
     let after = Book::load(ctx).await?;
@@ -755,11 +759,11 @@ async fn settle_all(ctx: &UiCtx, before: &Book, assigned: Option<(&str, &str)>) 
         let was = before.given(s, &places).map(|g| g.rules);
         let now = after.given(s, &places);
         let reach = match &now {
-            Some(g) if assigned == Some(g.by) => Reach::PutOn,
+            Some(g) if assigned.is_some_and(|(kind, id)| kind == g.kind && g.ids.contains(&id)) => Reach::PutOn,
             _ if places.known.contains(&s.id) || s.created_at >= started_ms(ctx) => Reach::Known,
             _ => Reach::Unknown,
         };
-        if let Some(meta) = settle_chat(ctx, s, places.rules_from.get(&s.id), was, now.map(|g| g.rules), reach, &mut done.yolo_held).await? {
+        if let Some(meta) = settle_chat(ctx, s, places.rules_from.get(&s.id), was.as_ref(), now.map(|g| g.rules).as_ref(), reach, &mut done.yolo_held).await? {
             ctx.emit_session_changed(&meta, "patch").await;
             done.changed += 1;
         }
@@ -769,7 +773,7 @@ async fn settle_all(ctx: &UiCtx, before: &Book, assigned: Option<(&str, &str)>) 
 
 /// Store the assignments and bring every chat in line with them, as one step. Every role change ends here.
 async fn commit(ctx: &UiCtx, before: &Book, asg: Map<String, Value>, assigned: Option<(&str, &str)>) -> Result<Done, RpcError> {
-    let _rules = rules_lock().lock().await;
+    let _rules = lock_rules(ctx).await;
     kv_put(ctx, KV_ASSIGN, asg).await?;
     settle_all(ctx, before, assigned).await
 }
@@ -976,7 +980,7 @@ pub(super) async fn unassign(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
 }
 
 /// New chats that were looked at already (`<boot id>/<chat id>`): the many later announcements of a chat are no reason to
-/// look for its folder again. Only changed with [`rules_lock`] held.
+/// look for its folder again. Only changed with [`lock_rules`] held.
 fn settled() -> &'static Mutex<HashSet<String>> {
     static S: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     S.get_or_init(Default::default)
@@ -1009,6 +1013,29 @@ pub(super) async fn catch_up(ctx: &UiCtx) {
     }
 }
 
+/// From now on every chat made under another one (a fork, a sub-chat, `/newtask`, a sub-agent) gets the note about its rules
+/// and the role it has while the engine still holds the lock of the rules: no change of a role or a tool server can come
+/// between the copy of the rules and that.
+pub(crate) fn settle_new_children(ctx: &Arc<UiCtx>) {
+    let weak = Arc::downgrade(ctx);
+    ctx.deps.engine.set_on_child_made(move |id| {
+        let weak = weak.clone();
+        async move {
+            let Some(ctx) = weak.upgrade() else { return Err(pm_types::PmError::Other("the app is closing".into())) };
+            let Err(e) = look_at_new(&ctx, &id, i64::MIN).await else { return Ok(()) };
+            tracing::warn!("the rules of a new chat could not be checked: {}", e.message);
+            // the engine takes the chat away again
+            forget_chat(&ctx, &id).await;
+            let say = if prefers_turkish(&ctx) {
+                "Yeni sohbetin izin kuralları denetlenemediği için sohbet oluşturulmadı. Yeniden deneyin."
+            } else {
+                "The new chat was not made because its permission rules could not be checked. Try again."
+            };
+            Err(pm_types::PmError::Other(say.into()))
+        }
+    });
+}
+
 /// A session was just created: give it the role policy of its agent (first) or project. A session that already has
 /// its own matrix (made with an explicit permission mode) is left alone. Call it before the chat is announced and before
 /// its first run.
@@ -1018,7 +1045,7 @@ pub(crate) async fn apply_to_new_session(ctx: &UiCtx, session_id: &str) {
 
 /// A sub-agent or team member was given this chat and is about to run in it for the first time (the engine's
 /// `set_before_child_run`). An error means that its role could not be put on: it must not run. Waits only for
-/// [`rules_lock`], which nobody holds while waiting for a run.
+/// [`lock_rules`], which nobody holds while waiting for a run.
 pub(crate) async fn before_child_run(ctx: &UiCtx, session_id: &str) -> pm_types::PmResult<()> {
     let r = async {
         // a failure here counts too: the chat may have a copy of the rules of the chat above it, and only a new chat
@@ -1046,17 +1073,23 @@ async fn try_role_on_new(ctx: &UiCtx, session_id: &str, since: i64) -> Result<Op
     if seen() {
         return Ok(None);
     }
-    let _rules = rules_lock().lock().await;
+    let _rules = lock_rules(ctx).await;
     if seen() {
         return Ok(None);
     }
+    look_at_new(ctx, session_id, since).await
+}
+
+/// [`try_role_on_new`] with [`lock_rules`] held.
+async fn look_at_new(ctx: &UiCtx, session_id: &str, since: i64) -> Result<Option<SessionMeta>, RpcError> {
+    let mark = format!("{}/{session_id}", ctx.boot_id);
     let Some(meta) = ctx.deps.store.get_session(session_id).await? else { return Ok(None) };
     let changed = if meta.created_at < since { None } else { settle_one(ctx, meta, true).await? };
-    settled().lock().unwrap_or_else(|e| e.into_inner()).insert(mark.clone());
+    settled().lock().unwrap_or_else(|e| e.into_inner()).insert(mark);
     Ok(changed)
 }
 
-/// Bring one chat in line with the role it has now. Call with [`rules_lock`] held. Returns it when its rules changed.
+/// Bring one chat in line with the role it has now. Call with [`lock_rules`] held. Returns it when its rules changed.
 async fn settle_one(ctx: &UiCtx, meta: SessionMeta, new: bool) -> Result<Option<SessionMeta>, RpcError> {
     if is_internal(&meta) {
         return Ok(None);
@@ -1077,13 +1110,13 @@ async fn settle_one(ctx: &UiCtx, meta: SessionMeta, new: bool) -> Result<Option<
     let meta = &places.chats[&id];
     let reach = if new || places.known.contains(&id) || meta.created_at >= started_ms(ctx) { Reach::Known } else { Reach::Unknown };
     let now = book.given(meta, &places).map(|g| g.rules);
-    settle_chat(ctx, meta, places.rules_from.get(&id), None, now, reach, &mut 0).await
+    settle_chat(ctx, meta, places.rules_from.get(&id), None, now.as_ref(), reach, &mut 0).await
 }
 
 /// A run is about to start in this chat: its link may point elsewhere by now, or its folder was missing when it was made.
 pub(crate) async fn before_run(ctx: &UiCtx, session_id: &str) -> Result<(), RpcError> {
     let changed = {
-        let _rules = rules_lock().lock().await;
+        let _rules = lock_rules(ctx).await;
         match ctx.deps.store.get_session(session_id).await? {
             Some(meta) => settle_one(ctx, meta, false).await?,
             None => None,
@@ -1255,57 +1288,88 @@ mod tests {
         let asg = json!({ "agents": {}, "projects": { "a": { "roleId": "coder" }, "c": { "roleId": "read-only" }, "removed": { "roleId": "full" }, "d": { "roleId": "deleted role" } } });
         let projects = ["a", "b", "c", "d"].map(|id| (id.to_string(), PathBuf::from(id))).into();
         let book = Book { asg: asg.as_object().unwrap().clone(), roles: builtin_roles(), projects };
-        let of = |line: &[&str]| book.project_role(&line.iter().map(|s| vec![s.to_string()]).collect::<Vec<_>>()).map(|(id, r)| format!("{id} {}", r.id));
+        let of = |line: &[&str]| {
+            let found = book.project_role(&line.iter().map(|s| vec![s.to_string()]).collect::<Vec<_>>()).map(|g| (g.ids.concat(), g.rules));
+            found.map(|(ids, rules)| format!("{ids} {}", book.roles.iter().find(|r| r.aa == rules).unwrap().id))
+        };
         assert_eq!(of(&["b", "removed", "d", "c", "a"]).as_deref(), Some("c read-only"));
         assert_eq!(of(&["a", "c"]).as_deref(), Some("a coder"));
         assert_eq!(of(&["b", "removed"]), None);
         assert_eq!(of(&[]), None);
     }
 
-    /// QA17 B 1: neither the order they are found in nor the order they were opened in decides.
+    /// QA17 B 1, QA18 B 2: the roles of all projects in one folder count together, in whatever order they are found.
     #[test]
-    fn of_two_projects_in_one_folder_the_stricter_role_counts() {
+    fn of_projects_in_one_folder_only_what_all_roles_allow_counts() {
         let role = |id: &str, aa: AutoApprove| Role { id: id.into(), name: id.into(), description: String::new(), builtin: false, aa, tools: vec![] };
         let mut roles = builtin_roles();
         roles.push(role("web", AutoApprove { network: true, ..AutoApprove::default() }));
+        roles.push(role("edit", AutoApprove { edit_project: true, ..off() }));
+        roles.push(role("run", AutoApprove { execute_safe: true, ..off() }));
+        let aa = |id: &str| roles.iter().find(|r| r.id == id).unwrap().aa.clone();
         let of = |first: &str, second: &str, third: &str| {
-            let asg = json!({ "projects": { "1": { "roleId": first }, "2": { "roleId": second }, "3": { "roleId": third }, "outer": { "roleId": "read-only" } } });
+            let asg = json!({ "projects": { "1": { "roleId": first }, "2": { "roleId": second }, "3": { "roleId": third }, "outer": { "roleId": "coder" } } });
             let projects = ["1", "2", "3", "outer"].map(|id| (id.to_string(), PathBuf::from(id))).into();
             let book = Book { asg: asg.as_object().unwrap().clone(), roles: roles.clone(), projects };
             let found = [["1", "2", "3"], ["3", "1", "2"], ["2", "3", "1"]].map(|line| {
                 let line = [line.map(String::from).to_vec(), vec!["outer".to_string()]];
-                book.project_role(&line).map(|(id, r)| format!("{id} {}", r.id)).unwrap()
+                book.project_role(&line).map(|g| (g.ids.join(" "), g.rules)).unwrap()
             });
             assert!(found.iter().all(|f| *f == found[0]), "{found:?}");
             found[0].clone()
         };
-        assert_eq!(of("full", "read-only", "coder"), "2 read-only");
-        assert_eq!(of("read-only", "full", "none"), "1 read-only");
-        assert_eq!(of("none", "full", "coder"), "3 coder");
-        assert_eq!(of("none", "none", "none"), "outer read-only", "a folder without a role is passed over");
-        // neither is stricter: the one registered first, also when a third one is looser than both
-        assert_eq!(of("web", "coder", "none"), "1 web");
-        assert_eq!(of("coder", "web", "none"), "1 coder");
-        assert_eq!(of("full", "web", "coder"), "2 web");
-        assert_eq!(of("none", "coder", "coder"), "2 coder");
+        assert_eq!(of("full", "read-only", "coder"), ("1 2 3".into(), aa("read-only")));
+        assert_eq!(of("none", "full", "coder"), ("2 3".into(), aa("coder")));
+        assert_eq!(of("none", "none", "none"), ("outer".into(), aa("coder")), "a folder without a role is passed over");
+        // neither is stricter than the other: only what they share
+        assert_eq!(of("web", "coder", "none").1, AutoApprove::default());
+        assert_eq!(of("edit", "read-only", "none").1, off());
+        // one more role never allows more
+        let ids = &["read-only", "coder", "full", "web", "edit", "run"];
+        for (a, b, c) in ids.iter().flat_map(|a| ids.iter().flat_map(move |b| ids.iter().map(move |c| (a, b, c)))) {
+            assert!(within(&of(a, b, c).1, &of(a, b, "none").1), "{a} {b} {c}");
+        }
     }
 
+    /// Every pair of rules: together they allow just what each of them allows, and a list counts like the switch for all.
     #[test]
-    fn stricter_goes_by_what_the_rules_do() {
-        let none = AutoApprove { read_project: false, ..AutoApprove::default() };
-        let listed = AutoApprove { mcp_tool_allowlist: vec!["mcp__a__b".into()], ..none.clone() };
-        let mcp = AutoApprove { mcp: true, ..none.clone() };
-        let yolo = AutoApprove { yolo: true, ..none.clone() };
-        let line = [&none, &listed, &mcp, &yolo];
-        for (i, a) in line.iter().enumerate() {
-            for (j, b) in line.iter().enumerate() {
-                assert_eq!(asks_more(a, b), i < j, "{i} {j}");
+    fn stricter_allows_just_what_both_allow() {
+        use pm_types::RiskLevel::*;
+        const KEYS: [&str; 9] = ["readProject", "readAll", "editProject", "editAll", "executeSafe", "executeAll", "browser", "network", "mcp"];
+        let rules = |bits: usize, listed: &[&str]| {
+            let mut v = serde_json::to_value(off()).unwrap();
+            KEYS.iter().enumerate().for_each(|(i, k)| v[k] = json!(bits & (1 << i) != 0));
+            v["mcpToolAllowlist"] = json!(listed);
+            serde_json::from_value::<AutoApprove>(v).unwrap()
+        };
+        for a in 0..512 {
+            for b in (0..512).step_by(7) {
+                let (x, y) = (rules(a, &["t", "u"]), rules(b, &["u", "w"]));
+                let both = stricter(&x, &y);
+                for r in [ReadOnly, ReadExternal, Write, WriteExternal, ExecuteSafe, Execute, Browser, Network, Mcp, Dangerous] {
+                    assert_eq!(both.allows(r), x.allows(r) && y.allows(r), "{a} {b} {r:?}");
+                }
+                let runs = |r: &AutoApprove, t: &str| r.mcp || r.mcp_tool_allowlist.iter().any(|l| l == t);
+                for t in ["t", "u", "w", "z"] {
+                    assert_eq!(runs(&both, t), runs(&x, t) && runs(&y, t), "{a} {b} {t}");
+                }
             }
+            let x = rules(a, &["t", "u"]);
+            assert_eq!(stricter(&x, &x), x);
         }
-        // switches that do nothing alone, and the notifications, make no difference
-        for same in [AutoApprove { execute_all: true, edit_all: true, read_all: true, ..none.clone() }, AutoApprove { notify: false, ..none.clone() }] {
-            assert!(!asks_more(&none, &same) && !asks_more(&same, &none));
-        }
+    }
+
+    /// A chat made under another one before any window called (an automation starts a sub-agent) is settled while it is
+    /// made: it stays on the global rules like the one above it.
+    #[tokio::test]
+    async fn a_child_chat_is_settled_before_any_window_is_open() {
+        let ctx = crate::methods::polymind_studio::tests::test_ctx().await;
+        let new = |parent_id: Option<String>| pm_engine::CreateSessionArgs { parent_id, ..Default::default() };
+        let parent = ctx.deps.engine.create_session(new(None)).await.unwrap();
+        set_rules_from(&ctx, &parent.id, Some(&RulesFrom::User)).await.unwrap();
+        let child = ctx.deps.engine.create_session(new(Some(parent.id))).await.unwrap();
+        let note = ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{}", child.id)).await.unwrap();
+        assert_eq!(note, Some(json!({ "by": "user" })));
     }
 
     #[test]

@@ -198,7 +198,7 @@ pub const TABLE: &[(&str, Class)] = &[
     ("approval.history", ApprovalsList),
     ("approval.get", ApprovalsList),
     // ---- chat
-    ("chat.send", Chat),
+    ("chat.send", Chat), // `retryMessageId` is refused by `check_params`
     ("chat.abort", Chat),
     ("sessions.abort", Chat),
     ("sessions.create", Chat),
@@ -355,6 +355,7 @@ fn denied(method: &str, reason: &str, class: Option<Class>) -> RpcError {
         "never_remote" => format!("{method} can only be used on the computer itself"),
         "scope" => format!("{method} needs a higher scope than this device has"),
         "param_permission_mode" => format!("{method}: the permission mode can only be changed on the computer itself"),
+        "param_retry" => format!("{method}: a message can only be answered again in its place on the computer itself"),
         "param_cwd" => format!("{method}: a remote device can only start sessions in a registered project"),
         _ => format!("{method} was refused for this remote device"),
     };
@@ -376,11 +377,16 @@ pub fn authorize(principal: &Principal, method: &str, params: &Value) -> Result<
 
 /// Parameter-level rules for methods that are allowed in general.
 fn check_params(method: &str, p: &Value) -> Result<(), RpcError> {
-    // `null` is the same as leaving a field out (the handlers read these with `p_str`), anything else counts as set.
+    // Where the handler reads `null` as "left out", it is allowed; anything else counts as set.
     let set = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     match method {
         // A session's permission mode is the approval policy: it is changed on the computer, never from a phone.
-        "sessions.patch" | "sessions.create" if set("permissionMode") => Err(denied(method, "param_permission_mode", None)),
+        // In a patch `null` is a change too: it takes the chat's own rules off, and the global ones may allow more.
+        "sessions.patch" if p.get("permissionMode").is_some() => Err(denied(method, "param_permission_mode", None)),
+        "sessions.create" if set("permissionMode") => Err(denied(method, "param_permission_mode", None)),
+        // A retry in place removes every later message of the chat for good. The phone client has no such button and
+        // does not ask first, so it is refused here; a phone sends the text as a new message instead.
+        "chat.send" if set("retryMessageId") => Err(denied(method, "param_retry", None)),
         // A free working folder would let a phone point an agent (and its "read in the project" auto-approval) at any
         // folder of this computer. Phones start sessions in registered projects (`projectId`) or the default place.
         "sessions.create" if set("cwd") || set("workspaceDir") => Err(denied(method, "param_cwd", None)),
@@ -557,8 +563,14 @@ mod tests {
             assert!(authorize(&Principal::Local, "sessions.create", &json!({ k: "/tmp/x" })).is_ok());
         }
         assert!(authorize(&dev(Scope::Chat), "sessions.create", &json!({ "projectId": "p1", "cwd": null })).is_ok());
-        // null means "not given" for the permission mode too; an empty string or another type still counts as set
-        assert!(authorize(&full, "sessions.patch", &json!({ "key": "main", "permissionMode": null })).is_ok());
+        // null in a patch clears the chat's own rules: a change of the approval policy, refused for every scope
+        for s in [Scope::Chat, Scope::Approve, Scope::Full] {
+            let e = authorize(&dev(s), "sessions.patch", &json!({ "key": "main", "permissionMode": null })).unwrap_err();
+            assert_eq!(e.details.as_ref().unwrap()["reason"], "param_permission_mode", "{s:?}");
+        }
+        assert!(authorize(&Principal::Local, "sessions.patch", &json!({ "key": "main", "permissionMode": null })).is_ok());
+        // for a new chat null means "not given"; an empty string or another type still counts as set
+        assert!(authorize(&full, "sessions.create", &json!({ "permissionMode": null })).is_ok());
         for v in [json!(""), json!(1), json!({ "mode": "yolo" })] {
             assert!(authorize(&full, "sessions.create", &json!({ "permissionMode": v })).is_err(), "{v}");
             assert!(authorize(&full, "sessions.create", &json!({ "cwd": v })).is_err(), "{v}");
@@ -566,6 +578,20 @@ mod tests {
         // the write limit counts bytes, not characters: 2 MiB of a 2-byte letter is over the limit
         let wide = "ş".repeat(MAX_REMOTE_WRITE_BYTES / 2 + 1);
         assert!(authorize(&full, "polymind.ide.file.create", &json!({ "path": "a", "content": wide })).is_err());
+    }
+
+    #[test]
+    fn a_phone_may_send_but_not_retry_in_place() {
+        for s in [Scope::Chat, Scope::Approve, Scope::Full] {
+            for v in [json!("m1"), json!(""), json!(1)] {
+                let e = authorize(&dev(s), "chat.send", &json!({ "sessionKey": "main", "retryMessageId": v, "retryRemoves": 2 })).unwrap_err();
+                assert_eq!(e.code, "REMOTE_METHOD_DENIED");
+                assert_eq!(e.details.as_ref().unwrap()["reason"], "param_retry", "{s:?} {v}");
+            }
+            // null is read as "left out": an ordinary message
+            assert!(authorize(&dev(s), "chat.send", &json!({ "sessionKey": "main", "message": "hi", "retryMessageId": null })).is_ok());
+        }
+        assert!(authorize(&Principal::Local, "chat.send", &json!({ "sessionKey": "main", "retryMessageId": "m1" })).is_ok());
     }
 
     #[test]

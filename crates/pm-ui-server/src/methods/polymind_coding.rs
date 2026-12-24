@@ -25,7 +25,7 @@ use crate::ctx::{UiCtx, KV_SETTINGS};
 use crate::send::{send_message, SendRequest};
 use crate::wire::*;
 use super::feat_access::roles::{KV_ASSIGN, KV_ROLES};
-use super::sessions::{folder_param, forget_chat, inherit_rules_from, lock_parent, only_fields, project_param, rules_lock, say, set_rules_from, RulesFrom, KV_RULES_FROM};
+use super::sessions::{folder_param, forget_chat, lock_parent, lock_rules, only_fields, project_param, say, set_rules_from, RulesFrom, KV_RULES_FROM};
 
 pub const METHODS: &[&str] = &[
     "polymind.projects.pickFolder",
@@ -466,12 +466,19 @@ fn strip_allowlists(v: &mut Value, gone: &dyn Fn(&str) -> bool) -> Vec<String> {
     out
 }
 
-/// Whether anything outside the server itself lets a tool of `server` run without asking (see [`forget_tool_approvals`]).
+/// Whether [`forget_tool_approvals`] would take something away for `server`: anything outside the server itself that lets one
+/// of its tools run without asking, or that could put such a rule back (a role nobody has).
 pub(crate) async fn has_tool_approvals(ctx: &UiCtx, server: &str) -> Result<bool, RpcError> {
-    let of = |n: &String| pm_mcp::is_tool_of(server, n);
-    Ok(ctx.deps.engine.config().auto_approve.mcp_tool_allowlist.iter().any(of)
+    let of = |n: &str| pm_mcp::is_tool_of(server, n);
+    let store = &ctx.deps.store;
+    for k in [KV_ROLES, KV_ASSIGN] {
+        if store.kv_get(k).await?.is_some_and(|mut v| !strip_allowlists(&mut v, &of).is_empty()) {
+            return Ok(true);
+        }
+    }
+    Ok(ctx.deps.engine.config().auto_approve.mcp_tool_allowlist.iter().any(|n| of(n))
         || ctx.deps.engine.standing_grants().await.iter().any(|g| of(&g.tool))
-        || ctx.deps.store.list_sessions(None, true).await?.iter().filter_map(|s| s.auto_approve.as_ref()).any(|a| a.mcp_tool_allowlist.iter().any(of)))
+        || store.list_sessions(None, true).await?.iter().filter_map(|s| s.auto_approve.as_ref()).any(|a| a.mcp_tool_allowlist.iter().any(|n| of(n))))
 }
 
 /// These tool servers are new, renamed, deleted or run something else: nothing the user allowed for a tool of the server
@@ -480,7 +487,8 @@ pub(crate) async fn has_tool_approvals(ctx: &UiCtx, server: &str) -> Result<bool
 /// the lists of the global rules, of every chat and of every role that could put them back.
 ///
 /// Every way to change a tool server calls this, before the new program can start. Call with `config_lock` held. Returns
-/// those of `servers` that lost something. An error means that something may be left: the change must not go on.
+/// those of `servers` that lost something. An error means that something may be left: the change must not go on. With the
+/// code `approvals_not_removed` nothing was taken away at all.
 pub(crate) async fn forget_tool_approvals(ctx: &UiCtx, servers: &[String]) -> Result<Vec<String>, RpcError> {
     let gone = |name: &str| servers.iter().any(|s| pm_mcp::is_tool_of(s, name));
     let (engine, store) = (&ctx.deps.engine, &ctx.deps.store);
@@ -488,21 +496,41 @@ pub(crate) async fn forget_tool_approvals(ctx: &UiCtx, servers: &[String]) -> Re
         return Ok(vec![]);
     }
     let mut lost: Vec<String> = vec![];
+    // From here on no chat gets a copy of the rules of another one, and none gets a role: each has its rules before this
+    // and is cleaned below, or after it.
+    let rules = lock_rules(ctx).await;
+
+    // everything is read first: what cannot be read changes nothing
+    let mut cfg = engine.config();
+    let settings = store.kv_get(KV_SETTINGS).await?;
+    let mut documents = vec![];
+    for k in [KV_ROLES, KV_ASSIGN] {
+        if let Some(mut v) = store.kv_get(k).await? {
+            let names = strip_allowlists(&mut v, &gone);
+            if !names.is_empty() {
+                documents.push((k, v));
+                lost.extend(names);
+            }
+        }
+    }
+    let notes = store.kv_list(KV_RULES_FROM).await?;
+    let all = store.list_sessions(None, true).await?;
+
+    // the grants, those of the running engine and any that are only in the store
+    let grants = engine.revoke_session_grants(|g| gone(&g.tool)).await.map_err(|e| {
+        tracing::warn!("tool approvals could not be removed: {e}");
+        RpcError::unavailable(say(ctx, "The tool approvals of this server could not be removed, so it was not changed.", "Bu sunucunun araç onayları kaldırılamadığı için sunucu değiştirilmedi.")).with_detail_code("approvals_not_removed")
+    })?;
+    lost.extend(grants.iter().map(|g| g.tool.clone()));
 
     // the global rules
-    let mut cfg = engine.config();
     let list = &mut cfg.auto_approve.mcp_tool_allowlist;
-    let before = list.len();
-    list.retain(|n| {
-        let gone = gone(n);
-        if gone {
-            lost.push(n.clone());
-        }
-        !gone
-    });
-    let global = list.len() != before;
+    let of_global: Vec<String> = list.iter().filter(|n| gone(n)).cloned().collect();
+    let global = !of_global.is_empty();
     if global {
-        let mut settings = match store.kv_get(KV_SETTINGS).await? {
+        list.retain(|n| !gone(n));
+        lost.extend(of_global);
+        let mut settings = match settings {
             Some(Value::Object(m)) => m,
             _ => Map::new(),
         };
@@ -510,58 +538,37 @@ pub(crate) async fn forget_tool_approvals(ctx: &UiCtx, servers: &[String]) -> Re
         store.kv_set(KV_SETTINGS, &Value::Object(settings)).await?;
         engine.update_config(cfg);
     }
-    for k in [KV_ROLES, KV_ASSIGN] {
-        if let Some(mut v) = store.kv_get(k).await? {
-            let names = strip_allowlists(&mut v, &gone);
-            if !names.is_empty() {
-                store.kv_set(k, &v).await?;
-                lost.extend(names);
-            }
-        }
+    for (k, v) in documents {
+        store.kv_set(k, &v).await?;
     }
 
     // the rules of the chats, together with the note of what a role wrote there: a chat whose rules are not those of the
     // note would count as changed by the user
     let mut chats = vec![];
-    {
-        let _rules = rules_lock().lock().await;
-        for (k, mut v) in store.kv_list(KV_RULES_FROM).await? {
-            if !strip_allowlists(&mut v, &gone).is_empty() {
-                store.kv_set(&k, &v).await?;
-            }
-        }
-        for s in store.list_sessions(None, true).await? {
-            let names: Vec<String> = s.auto_approve.iter().flat_map(|a| &a.mcp_tool_allowlist).filter(|n| gone(n)).cloned().collect();
-            if names.is_empty() {
-                continue;
-            }
-            let change = |m: &mut SessionMeta| {
-                if let Some(a) = &mut m.auto_approve {
-                    a.mcp_tool_allowlist.retain(|n| !gone(n));
-                }
-            };
-            match engine.update_session(&s.id, change).await {
-                Ok((meta, ())) => chats.push(meta),
-                // deleted meanwhile
-                Err(PmError::NotFound(_)) => {}
-                Err(e) => return Err(e.into()),
-            }
-            lost.extend(names);
+    for (k, mut v) in notes {
+        if !strip_allowlists(&mut v, &gone).is_empty() {
+            store.kv_set(&k, &v).await?;
         }
     }
-
-    // the grants, those of the running engine and any that are only in the store
-    let mut grants = engine.standing_grants().await;
-    grants.extend(store.list_session_grants().await?);
-    grants.retain(|g| gone(&g.tool));
-    for g in &grants {
-        engine.revoke_session_grant(&g.session_id, &g.grant_key).await;
-        lost.push(g.tool.clone());
+    for s in all {
+        let names: Vec<String> = s.auto_approve.iter().flat_map(|a| &a.mcp_tool_allowlist).filter(|n| gone(n)).cloned().collect();
+        if names.is_empty() {
+            continue;
+        }
+        let change = |m: &mut SessionMeta| {
+            if let Some(a) = &mut m.auto_approve {
+                a.mcp_tool_allowlist.retain(|n| !gone(n));
+            }
+        };
+        match engine.update_session(&s.id, change).await {
+            Ok((meta, ())) => chats.push(meta),
+            // deleted meanwhile
+            Err(PmError::NotFound(_)) => {}
+            Err(e) => return Err(e.into()),
+        }
+        lost.extend(names);
     }
-    // (a grant that stayed in the store would be back after a restart)
-    if store.list_session_grants().await?.iter().any(|g| gone(&g.tool)) {
-        return Err(RpcError::unavailable(say(ctx, "The tool approvals of this server could not be removed, so it was not changed.", "Bu sunucunun araç onayları kaldırılamadığı için sunucu değiştirilmedi.")).with_detail_code("approvals_not_removed"));
-    }
+    drop(rules);
 
     if global {
         ctx.emit_event("config.changed", json!({ "reason": "autoApprove" }));
@@ -630,11 +637,15 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
         );
         return Err(RpcError::invalid(msg).with_detail_code("YOLO_NOT_ACKNOWLEDGED"));
     }
-    let (listed, tr) = (listed_tools(ctx), crate::translate::prefers_turkish(ctx));
+    let tr = crate::translate::prefers_turkish(ctx);
     match scope {
         AaScope::Session => {
-            let meta = session_of(ctx, p).await?;
-            let id = meta.id;
+            let id = session_of(ctx, p).await?.id;
+            // A change of a tool server holds this from taking its approvals away until it is saved. The tools, the global
+            // rules and the chat are read under it, or a name of the old server could come back after that.
+            let _g = ctx.config_lock.lock().await;
+            let listed = listed_tools(ctx);
+            let meta = ctx.deps.store.get_session(&id).await?.ok_or_else(|| crate::ctx::session_not_found(&id))?;
             let global = ctx.deps.engine.config().auto_approve;
             // checked before the note about who chose the rules is written: a refused patch changes nothing
             apply_aa_patch(meta.auto_approve.as_ref().unwrap_or(&global), &patch, &listed, tr)?;
@@ -642,7 +653,7 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             // A chat that gets rules of its own starts from the global ones, but never takes YOLO along: that is only
             // stored on a chat when it was asked for and acknowledged there.
             let start = AutoApprove { yolo: false, ..global.clone() };
-            let _rules = rules_lock().lock().await;
+            let _rules = lock_rules(ctx).await;
             // Also for a reset: that the chat follows the global rules is the user's choice, no role comes back by itself.
             if !no_change {
                 set_rules_from(ctx, &id, Some(&RulesFrom::User)).await?;
@@ -662,11 +673,13 @@ async fn auto_approve_set(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
                 .await?;
             changed?;
             drop(_rules);
+            drop(_g);
             ctx.emit_session_changed(&meta, "patch").await;
             Ok(aa_payload("session", &global, meta.auto_approve.as_ref()))
         }
         AaScope::Global => {
             let _g = ctx.config_lock.lock().await;
+            let listed = listed_tools(ctx);
             let mut cfg = ctx.deps.engine.config();
             cfg.auto_approve = if reset { safe_defaults() } else { apply_aa_patch(&cfg.auto_approve, &patch, &listed, tr)? };
             // before the change: a global role must not take away what the user chooses here
@@ -921,6 +934,8 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let idx = msgs.iter().position(|m| m.id == entry).ok_or_else(|| RpcError::invalid(format!("message not found: {entry}")))?;
     // computed before the fork exists (it counts the earlier forks of this chat)
     let wanted = fork_title(ctx, &meta).await;
+    // the fork is made with the rules that count at that moment
+    super::feat_access::roles::settle_new_children(ctx);
     let (child, editor_text) = if msgs[idx].role == Role::User {
         // Like OpenClaw: fork *before* the user message and hand its text back for editing.
         let child = if idx == 0 {
@@ -946,12 +961,6 @@ pub(crate) async fn sessions_fork(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     // The engine names a fork "X (fork)" in English: give it the title in the user's language, numbered. Always: a
     // rename since `wanted` was made would leave the engine's name without a number.
     let (child, ()) = ctx.deps.engine.update_session(&child.id, move |m| m.title = wanted).await?;
-    let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
-    {
-        let _rules = rules_lock().lock().await;
-        inherit_rules_from(ctx, &child).await?;
-    }
-    super::feat_access::roles::apply_to_new_session(ctx, &child.id).await;
     let child = ctx.deps.store.get_session(&child.id).await?.unwrap_or(child);
     ctx.emit_session_changed(&child, "created").await;
     let agents = ctx.load_agents().await;
@@ -1256,6 +1265,11 @@ mod tests {
         assert_eq!(forget_tool_approvals(&ctx, &["x".into(), "my run".into()]).await.unwrap(), ["my run"]);
 
         assert!(!has_tool_approvals(&ctx, "my run").await.unwrap());
+        // QA18 C 2: a role nobody has counts, saving the server would change it
+        let roles = store.kv_get(KV_ROLES).await.unwrap();
+        store.kv_set(KV_ROLES, &json!({ "x": { "autoApprove": { "mcpToolAllowlist": ["mcp__my_run__z"] } } })).await.unwrap();
+        assert!(has_tool_approvals(&ctx, "my run").await.unwrap() && !has_tool_approvals(&ctx, "run").await.unwrap());
+        store.kv_set(KV_ROLES, &roles.unwrap()).await.unwrap();
         assert_eq!(engine.config().auto_approve, left);
         assert_eq!(store.kv_get(KV_SETTINGS).await.unwrap().unwrap()["autoApprove"], aa_value(&left));
         for (id, rules) in [("c1", Some(&left)), ("c2", None), ("c3", Some(&left))] {
@@ -1269,5 +1283,31 @@ mod tests {
         let role = store.kv_get(KV_ROLES).await.unwrap().unwrap();
         assert_eq!((&role["r"]["autoApprove"], &role["r"]["tools"]), (&aa_value(&left), &json!(["mcp__my_run__a"])));
         assert_eq!(store.kv_get(KV_ASSIGN).await.unwrap().unwrap()["global"]["previous"], aa_value(&left));
+    }
+
+    /// QA18 A 2: a tool is being added to a chat while its server changes. It is looked up after the change, not before.
+    #[tokio::test]
+    async fn a_tool_of_the_old_server_is_not_added_to_a_chat_meanwhile() {
+        let ctx = super::super::polymind_studio::tests::test_ctx().await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let router = ctx.deps.router.clone();
+        tokio::spawn(async move { axum::serve(listener, pm_mcp::polymind_mcp_service(router)).await });
+        let transport = McpTransport::StreamableHttp { url, headers: Default::default() };
+        ctx.deps.mcp.save(McpServerConfig { name: "live".into(), transport, enabled: true, auto_approve: vec![], timeout_secs: Some(20), catalog_id: None }).await.unwrap();
+        let tool = listed_tools(&ctx).into_iter().find(|t| pm_mcp::is_tool_of("live", t)).expect("the server lists its tools");
+        let chat = ctx.deps.engine.create_session(pm_engine::CreateSessionArgs::default()).await.unwrap().id;
+        let p = json!({ "sessionKey": chat, "patch": { "mcpToolAllowlist": [tool] } });
+
+        let change = ctx.config_lock.lock().await;
+        let mut set = Box::pin(auto_approve_set(&ctx, &p));
+        // it gets as far as it can before the change is done
+        assert!(futures::poll!(set.as_mut()).is_pending());
+        forget_tool_approvals(&ctx, &["live".into()]).await.unwrap();
+        ctx.deps.mcp.delete("live").await.unwrap();
+        drop(change);
+        assert_eq!(set.await.unwrap_err().details.unwrap()["code"], "MCP_UNKNOWN_TOOL");
+        assert_eq!(ctx.deps.store.get_session(&chat).await.unwrap().unwrap().auto_approve, None);
+        assert_eq!(ctx.deps.store.kv_get(&format!("{KV_RULES_FROM}{chat}")).await.unwrap(), None, "nothing was changed");
     }
 }

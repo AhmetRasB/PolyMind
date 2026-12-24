@@ -1300,6 +1300,85 @@ async fn of_two_projects_that_are_one_folder_the_stricter_role_counts() {
     h.server.stop().await;
 }
 
+/// QA18 B 2: neither role is stricter than the other, or one more is put on: the chat does only what all of them allow.
+#[cfg(unix)]
+#[tokio::test]
+async fn one_more_role_on_the_same_folder_never_loosens_a_chat() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    let mut role = async |name: &str, switches: Value| c.request("polymind.roles.save", json!({ "name": name, "autoApprove": switches })).await["role"]["id"].as_str().unwrap().to_string();
+    let run = role("Run", json!({ "readProject": true, "executeSafe": true, "executeAll": true })).await;
+    let edit = role("Edit", json!({ "readProject": true, "editProject": true })).await;
+    let safe = role("Safe", json!({ "executeSafe": true })).await;
+    let real = folder(&h, "real");
+    let mut ids = vec![register(&mut c, &real).await];
+    for name in ["l1", "l2"] {
+        let link = folder(&h, name);
+        ids.push(register(&mut c, &link).await);
+        std::fs::remove_dir(&link).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+    }
+    let (_, id) = c.chat(json!({ "cwd": real })).await;
+    c.assign(&run, "project", &ids[0]).await;
+    assert!(rules(&h, &id).await.unwrap().execute_all);
+    c.assign(&edit, "project", &ids[1]).await;
+    let now = rules(&h, &id).await.unwrap();
+    assert!(now.read_project && !now.edit_project && !now.execute_safe, "{now:?}");
+    c.assign(&safe, "project", &ids[2]).await;
+    let now = rules(&h, &id).await.unwrap();
+    assert!(!now.read_project && !now.edit_project && !now.execute_safe, "{now:?}");
+    // and back, one by one
+    c.unassign("project", &ids[1]).await;
+    let now = rules(&h, &id).await.unwrap();
+    assert!(now.execute_safe && !now.execute_all && !now.edit_project, "{now:?}");
+    c.unassign("project", &ids[2]).await;
+    assert!(rules(&h, &id).await.unwrap().execute_all);
+    h.server.stop().await;
+}
+
+/// QA18 B 3: a chat was reset to the global rules. What is made from it stays on them, as a chosen mode is passed on;
+/// an agent of its own brings its role.
+#[tokio::test]
+async fn what_is_made_from_a_chat_on_the_global_rules_stays_on_them() {
+    let h = harness().await;
+    let mut c = Client::open(&h).await;
+    c.assign("full", "project", "pr1").await;
+    let (key, id) = c.chat(json!({ "projectId": "pr1" })).await;
+    h.store.append_message(&id, &Message::user_text("question")).await.unwrap();
+    for how in ["reset", "agent default"] {
+        c.request("sessions.patch", json!({ "key": key, "permissionMode": "workspace" })).await;
+        if how == "reset" {
+            c.request("polymind.autoApprove.set", json!({ "sessionKey": key, "reset": true })).await;
+        } else {
+            c.request("sessions.patch", json!({ "key": key, "permissionMode": null })).await;
+        }
+        let before: Vec<String> = h.store.child_sessions(&id).await.unwrap().into_iter().map(|s| s.id).collect();
+        c.chat(json!({ "parentSessionKey": key, "fork": true })).await;
+        c.chat(json!({ "parentSessionKey": key, "label": "sub" })).await;
+        let entry = h.store.list_messages(&id).await.unwrap()[0].id.clone();
+        c.request("sessions.fork", json!({ "sessionKey": key, "entryId": entry })).await;
+        assert!(!c.asks_with(&key, "/newtask").await);
+        let made: Vec<SessionMeta> = h.store.child_sessions(&id).await.unwrap().into_iter().filter(|s| !before.contains(&s.id)).collect();
+        assert_eq!(made.len(), 4);
+        unrelated_role_change(&mut c).await;
+        for s in &made {
+            assert_eq!(rules(&h, &s.id).await, None, "{how}: {}", s.title);
+            let child_key = key_of(&mut c, &s.id).await;
+            assert!(c.asks(&child_key).await);
+            assert_eq!(rules(&h, &s.id).await, None, "{how}: {} after a run", s.title);
+        }
+    }
+    // (a role with every tool: the dangerous one must be there to ask)
+    let role = strict_role(&mut c).await;
+    c.assign(&role, "agent", "ag1").await;
+    c.global_yolo(true).await;
+    let (other, other_id) = c.chat(json!({ "parentSessionKey": key, "agentId": "zetabot" })).await;
+    strict(&h, &mut c, &other, &other_id, "an agent with a role").await;
+    // putting the role on again reaches them all
+    assert!(c.assign("full", "project", "pr1").await["sessionsUpdated"].as_u64().unwrap() >= 9);
+    h.server.stop().await;
+}
+
 /// QA17 B 3: `/newtask` in the chat of an agent goes on with that agent, so with its role and not that of the project.
 #[tokio::test]
 async fn a_continued_chat_keeps_the_agent_and_its_role() {
@@ -1428,8 +1507,6 @@ struct Expected {
 struct Registered {
     id: String,
     role: Option<String>,
-    /// The one registered first has the lowest.
-    order: (i64, String),
 }
 
 /// Folder -> project.
@@ -1437,19 +1514,17 @@ struct Registered {
 type Projects = std::collections::BTreeMap<String, Registered>;
 
 /// The one rule, written a second time: the closest project with a role, from the folder outward, then from the project
-/// the chat was opened in. `swapped`: the folders that are a link to another one. Of the projects that are one folder the
-/// one with the stricter role counts, or the first.
+/// the chat was opened in. `swapped`: the folders that are a link to another one. All roles of the projects that are one
+/// folder count.
 #[cfg(unix)]
-fn expected_role(chat: &Expected, projects: &Projects, swapped: &std::collections::BTreeMap<String, String>) -> Option<String> {
-    let stricter = |a: &str, b: &str| a != b && (a == "strict" || (b == "full" && a != "full"));
+fn expected_role(chat: &Expected, projects: &Projects, swapped: &std::collections::BTreeMap<String, String>) -> Option<Vec<String>> {
     let opened_in = chat.project.as_ref().filter(|p| projects.contains_key(*p));
     for start in std::iter::once(&chat.at).chain(opened_in) {
         let mut at = Some(start.as_str());
         while let Some(path) = at {
-            let mut here: Vec<_> = projects.iter().filter(|(p, _)| swapped.get(*p).unwrap_or(p) == path).filter_map(|(_, r)| Some((&r.order, r.role.as_deref()?))).collect();
-            here.sort();
-            if let Some((_, role)) = here.iter().find(|(_, r)| !here.iter().any(|(_, other)| stricter(other, r))) {
-                return Some(role.to_string());
+            let here: Vec<String> = projects.iter().filter(|(p, _)| swapped.get(*p).unwrap_or(p) == path).filter_map(|(_, r)| r.role.clone()).collect();
+            if !here.is_empty() {
+                return Some(here);
             }
             at = path.rsplit_once('/').map(|(up, _)| up);
         }
@@ -1471,9 +1546,16 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
     let web = json!({ "name": "Web", "autoApprove": { "readProject": true, "network": true } });
     assert_eq!(c.request("polymind.roles.save", web).await["role"]["id"], "web");
     let listed = c.request("polymind.roles.list", json!({})).await["roles"].clone();
-    let rules_of = |role: &str| -> AutoApprove {
-        let row = listed.as_array().unwrap().iter().find(|r| r["id"] == role).unwrap();
-        serde_json::from_value(row["autoApprove"].clone()).unwrap()
+    // a switch is on when it is on in all of them; only `notify` says no more than whether to tell
+    let rules_of = |roles: &[String]| -> AutoApprove {
+        let rows: Vec<&Value> = listed.as_array().unwrap().iter().filter(|r| roles.iter().any(|x| r["id"] == x.as_str())).map(|r| &r["autoApprove"]).collect();
+        let mut all = rows[0].clone();
+        for (k, v) in all.as_object_mut().unwrap() {
+            if v.is_boolean() {
+                *v = json!(if k == "notify" { rows.iter().any(|r| r[k] == true) } else { rows.iter().all(|r| r[k] == true) });
+            }
+        }
+        serde_json::from_value(all).unwrap()
     };
     let link_dir = tempfile::tempdir().unwrap();
     let mut projects = Projects::new();
@@ -1492,8 +1574,7 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
                 match projects.get(arg) {
                     Some(there) => assert_eq!(there.id, id, "step {n} ({step})"),
                     None => {
-                        let created = h.store.list_projects().await.unwrap().iter().find(|p| p.id == id).unwrap().created_at;
-                        projects.insert(arg.into(), Registered { order: (created, id.clone()), id, role: None });
+                        projects.insert(arg.into(), Registered { id, role: None });
                     }
                 }
             }
@@ -1573,7 +1654,7 @@ async fn every_chat_has_the_role_of_the_one_rule_after_every_step() {
             }
             let now = rules(&h, &chat.id).await;
             match role {
-                Some(role) => assert_eq!(now, Some(rules_of(&role)), "{what}: {role}"),
+                Some(role) => assert_eq!(now, Some(rules_of(&role)), "{what}: {role:?}"),
                 None if chat.chosen => assert!(now.is_some_and(|r| r.edit_project && !r.edit_all && !r.yolo), "{what}"),
                 None if chat.had_role => assert_eq!(now, Some(AutoApprove::default()), "{what}: its role went"),
                 None => assert_eq!(now, None, "{what}: it never had a role"),

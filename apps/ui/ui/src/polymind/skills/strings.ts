@@ -77,7 +77,10 @@ const S = {
   sourceGit: ["from git", "git'ten"],
   uninstall: ["Remove", "Kaldır"],
   uninstallConfirm: ["Remove {name}? Its skills and commands disappear.", "{name} kaldırılsın mı? Becerileri ve komutları kaybolur."],
-  uninstallServers: ["Also remove the MCP servers imported from it: {list}", "Ondan içe aktarılan MCP sunucularını da kaldır: {list}"],
+  uninstallServers: [
+    "Also remove the MCP servers imported from it, with every approval given to their tools: {list}",
+    "Ondan içe aktarılan MCP sunucularını, araçlarına verilen tüm onaylarla birlikte kaldır: {list}",
+  ],
   serversLeft: ["These MCP servers stay and can still run: {list}. You can remove them in Studio.", "Şu MCP sunucuları kalıyor ve çalışmaya devam edebilir: {list}. Onları Stüdyo'dan kaldırabilirsiniz."],
   serversNotRemoved: [
     "These MCP servers could not be removed. They stay and can still run: {list}. Try removing them in Studio.",

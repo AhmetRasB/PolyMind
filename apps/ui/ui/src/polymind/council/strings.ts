@@ -255,6 +255,7 @@ const S = {
   ],
   errInvalidModel: ["This is not a valid model name. Use provider/model.", "Bu geçerli bir model adı değil. sağlayıcı/model biçiminde yazın."],
   errRootFolder: ["The whole disk cannot be used here. Choose a folder in it.", "Diskin tamamı burada kullanılamaz. İçinden bir klasör seçin."],
+  errBroadFolder: ["This folder is too broad for a project. Choose a folder in it.", "Bu klasör bir proje için fazla geniş. İçinden bir klasör seçin."],
   errAlreadyStarted: ["This run was already started.", "Bu çalıştırma zaten başlatılmış."],
   errPromptRequired: ["Write a task first.", "Önce bir görev yazın."],
   errUnknownSession: [

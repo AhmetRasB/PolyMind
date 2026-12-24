@@ -133,12 +133,18 @@ const S = {
   rolNoAgents: ["No agents yet.", "Henüz ajan yok."],
   rolNoProjects: ["No projects yet. Open a folder in a coding session to make one.", "Henüz proje yok. Bir kodlama oturumunda klasör açarak oluşturun."],
   rolApplied: ["Role given. {n} sessions updated.", "Rol verildi. {n} oturum güncellendi."],
+  rolKeptOne: ["1 chat keeps the permission mode you chose for it; this role does not apply there.", "1 sohbet, sizin seçtiğiniz izin modunu koruyor; bu rol o sohbete uygulanmaz."],
+  rolKept: ["{n} chats keep the permission mode you chose for them; this role does not apply there.", "{n} sohbet, sizin seçtiğiniz izin modunu koruyor; bu rol o sohbetlere uygulanmaz."],
+  rolKeptNames: ["Kept: {names}.", "Koruyanlar: {names}."],
+  rolKeptNamesMore: ["Kept: {names} and {n} more.", "Koruyanlar: {names} ve {n} sohbet daha."],
+  rolLateOne: ["1 chat is in a folder that does not answer right now; it gets the role before it runs next.", "1 sohbet şu anda yanıt vermeyen bir klasörde; bir sonraki çalışmasından önce rolü alır."],
+  rolLate: ["{n} chats are in a folder that does not answer right now; they get the role before they run next.", "{n} sohbet şu anda yanıt vermeyen bir klasörde; bir sonraki çalışmalarından önce rolü alırlar."],
   rolRemoved: ["Role removed.", "Rol kaldırıldı."],
   rolPickFor: ["Role for {name}", "{name} için rol"],
   rolAgentToolsNote: ["{n} tools allowed", "{n} araca izin var"],
   rolAgentAllTools: ["all tools", "tüm araçlar"],
   rolGlobalChange: ["Change the default for everything to “{role}”?", "Her şey için varsayılan “{role}” olarak değiştirilsin mi?"],
-  rolAssignConfirm: ["Give “{role}” to {name}? Its sessions change now, including ones you set by hand.", "“{role}” rolü {name} için verilsin mi? Oturumları şimdi değişir; elle ayarladıklarınız da dahil."],
+  rolAssignConfirm: ["Give “{role}” to {name}? Its sessions change now, except the ones whose permission mode you chose yourself.", "“{role}” rolü {name} için verilsin mi? İzin modunu kendiniz seçtiğiniz oturumlar dışında, oturumları şimdi değişir."],
 
   // ---------------------------------------------------------------- apps
   appIntro: [

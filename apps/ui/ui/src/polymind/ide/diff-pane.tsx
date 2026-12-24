@@ -10,7 +10,7 @@ import { showErrorToast } from "./error-toast.ts";
 import { pi } from "./i18n.ts";
 import { editorLabels } from "./labels.ts";
 import { basename, countDiffLines, lineDiffCounts } from "./logic.ts";
-import type { IdeStore, IdeTab } from "./store.ts";
+import type { IdeStore, IdeTab, Rejected } from "./store.ts";
 
 type Loaded = {
   base: string;
@@ -116,6 +116,8 @@ export function DiffPane(props: { store: IdeStore; tab: IdeTab }) {
         onSave: () => void flush(),
         onSelection: setSelection,
         onChunks: setPending,
+        // the change left the file already (or is about to): the toast is the way back. A merge is only saved by its button.
+        ...(isMerge ? {} : { onReject: (rejected: Rejected) => s.offerRejectUndo(path, rejected) }),
       });
       // the font size only reaches an editor through setSettings (wrap is already part of its extensions)
       editor.setSettings(s.settings());

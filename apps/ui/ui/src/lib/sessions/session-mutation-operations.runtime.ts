@@ -307,6 +307,7 @@ export async function runSessionPatch(
       const confirmation = permissionProjection.confirm({
         sessionId: result.entry?.sessionId,
         permissionMode: result.entry?.permissionMode,
+        permissionModeInherited: result.entry?.permissionModeInherited,
         updatedAt: result.entry?.updatedAt,
       });
       if (confirmation === "superseded") {
@@ -319,6 +320,7 @@ export async function runSessionPatch(
           key,
           {
             permissionMode: result.entry?.permissionMode,
+            permissionModeInherited: result.entry?.permissionModeInherited,
             ...(result.entry?.updatedAt === undefined ? {} : { updatedAt: result.entry.updatedAt }),
           },
           { agentId: confirmedTarget.agentId, sessionId: result.entry.sessionId },

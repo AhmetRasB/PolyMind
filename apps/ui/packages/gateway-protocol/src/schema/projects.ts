@@ -163,7 +163,13 @@ export const ProjectsRemoveParamsSchema = closedObject({
   id: StoredProjectIdSchema,
   deleteCheckout: Type.Optional(Type.Boolean()),
 });
-export const ProjectsRemoveResultSchema = closedObject({ removed: Type.Boolean() });
+export const ProjectsRemoveResultSchema = closedObject({
+  removed: Type.Boolean(),
+  // POLYMIND: a role went with the project: what stayed off because of it, and a sentence that says so
+  notice: Type.Optional(Type.String()),
+  yoloStayedOff: Type.Optional(Type.Boolean()),
+  yoloStayedOffChats: Type.Optional(Type.Integer({ minimum: 0 })),
+});
 
 export const ProjectsRenameParamsSchema = closedObject({
   projectId: StoredProjectIdSchema,

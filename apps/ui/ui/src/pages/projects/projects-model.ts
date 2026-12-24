@@ -464,7 +464,7 @@ export class ProjectsModel {
       }
       let notice: string | undefined;
       try {
-        const result = await scope.client.request<ProjectsRemoveResult & { notice?: string }>(
+        const result = await scope.client.request<ProjectsRemoveResult>(
           "projects.remove",
           {
             id: project.id,

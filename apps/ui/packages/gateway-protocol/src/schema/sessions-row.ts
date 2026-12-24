@@ -251,6 +251,8 @@ export const SessionRowSchema = Type.Object(
     workspaceDir: Type.Optional(Type.String()),
     cyberAccessProgram: Type.Optional(CyberAccessProgramSchema),
     permissionMode: Type.Optional(SessionPermissionModeSchema),
+    // POLYMIND: true when the chat has no mode of its own; `permissionMode` is then the mode that applies right now
+    permissionModeInherited: Type.Optional(Type.Boolean()),
     communication: Type.Optional(SessionCommunicationPolicySchema),
     effectiveCommunication: Type.Optional(EffectiveSessionCommunicationPolicySchema),
     sandboxMode: Type.Optional(Type.Literal("off")),

@@ -4,6 +4,7 @@ import { createMemo, createSignal, For, Show } from "solid-js";
 import { SettingsSelect } from "../../components/solid/settings-select.tsx";
 import { SettingsRow, SettingsSection, SettingsStatus } from "../../components/solid/settings-ui.tsx";
 import { showToast } from "../../lib/toast.ts";
+import { visibleText } from "../common/visible-text.ts";
 import { MATRIX_KEYS, presetKey, setMatrixKey, toolChoices, type MatrixKey } from "./logic.ts";
 import { call, createNotice, loadOnce } from "./rpc.ts";
 import { ta, type AccessStringKey } from "./strings.ts";
@@ -42,7 +43,7 @@ export function roleDesc(r: Role): string {
 }
 
 /**
- * A role was deleted or taken off. What the server adds (YOLO stayed off) is also a toast: the notice of the page is at
+ * A role was saved, deleted or taken off. What the server adds (YOLO stayed off, a tool list stayed) is also a toast: the notice of the page is at
  * the top, far above the list the user is in.
  */
 export function sayRoleGone(say: (tone: "success", text: string) => void, done: string, notice?: string) {
@@ -50,6 +51,40 @@ export function sayRoleGone(say: (tone: "success", text: string) => void, done: 
   if (notice) {
     showToast({ message: notice, severity: "warning" });
   }
+}
+
+type Assigned = {
+  sessionsUpdated: number;
+  sessionsKept?: number;
+  /** The first of the kept chats by name (newer servers). */
+  keptSessions?: { key: string; title: string; archived?: boolean }[];
+  /** Chats whose folder did not answer: they get the role before they run next (newer servers). */
+  sessionsLate?: number;
+};
+
+const NAMED_CHATS = 3;
+
+/**
+ * What is said after a role was given: how many chats follow it now, and how many keep the mode the user chose for them
+ * (a chat set to Full stays Full under a read-only role), with the names of the first ones, and how many get the role
+ * later. An older server does not send these fields: nothing is added.
+ */
+export function roleGivenText(r: Assigned): string {
+  const out = [ta("rolApplied", { n: r.sessionsUpdated })];
+  const kept = r.sessionsKept;
+  if (typeof kept === "number" && kept > 0) {
+    out.push(ta(kept === 1 ? "rolKeptOne" : "rolKept", { n: kept }));
+    const names = (r.keptSessions ?? []).slice(0, NAMED_CHATS).map((s) => `“${visibleText(s.title)}”`);
+    if (names.length > 0) {
+      const more = kept - names.length;
+      out.push(ta(more > 0 ? "rolKeptNamesMore" : "rolKeptNames", { names: names.join(", "), n: more }));
+    }
+  }
+  const late = r.sessionsLate;
+  if (typeof late === "number" && late > 0) {
+    out.push(ta(late === 1 ? "rolLateOne" : "rolLate", { n: late }));
+  }
+  return out.join(" ");
 }
 
 function MatrixView(props: { aa: Matrix }) {
@@ -97,7 +132,7 @@ export function RolesPage() {
     saving = true;
     setBusy(true);
     try {
-      await call("polymind.roles.save", {
+      const r = await call<{ notice?: string }>("polymind.roles.save", {
         id: d.id ?? undefined,
         name: d.name.trim(),
         description: d.description.trim(),
@@ -105,7 +140,8 @@ export function RolesPage() {
         tools: d.allTools ? [] : d.tools,
       });
       setDraft(null);
-      n.say("success", d.id ? ta("rolSavedReapplied") : ta("rolSaved"));
+      // the server says when an agent kept a tool list the user changed
+      sayRoleGone(n.say, d.id ? ta("rolSavedReapplied") : ta("rolSaved"), r?.notice);
       await o.reload(true);
     } catch (e) {
       n.fail(e);
@@ -128,8 +164,8 @@ export function RolesPage() {
   const assign = async (kind: "agent" | "project" | "global", target: string, roleId: string) => {
     try {
       if (roleId) {
-        const r = await call<{ sessionsUpdated: number }>("polymind.roles.assign", { roleId, kind, target });
-        n.say("success", ta("rolApplied", { n: r.sessionsUpdated }));
+        const r = await call<Assigned>("polymind.roles.assign", { roleId, kind, target });
+        n.say("success", roleGivenText(r));
       } else {
         // the server says when YOLO stayed off after the role went
         const r = await call<{ notice?: string }>("polymind.roles.unassign", { kind, target });

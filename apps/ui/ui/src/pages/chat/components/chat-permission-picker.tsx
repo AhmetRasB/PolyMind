@@ -32,6 +32,8 @@ export type ChatPermissionPickerProps = {
   disabled?: boolean;
   disabledReason?: string;
   mode?: SessionPermissionMode;
+  /** POLYMIND: the chat has no mode of its own; `mode` is only what applies right now. */
+  modeInherited?: boolean;
   defaultMode?: SessionPermissionMode;
   onSelect: (mode: PermissionSelection) => unknown;
   pending?: boolean;

@@ -77,7 +77,7 @@ describe("resend registry", () => {
 describe("retry in place (S2-29)", () => {
   const refusal = (code: string, more: object = {}) =>
     Object.assign(new Error("server text"), { details: { code, ...more } });
-  const target = { sessionKey: "retry", messageId: "m2", text: "two" };
+  const target = { sessionKey: "retry", messageId: "m2" };
   type Params = Record<string, unknown>;
 
   it("answers the stored message and never sends its text as a new one", async () => {
@@ -127,19 +127,18 @@ describe("retry in place (S2-29)", () => {
     expect(request).toHaveBeenCalledTimes(1);
   });
 
-  it("sends a message to chosen models as a new one only after asking", async () => {
-    const pane = vi.fn();
-    const dispose = registerResendHandler("retry", pane);
-    const request = vi.fn(async () => {
-      throw refusal("retry_needs_new_message");
+  it("says before it removes anything that the members of a team are not known", async () => {
+    const messages: string[] = [];
+    dialog.show.mockReset().mockImplementation(async (options) => {
+      messages.push((options as unknown as { message: string }).message);
+      return false;
     });
-    dialog.show.mockReset().mockResolvedValue(false);
-    await retryInPlace(request, target);
-    expect(pane).not.toHaveBeenCalled();
-    dialog.show.mockResolvedValue(true);
-    await retryInPlace(request, target);
-    expect(pane).toHaveBeenCalledExactlyOnceWith("two", "send");
-    dispose();
+    for (const teamUnknown of [true, false]) {
+      await retryInPlace(async () => {
+        throw refusal("retry_removes_messages", { removes: 1, teamUnknown });
+      }, target);
+    }
+    expect(messages).toEqual([`${ct("retry.body")} ${ct("retry.teamUnknown")}`, ct("retry.body")]);
   });
 
   it("says why it did not start", async () => {

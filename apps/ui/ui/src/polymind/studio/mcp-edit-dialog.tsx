@@ -5,7 +5,7 @@ import { Icon } from "../../components/solid/icon.tsx";
 import { SettingsSecretInput } from "../../components/solid/settings-ui.tsx";
 import { visibleText } from "../common/visible-text.ts";
 import { errorMessage, type StudioGateway } from "./api.ts";
-import { ps, type StudioKey } from "./i18n.ts";
+import { editReviewLabels, ps, type StudioKey } from "./i18n.ts";
 import {
   addEditRow,
   argsFitLines,
@@ -43,7 +43,7 @@ type UpdatePreview = {
 export function ReviewTarget(props: {
   of: { transport: string; runsProgram?: boolean; commandLine: string; url: string | null };
   runLabel: string;
-  connectLabel?: string;
+  connectLabel: string;
 }) {
   const runs = () => runsProgram(props.of);
   return (
@@ -56,7 +56,7 @@ export function ReviewTarget(props: {
       </Show>
       <Show when={!runs() || props.of.url}>
         <div>
-          <p class="mcp-server-row__label">{props.connectLabel ?? ps("mcp.willConnect")}</p>
+          <p class="mcp-server-row__label">{props.connectLabel}</p>
           <Code label={ps("mcp.url")}>{visibleText(props.of.url ?? props.of.commandLine)}</Code>
         </div>
       </Show>
@@ -374,9 +374,10 @@ export function EditServerDialog(props: {
       >
         {(r) => {
           const p = () => r().preview;
+          const labels = () => editReviewLabels(p());
           return (
             <>
-              <ReviewTarget of={p()} runLabel={ps("mcp.edit.willRun")} />
+              <ReviewTarget of={p()} runLabel={ps(labels().run)} connectLabel={ps(labels().connect)} />
               <Show when={p().env.length > 0}>
                 <div class="studio-env">
                   <ReviewLines lines={reviewLines(p().env, [])} />

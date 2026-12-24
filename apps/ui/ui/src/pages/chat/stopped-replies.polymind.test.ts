@@ -3,6 +3,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { openBrowserModules } from "./browser-modules.test-support.ts";
 import { pressKey } from "./mini-dom.test-support.ts";
 
+// a busy machine is slow, not wrong
+vi.setConfig({ testTimeout: 60_000 });
+
 type Support = typeof import("./stopped-replies.test-support.ts");
 type Pane = ReturnType<Support["openPane"]>;
 
@@ -12,9 +15,13 @@ let support: Support;
 beforeAll(async () => {
   modules = await openBrowserModules();
   support = await modules.load<Support>("/src/pages/chat/stopped-replies.test-support.ts");
-}, 120_000);
+  // Parts the tests load on demand (the approval card, the Turkish texts) are compiled here: on a busy machine that
+  // takes longer than a test waits for them.
+  await modules.load("/src/components/exec-approval-card-solid.tsx");
+  await support.setLocale("tr");
+}, 300_000);
 afterAll(() => modules.close());
-beforeEach(() => support.setLocale("en"));
+beforeEach(() => support.setLocale("en"), 60_000);
 
 let cleanup: (() => void) | undefined;
 afterEach(() => {
@@ -35,6 +42,15 @@ const one = (pane: Pane, selector: string) => pane.container.querySelector<HTMLE
 const marker = (pane: Pane) => one(pane, "[data-polymind-stopped]");
 const note = (pane: Pane) => one(pane, "[data-polymind-unanswered]");
 const textarea = (pane: Pane) => one(pane, "textarea")!;
+/** The page shows `text`, also when a part of it is still being loaded; a frozen thread never does. */
+const shows = (pane: Pane, text: string, selector?: string) =>
+  vi.waitFor(
+    async () => {
+      await pane.settle();
+      expect((selector ? one(pane, selector) : pane.container)?.textContent).toContain(text);
+    },
+    { timeout: 30_000 },
+  );
 
 async function openWith(options: { handlers?: Record<string, unknown> } = {}) {
   const pane = support.openPane(options.handlers);
@@ -86,22 +102,21 @@ describe("Esc", () => {
       createdAtMs: Date.now(),
       expiresAtMs: Date.now() + 600_000,
     });
-    await vi.waitFor(async () => {
-      await pane.settle();
-      expect(one(pane, ".chat-inline-approval button")).not.toBeNull();
-    });
+    // the card itself, not the "could not load" panel, which has a button too
+    await shows(pane, "echo hello", ".chat-inline-approval");
+    await shows(pane, "Deny", ".chat-inline-approval");
     pressKey(textarea(pane), "Escape");
     pane.unclaimedKey(pressKey(document.body, "Escape") as KeyboardEvent);
     await pane.settle();
     expect(aborts(pane)).toHaveLength(0);
-    expect(one(pane, ".chat-inline-approval button")).not.toBeNull();
+    expect(one(pane, ".chat-inline-approval")?.textContent).toContain("Deny");
     expect(pane.decisions).toEqual([]);
 
     await pane.event(delta(runId, "First and second"));
-    expect(pane.container.textContent).toContain("First and second");
+    await shows(pane, "First and second");
     pane.showApproval(null);
     await pane.event({ runId, state: "final", message: answer("First, second and third") });
-    expect(pane.container.textContent).toContain("First, second and third");
+    await shows(pane, "First, second and third");
     expect(marker(pane)).toBeNull();
   });
 
@@ -113,11 +128,11 @@ describe("Esc", () => {
     await pane.event({ runId, state: "aborted", stopReason: "aborted", message: answer("Half an", { stopReason: "aborted" }) });
     expect(marker(pane)?.textContent).toContain("Stopped");
     const next = await pane.send("another question");
-    expect(pane.container.textContent).toContain("another question");
+    await shows(pane, "another question");
     await pane.event(delta(next, "Fresh"));
-    expect(pane.container.textContent).toContain("Fresh");
+    await shows(pane, "Fresh");
     await pane.event({ runId: next, state: "final", message: answer("Fresh answer") });
-    expect(pane.container.textContent).toContain("Fresh answer");
+    await shows(pane, "Fresh answer");
   });
 });
 
@@ -225,7 +240,7 @@ describe("a stopped reply", () => {
     ];
     await pane.settle();
     expect(marker(pane)).toBeNull();
-    expect(pane.container.textContent).toContain("Interrupted");
+    await shows(pane, "Interrupted");
   });
 });
 

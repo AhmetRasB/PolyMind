@@ -22,6 +22,9 @@ import { showErrorToast } from "./error-toast.ts";
 import { ancestors, basename, dirname, diskAction, ideTabId, joinPath, movedPath, parseSideTab, parseTrashList, reverseApplyDiff, diffIsTruncated, type TrashItem } from "./logic.ts";
 import type { TextEditor } from "./editor.ts";
 
+/** One change rejected in the review: the text of the file before and after it, and the undo of the open editor. */
+export type Rejected = { before: string; after: string; undo: () => boolean };
+
 export type SideTab = "files" | "search" | "changes";
 export type ChangeSource = "session" | "git";
 
@@ -848,6 +851,31 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     }
   }
 
+  /**
+   * S2-57: one change of the review was rejected. The toast's Undo puts it back in the open editor, which writes the file
+   * as after any edit. With the review closed the file itself is put back, but only while it is what the Reject left.
+   */
+  function offerRejectUndo(path: string, rejected: Rejected): void {
+    const name = basename(path);
+    const undo = async () => {
+      if (rejected.undo()) {
+        return;
+      }
+      try {
+        const now = await readFile(path, true);
+        if (now?.kind !== "text" || now.content !== rejected.after) {
+          void showToast({ severity: "warning", message: pi("review.rejectUndoLate", { name }) });
+          return;
+        }
+        await call("polymind.ide.file.write", { path, content: rejected.before, expectedHash: now.hash });
+        await refreshAll(true);
+      } catch (e) {
+        showErrorToast("review.undoFailed", e);
+      }
+    };
+    void showToast({ severity: "success", message: pi("review.rejected", { name }), actionLabel: pi("tree.undo"), onAction: () => void undo() });
+  }
+
   /** Reverts one file; resolves true when it was reverted (false on Cancel or failure). */
   async function revertFile(path: string, source: ChangeSource, status?: string, baseText?: string): Promise<boolean> {
     const untracked = source === "git" && status === "?";
@@ -1173,6 +1201,7 @@ export function createIdeStore(gw: IdeGateway, initial: Target) {
     checkpointBefore,
     revertAllToCheckpoint,
     revertFile,
+    offerRejectUndo,
     baseOf,
     refreshAll,
     onGatewayEvent,

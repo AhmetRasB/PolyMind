@@ -499,6 +499,8 @@ const ChatEventErrorKindSchema = stringLiteralUnion([
   "rate_limit",
   "context_length",
   "state_contention",
+  // POLYMIND: the provider wants a paid plan for this model
+  "payment_required",
   "unknown",
 ]);
 
@@ -626,6 +628,8 @@ export const ChatErrorEventSchema = closedObject({
   errorCode: Type.Optional(Type.String()),
   errorMessage: Type.Optional(Type.String()),
   errorKind: Type.Optional(ChatEventErrorKindSchema),
+  // POLYMIND: when the models can be used again, counted from now
+  retryAfterMs: Type.Optional(Type.Integer({ minimum: 0 })),
   suppressErrorNotice: Type.Optional(Type.Boolean()),
   errorDetail: Type.Optional(ChatErrorDetailSchema),
   usage: Type.Optional(Type.Unknown()),

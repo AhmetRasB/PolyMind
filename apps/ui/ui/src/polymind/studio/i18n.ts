@@ -50,7 +50,7 @@ const en = {
   "mcp.stopStarting": "Stop starting",
   "mcp.restarting": "Restarting",
   "mcp.removeTitle": "Remove {name}?",
-  "mcp.removeMessage": "The server is stopped and removed from Polymind. Its tools disappear from chats.",
+  "mcp.removeMessage": "The server is stopped and removed from Polymind. Its tools disappear from chats, and every approval given to them is removed too: auto-approve, “Always allow” in chats, and their entries in the global list of approved tools.",
   "mcp.lastError": "Last error",
   "mcp.errDetails": "Details",
   "mcp.errHead.start": "The server program could not be started. Check that it is installed and the command is right.",
@@ -64,7 +64,7 @@ const en = {
   "mcp.noLogs": "No output yet.",
   "mcp.autoApprove": "Auto-approve",
   "mcp.autoApproveHint": "Tools switched on run without asking each time. Leave this off for tools that change things.",
-  "mcp.changedTools": "The server changed these tools, so they ask every time: {tools}. Review them, then approve again.",
+  "mcp.changedTools": "These tools changed, or were approved in an older version, so they ask every time: {tools}. Review them, then approve again.",
   "mcp.approveChanged": "Approve again",
   "mcp.newTools": "New tools since you last looked: {tools}. They ask before every use until you turn on auto-approve.",
   "mcp.newToolsOk": "Got it",
@@ -107,6 +107,7 @@ const en = {
   "mcp.importLead": "Paste the JSON from Claude Desktop, Cursor, Cline or VS Code (a “mcpServers” object).",
   "mcp.importPlaceholder": "{\n  \"mcpServers\": { ... }\n}",
   "mcp.importPreview": "Preview",
+  "mcp.importShowsSecrets": "Passwords and keys are shown in full on this screen, so you see exactly what is imported. The server list hides them.",
   "mcp.importConfirm": "Import {n}",
   "mcp.importReplaces": "Replaces the server with the same name",
   "mcp.importNew": "New",
@@ -133,7 +134,7 @@ const en = {
   "mcp.enable": "Enable",
   "mcp.restarted": "{name} restarted.",
   "mcp.toolNeedsApproval": "Needs approval again",
-  "mcp.toolChangedHint": "This tool changed, so it asks every time until you approve it again.",
+  "mcp.toolChangedHint": "This tool changed, or was approved in an older version, so it asks every time until you approve it again.",
   "mcp.destructive": "Changes things",
   "mcp.destructiveHint": "This tool can delete, overwrite or run things. Auto-approve asks for a confirmation first.",
   "mcp.autoConfirmTitle": "Auto-approve {tool}?",
@@ -420,7 +421,7 @@ const tr: Record<Key, string> = {
   "mcp.stopStarting": "Başlatmayı durdur",
   "mcp.restarting": "Yeniden başlıyor",
   "mcp.removeTitle": "{name} kaldırılsın mı?",
-  "mcp.removeMessage": "Sunucu durdurulur ve Polymind'den kaldırılır. Araçları sohbetlerden kalkar.",
+  "mcp.removeMessage": "Sunucu durdurulur ve Polymind'den kaldırılır. Araçları sohbetlerden kalkar ve onlara verilen tüm onaylar da silinir: otomatik onay, sohbetlerdeki “Her zaman izin ver” onayları ve onaylı araçların genel listesindeki kayıtları.",
   "mcp.lastError": "Son hata",
   "mcp.errDetails": "Ayrıntılar",
   "mcp.errHead.start": "Sunucu programı başlatılamadı. Kurulu olduğunu ve komutun doğru olduğunu kontrol edin.",
@@ -434,7 +435,7 @@ const tr: Record<Key, string> = {
   "mcp.noLogs": "Henüz çıktı yok.",
   "mcp.autoApprove": "Otomatik onay",
   "mcp.autoApproveHint": "Açık araçlar her seferinde sormadan çalışır. Bir şeyleri değiştiren araçlarda kapalı bırakın.",
-  "mcp.changedTools": "Sunucu şu araçları değiştirdi, bu yüzden her seferinde soruyorlar: {tools}. İnceleyin, sonra yeniden onaylayın.",
+  "mcp.changedTools": "Şu araçlar değişti ya da eski bir sürümde onaylandı, bu yüzden her seferinde soruyorlar: {tools}. İnceleyin, sonra yeniden onaylayın.",
   "mcp.approveChanged": "Yeniden onayla",
   "mcp.newTools": "Son bakışınızdan sonra gelen yeni araçlar: {tools}. Otomatik onayı açana kadar her kullanımda sorarlar.",
   "mcp.newToolsOk": "Tamam",
@@ -477,6 +478,7 @@ const tr: Record<Key, string> = {
   "mcp.importLead": "Claude Desktop, Cursor, Cline ya da VS Code'daki JSON'u yapıştırın (“mcpServers” nesnesi).",
   "mcp.importPlaceholder": "{\n  \"mcpServers\": { ... }\n}",
   "mcp.importPreview": "Önizle",
+  "mcp.importShowsSecrets": "Parolalar ve anahtarlar bu ekranda tam gösterilir; böylece neyin içe aktarılacağını aynen görürsünüz. Sunucu listesi onları gizler.",
   "mcp.importConfirm": "{n} sunucuyu aktar",
   "mcp.importReplaces": "Aynı adlı sunucunun yerine geçer",
   "mcp.importNew": "Yeni",
@@ -503,7 +505,7 @@ const tr: Record<Key, string> = {
   "mcp.enable": "Etkinleştir",
   "mcp.restarted": "{name} yeniden başlatıldı.",
   "mcp.toolNeedsApproval": "Yeniden onay gerekiyor",
-  "mcp.toolChangedHint": "Bu araç değişti; yeniden onaylayana kadar her seferinde sorar.",
+  "mcp.toolChangedHint": "Bu araç değişti ya da eski bir sürümde onaylandı; yeniden onaylayana kadar her seferinde sorar.",
   "mcp.destructive": "Değişiklik yapar",
   "mcp.destructiveHint": "Bu araç silebilir, üzerine yazabilir ya da komut çalıştırabilir. Otomatik onay önce onayınızı ister.",
   "mcp.autoConfirmTitle": "{tool} otomatik onaylansın mı?",
@@ -753,6 +755,13 @@ export function ps(key: StudioKey, params?: Record<string, string | number>): st
     }
   }
   return s;
+}
+
+/** The labels above the command and above the address in the edit review. A switched-off server is not started. */
+export function editReviewLabels(p: { enabled?: boolean }): { run: StudioKey; connect: StudioKey } {
+  return p.enabled === false
+    ? { run: "mcp.runsWhenOn", connect: "mcp.connectsWhenOn" }
+    : { run: "mcp.edit.willRun", connect: "mcp.willConnect" };
 }
 
 /**

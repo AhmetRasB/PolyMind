@@ -12,19 +12,24 @@ function attemptCount(lower: string): number | null {
  * server's `needs_payment` (crates/pm-ui-server/src/convert.rs), which sends `errorKind: "payment_required"`.
  */
 export function needsPayment(lower: string): boolean {
-  return /\bhttp 402\b/u.test(lower) || lower.includes("payment required") || lower.includes("payment_required");
+  return (
+    /\bhttp 402\b/u.test(lower) ||
+    lower.includes("payment required") ||
+    lower.includes("payment_required") ||
+    lower.includes("credit balance is too low")
+  );
 }
 
 /** How long until a rate-limited model is usable again, from the router's text ("usable again in about 45 seconds",
- *  "retry in 30s"), as a short translated duration. Null when the text does not say. */
+ *  "retry in 30s", "try again in 10.86s"), as a short translated duration. Null when the text does not say. */
 export function rateLimitWait(lower: string): string | null {
   const about = /usable again in about (\d+) (second|minute|hour)s?\b/u.exec(lower);
   if (about) {
     const unit = about[2] === "second" ? "wait.seconds" : about[2] === "minute" ? "wait.minutes" : "wait.hours";
     return ct(unit, { n: Number(about[1]) });
   }
-  const retry = /\bretry in (\d+)\s*s\b/u.exec(lower);
-  return retry ? ct("wait.seconds", { n: Number(retry[1]) }) : null;
+  const retry = /\b(?:retry|try again) in (\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\b/u.exec(lower);
+  return retry ? ct("wait.seconds", { n: Math.ceil(Number(retry[1])) }) : null;
 }
 
 const FILTER_KEYS: Readonly<Record<string, ChatKey>> = {
@@ -49,8 +54,15 @@ export function friendlyRunError(raw: string, model?: string, kind?: string): st
   if (!text) {
     return text;
   }
+  // The server's own sentence for a rate limit (translate.rs limit_text), in this window's language: it names the
+  // provider and the wait, so it is kept.
+  if (/^(?:Busy|Meşgul): /u.test(text)) {
+    return text;
+  }
   const lower = text.toLowerCase();
-  if (kind === "payment_required" || needsPayment(lower)) {
+  // The last model tried was only busy: waiting helps, whatever an earlier model of the same run answered.
+  const busy = kind === "rate_limit" || /^(?:model error: )?rate limited: /u.test(lower);
+  if (kind === "payment_required" || (!busy && needsPayment(lower))) {
     return model ? ct("err.notFreeNamed", { model }) : ct("err.notFree");
   }
   const preset = /preset '([^']{1,80})' not found/iu.exec(text);

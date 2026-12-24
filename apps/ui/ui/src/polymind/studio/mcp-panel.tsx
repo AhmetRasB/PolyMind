@@ -879,9 +879,12 @@ function InstallDialog(props: {
       setWorking(false);
     }
   }
-  if (e().params.length === 0) {
-    void review();
-  }
+  // nothing to fill in: go to the review at once (after the first render, as signals cannot be written during it)
+  onSettled(() => {
+    if (e().params.length === 0) {
+      void review();
+    }
+  });
   // Plain flag, not the signal: two clicks in one tick must install once.
   let installing = false;
   async function install() {
@@ -1313,6 +1316,8 @@ function ImportDialog(props: {
                 </ul>
               </div>
             </Show>
+            {/* the list shows the values too, and addresses alone are imported from here, without the review step */}
+            <p class="studio-note" data-testid="mcp-import-secrets-note">{ps("mcp.importShowsSecrets")}</p>
             <div class="settings-group">
               <For each={list()} keyed={(s) => s.name}>
                 {(s) => (

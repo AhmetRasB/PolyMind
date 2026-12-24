@@ -25,7 +25,6 @@ export function UnansweredNote(props: {
     const failure = await retryInPlace(client ? (method, params) => client.request(method, params) : undefined, {
       sessionKey: props.sessionKey ?? "",
       messageId,
-      text: props.text ?? "",
     });
     if (failure) {
       showToast({ message: failure, severity: "error" });

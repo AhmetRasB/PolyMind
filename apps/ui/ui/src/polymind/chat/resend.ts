@@ -9,8 +9,7 @@
 // archived or catalog chat), and `canResend` is reactive, so the buttons are hidden where they could do nothing.
 //
 // "Try again" itself does not go through the pane: the server answers the stored message again in place (S2-29,
-// `retryInPlace` below) and every window reloads the chat. Only a message that cannot be answered in place is sent
-// as a new one, and only when the user says so.
+// `retryInPlace` below) and every window reloads the chat, also for a message to chosen models (@).
 import { createSignal } from "solid-js";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { generateUUID } from "../../lib/uuid.ts";
@@ -91,9 +90,9 @@ const retrying = new Set<string>();
  */
 export async function retryInPlace(
   request: RetryRequest | undefined,
-  target: { sessionKey: string; messageId: string | null; text: string },
+  target: { sessionKey: string; messageId: string | null },
 ): Promise<string | null> {
-  const { sessionKey, messageId, text } = target;
+  const { sessionKey, messageId } = target;
   if (!request) {
     return localizeServerError("Not connected");
   }
@@ -119,14 +118,15 @@ export async function retryInPlace(
       } catch (error) {
         const code = serverErrorCode(error);
         if (code === "retry_removes_messages") {
-          const count = (error as { details: { removes?: unknown } }).details.removes;
+          const { removes: count, teamUnknown } = (error as { details: { removes?: unknown; teamUnknown?: unknown } }).details;
           // asked again only when something new arrived while the dialog was open
           if (typeof count !== "number" || count === removes) {
             return failureText(error);
           }
           const agreed = await showConfirmDialog({
             title: ct("retry.title"),
-            message: ct("retry.body"),
+            // the members of a team task were not saved with it: the user is told who answers before anything is removed
+            message: teamUnknown === true ? `${ct("retry.body")} ${ct("retry.teamUnknown")}` : ct("retry.body"),
             confirmLabel: ct("retry.confirm"),
             danger: true,
           });
@@ -135,17 +135,6 @@ export async function retryInPlace(
           }
           removes = count;
           continue;
-        }
-        if (code === "retry_needs_new_message") {
-          const agreed = await showConfirmDialog({
-            title: ct("retry.newTitle"),
-            message: ct("retry.newBody"),
-            confirmLabel: ct("retry.newConfirm"),
-          });
-          if (agreed) {
-            resendMessage(sessionKey, text, "send");
-          }
-          return null;
         }
         return failureText(error);
       }

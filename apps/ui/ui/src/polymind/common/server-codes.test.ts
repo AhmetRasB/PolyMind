@@ -74,6 +74,8 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     "server_no_command_or_url",
     "bad_fallback",
     "invalid_config",
+    "YOLO_NOT_ACKNOWLEDGED",
+    "folder_no_answer",
   ];
 
   it.each(codes)("%s has its own English and Turkish text, whatever the server wrote", (code: string) => {
@@ -99,6 +101,14 @@ describe("shared server detail codes (S2-171, S2-172)", () => {
     const tr = coded("bad_model_name", "'a/../b' bir model adı değil");
     expect(serverCodeText(tr, "tr")).toBe("'a/../b' bir model adı değil");
     expect(serverCodeText(tr, "en")).toMatch(/^One of the model names/);
+  });
+
+  it("says that a change was saved and its servers switched off, when the server says so", () => {
+    const en = "The change was saved, but tool approvals given meanwhile could not be removed, so these servers were switched off: fs. Remove their approvals before you switch them on.";
+    expect(serverCodeText(coded("approvals_not_removed", en), "en")).toBe(en);
+    expect(serverCodeText(coded("approvals_not_removed", "The tool approvals of this server could not be removed, so it was not changed."), "en")).toContain("nothing was changed");
+    const tr = "Değişiklik kaydedildi, ama x: fs.";
+    expect(serverCodeText(coded("approvals_not_removed", tr), "tr")).toBe(tr);
   });
 
   it("names the setting a refused settings save is about", () => {

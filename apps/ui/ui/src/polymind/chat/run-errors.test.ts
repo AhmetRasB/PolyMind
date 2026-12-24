@@ -96,6 +96,25 @@ describe("friendlyRunError", () => {
     ).toMatch(/about 12 min,/);
     expect(friendlyRunError("Model error: all 1 attempt(s) failed: 429 rate limit exceeded")).toMatch(/Try again in a moment/);
   });
+  it("keeps the server's own busy sentence, which names the provider and the wait", () => {
+    const en = "Busy: Groq limit reached. Usable again in about 11 s, or pick another model.";
+    const tr = "Meşgul: Groq sınırına ulaşıldı. Yaklaşık 11 sn sonra yeniden kullanılabilir ya da başka bir model seçin.";
+    for (const text of [en, tr]) {
+      expect(friendlyRunError(text, undefined, "rate_limit")).toBe(text);
+      expect(friendlyRunError(text)).toBe(text);
+    }
+  });
+  it("reads the wait a provider names in its own text", () => {
+    expect(friendlyRunError("Model error: rate limited: HTTP 429: Please try again in 10.86s.")).toMatch(/again in about 11 s,/);
+    expect(friendlyRunError("Please try again in 20 seconds", undefined, "rate_limit")).toMatch(/again in about 20 s,/);
+  });
+  it("says busy when the last model was rate limited after a 402 of another", () => {
+    const raw = "rate limited: all 2 attempt(s) failed: a/x: quota exhausted: HTTP 402: x; b/y: rate limited: HTTP 429: x";
+    for (const text of [friendlyRunError(raw, undefined, "rate_limit"), friendlyRunError(`Model error: ${raw}`)]) {
+      expect(text).toMatch(/rate limiting this model/);
+      expect(text).not.toMatch(/not free/);
+    }
+  });
   it("uses the server's rate_limit kind for a bare quota text", () => {
     expect(friendlyRunError("quota exhausted: daily limit", undefined, "rate_limit")).toMatch(/rate limiting this model/);
     expect(friendlyRunError("quota exhausted: daily limit")).toBe("quota exhausted: daily limit");

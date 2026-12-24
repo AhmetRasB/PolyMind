@@ -26,6 +26,7 @@ import {
 } from "@codemirror/view";
 import { classHighlighter } from "@lezer/highlight";
 import { loadCodeLanguage } from "../../components/code-language.ts";
+import { createRejectUndos } from "./reject-undo.ts";
 
 export type CursorInfo = { line: number; col: number; selectedChars: number; selectedLines: number };
 export type SelectionInfo = { startLine: number; endLine: number; text: string };
@@ -350,6 +351,8 @@ export type DiffEditorOptions = {
   onSelection: (sel: SelectionInfo | null) => void;
   /** Number of changed chunks that are still pending (changes after Accept / Reject). */
   onChunks: (pending: number) => void;
+  /** One change was rejected: the text before and after it. `undo` puts it back while this editor is open. */
+  onReject?: (rejected: { before: string; after: string; undo: () => boolean }) => void;
 };
 
 export type DiffEditor = {
@@ -382,6 +385,20 @@ function button(name: string, label: string, onClick: (e: MouseEvent) => void): 
 export function createDiffEditor(o: DiffEditorOptions): DiffEditor {
   let alive = true;
   const tracker = themeTracker();
+  let live: EditorView | undefined;
+  let texts = { before: "", after: "" };
+  const undos = createRejectUndos(
+    (changes) => live?.dispatch({ changes }),
+    (undo) => o.onReject?.({ ...texts, undo }),
+  );
+  const trackRejects = EditorView.updateListener.of((u) => {
+    live = u.view;
+    texts = { before: "", after: "" };
+    if (u.transactions.some((t) => t.docChanged && t.isUserEvent("revert"))) {
+      texts = { before: u.startState.doc.toString(), after: u.state.doc.toString() };
+    }
+    undos.track(u);
+  });
   const saveKeys = keymap.of([
     {
       key: "Mod-s",
@@ -408,6 +425,7 @@ export function createDiffEditor(o: DiffEditorOptions): DiffEditor {
           exts,
           tracker.extension,
           saveKeys,
+          trackRejects,
           unifiedMergeView({
             original: o.original,
             gutter: true,
@@ -471,6 +489,7 @@ export function createDiffEditor(o: DiffEditorOptions): DiffEditor {
       pending: () => pendingChunks(view.state),
       destroy() {
         alive = false;
+        undos.close();
         stopTheme();
         view.destroy();
       },
@@ -495,6 +514,7 @@ export function createDiffEditor(o: DiffEditorOptions): DiffEditor {
         lang.of([]),
         ro.of(readOnlyExt(readOnly)),
         wrapC.of(o.settings.wrap ? EditorView.lineWrapping : []),
+        listen ? trackRejects : [],
         listen
           ? EditorView.updateListener.of((u) => {
               if (u.docChanged) {
@@ -550,6 +570,7 @@ export function createDiffEditor(o: DiffEditorOptions): DiffEditor {
     pending: () => mergeView.chunks?.length ?? 0,
     destroy() {
       alive = false;
+      undos.close();
       stopTheme();
       mergeView.destroy();
     },

@@ -653,7 +653,10 @@ export function teardownFlushConfigDraft(
   };
   void client
     .request<ConfigWriteAck>("config.set", { raw: draft.raw, baseHash: ack.hash })
-    .then((receipt) => adoptConfigWriteAck(state, draft, receipt))
+    .then((receipt) => {
+      showServerNotices(receipt); // POLYMIND
+      adoptConfigWriteAck(state, draft, receipt);
+    })
     .catch(() => undefined);
 }
 

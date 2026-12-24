@@ -209,7 +209,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
         fitInput();
       }
       if (!app.drafts.get(computerId)?.trim()) app.drafts.set(computerId, text);
-      if (e instanceof GatewayRequestError && e.methodDenied) sendNote = tr("chat.err.denied");
+      if (e instanceof GatewayRequestError && e.methodDenied) sendNote = tr(e.computerOnly ? "chat.err.computerOnly" : "chat.err.denied");
       else if (e instanceof GatewayRequestError && e.rateLimited) sendNote = tr("chat.err.rate", { s: e.retryAfterSecs });
       drawState();
       drawMsgs();

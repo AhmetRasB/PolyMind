@@ -97,6 +97,7 @@ const SERVER_CODES: Readonly<Record<string, CouncilStringKey>> = {
   COUNCIL_RUN_ID_USED: "errAlreadyStarted",
   COUNCIL_PROJECT_IS_ROOT: "errRootFolder",
   COUNCIL_FOLDER_IS_ROOT: "errRootFolder",
+  COUNCIL_PROJECT_TOO_BROAD: "errBroadFolder",
 };
 
 /** The council string key of a failed request's `details.code`, or null when the code is not one the page words. */

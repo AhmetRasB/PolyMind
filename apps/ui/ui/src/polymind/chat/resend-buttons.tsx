@@ -13,7 +13,6 @@ export function ResendButtons(props: { sessionKey?: string; text?: string; disab
     const failure = await retryInPlace(client ? (method, params) => client.request(method, params) : undefined, {
       sessionKey: props.sessionKey ?? "",
       messageId: messageIdOf(button),
-      text: props.text ?? "",
     });
     if (failure) {
       showToast({ message: failure, severity: "error" });

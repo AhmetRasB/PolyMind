@@ -375,7 +375,8 @@ class MiniElement extends MiniNode {
   disabled?: boolean;
   open?: boolean;
   private typedValue: string | undefined;
-  constructor(readonly localName: string, readonly namespaceURI: string = HTML_NS) {
+  // a custom element made with `new` gives no name here; a browser knows it then
+  constructor(readonly localName: string = "x-custom", readonly namespaceURI: string = HTML_NS) {
     super(1, namespaceURI === HTML_NS ? localName.toUpperCase() : localName);
     const props = new Map<string, string>();
     this.style = {

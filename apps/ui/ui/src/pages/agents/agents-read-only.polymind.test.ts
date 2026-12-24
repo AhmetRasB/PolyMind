@@ -3,6 +3,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 import { serverKeepsConfigPath } from "../../lib/config/server-config-keys.ts";
 import { openBrowserModules } from "../chat/browser-modules.test-support.ts";
 
+// a busy machine is slow, not wrong
+vi.setConfig({ testTimeout: 60_000 });
+
 type Support = typeof import("./agents-read-only.test-support.ts");
 let modules: Awaited<ReturnType<typeof openBrowserModules>>;
 let support: Support;

@@ -154,6 +154,7 @@ export type SessionsPatchResult = SessionsPatchResultBase<{
   lastInteractionAt?: number;
   agentStatus?: GatewayWireSessionsPatchResult["entry"]["agentStatus"];
   permissionMode?: GatewaySessionRow["permissionMode"];
+  permissionModeInherited?: GatewaySessionRow["permissionModeInherited"];
   nativeRuntimeConsent?: string;
   modelOverrideSource?: GatewayWireSessionsPatchResult["entry"]["modelOverrideSource"];
   boardFace?: GatewaySessionRow["boardFace"];

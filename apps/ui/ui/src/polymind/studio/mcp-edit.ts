@@ -1,7 +1,8 @@
 // POLYMIND: Studio > Tools, the Edit form of an installed MCP server without its markup (S2-157): what the form starts
 // from, what it sends to `polymind.mcp.updatePreview` / `polymind.mcp.update`, and what must be fixed first.
-// Stored secrets never reach this window: the server sends a mask in their place. The form shows such a value as an
-// empty field; a field left empty sends the mask back, which the server reads as "keep the stored value".
+// The server list and this form never hold a stored secret: the server sends a mask in its place. The form shows such a
+// value as an empty field; a field left empty sends the mask back, which the server reads as "keep the stored value".
+// The review (`updatePreview`) does hold the real values, so the user sees exactly what will be saved.
 import { serverDetailCode } from "../common/server-errors.ts";
 
 /** The server's stand-in for a stored secret (pm-mcp config.rs `MASK`). */

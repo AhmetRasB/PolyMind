@@ -10,6 +10,7 @@ import {
   modeLabel,
   permissionIcon,
   type ChatPermissionPickerContentProps,
+  type ChatPermissionPickerProps,
 } from "./chat-permission-picker.tsx";
 
 registerEnglishCatalog(registerPermissionPickerEnglish);
@@ -33,11 +34,28 @@ function agentDefaultLabel(defaultMode?: SessionPermissionMode): string {
     : t("chat.permissionControls.agentDefault");
 }
 
+/**
+ * POLYMIND: what the menu ticks. `modeInherited` comes from the session row (`permissionModeInherited`): the chat has
+ * no rules of its own and `mode` is only what applies right now, so "Agent default" is ticked and `mode` is its mode.
+ * A guest sees the mode they were invited with. Without the field (an older server) nothing changes.
+ */
+export function permissionPickerState(
+  picker: Pick<ChatPermissionPickerProps, "mode" | "defaultMode" | "participant"> & {
+    modeInherited?: boolean;
+  },
+): { selected: PermissionSelection; defaultMode: SessionPermissionMode | undefined } {
+  const inherited = picker.modeInherited === true && !picker.participant;
+  return {
+    selected: inherited ? null : (picker.mode ?? null),
+    defaultMode: inherited ? (picker.mode ?? picker.defaultMode) : picker.defaultMode,
+  };
+}
+
 export function ChatPermissionPickerContent(props: ChatPermissionPickerContentProps) {
   const pending = createMemo(() => props.picker.pending);
   const disabled = createMemo(() => props.picker.disabled || pending());
-  const selectedMode = createMemo(() => props.picker.mode ?? null);
-  const defaultMode = createMemo(() => props.picker.defaultMode);
+  const selectedMode = createMemo(() => permissionPickerState(props.picker).selected);
+  const defaultMode = createMemo(() => permissionPickerState(props.picker).defaultMode);
   const participant = createMemo(() => props.picker.participant);
   const canSelectFull = createMemo(() => props.picker.canSelectFull);
   const items = createMemo<MenuItem[]>(
@@ -137,7 +155,8 @@ export function ChatPermissionPickerContent(props: ChatPermissionPickerContentPr
     if (
       !disabled() &&
       (mode !== "full" || props.picker.canSelectFull) &&
-      mode !== (props.picker.mode ?? null)
+      // an inherited mode is not the chat's own: choosing the mode that is shown stores it
+      mode !== permissionPickerState(props.picker).selected
     ) {
       const result = props.picker.onSelect(mode);
       if (result instanceof Promise) {

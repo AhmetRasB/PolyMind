@@ -22,6 +22,11 @@ export class GatewayRequestError extends Error {
   get methodDenied(): boolean {
     return this.code === "REMOTE_METHOD_DENIED" || this.details.code === "REMOTE_METHOD_DENIED";
   }
+  /** With methodDenied: a higher permission does not help either, this is only possible on the computer itself. */
+  get computerOnly(): boolean {
+    const reason = this.details.reason;
+    return this.methodDenied && typeof reason === "string" && reason !== "scope";
+  }
   /** The session sent more than 30 requests per second sustained (REMOTE_RATE_LIMITED); the session stays open. */
   get rateLimited(): boolean {
     return this.code === "REMOTE_RATE_LIMITED" || this.details.code === "REMOTE_RATE_LIMITED";

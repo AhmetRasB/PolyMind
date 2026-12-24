@@ -206,3 +206,45 @@ describe("IDE side tab after a reload (S2-58)", () => {
     }
   });
 });
+
+describe("Undo after one rejected change (S2-57)", () => {
+  const offer = (disk: Disk, editorUndo: () => boolean) => {
+    const server = fakeServer(disk, {});
+    const { store, dispose } = makeStore(server);
+    toasts.length = 0;
+    store.offerRejectUndo("a.ts", { before: "agent\n", after: "old\n", undo: editorUndo });
+    const undo = toasts.find((x) => x.onAction)!.onAction!;
+    toasts.length = 0;
+    return { server, dispose, undo, writes: () => server.calls.filter((c) => c.method === "polymind.ide.file.write") };
+  };
+
+  it("leaves the work to the open editor", async () => {
+    const editorUndo = vi.fn(() => true);
+    const t = offer(new Map([["a.ts", "old\n"]]), editorUndo);
+    t.undo();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(editorUndo).toHaveBeenCalledOnce();
+    expect(t.writes()).toHaveLength(0);
+    t.dispose();
+  });
+
+  it("puts the file back when the review is closed", async () => {
+    const disk: Disk = new Map([["a.ts", "old\n"]]);
+    const t = offer(disk, () => false);
+    t.undo();
+    await until(() => disk.get("a.ts") === "agent\n");
+    expect(t.writes()[0]!.params.expectedHash).toBe(hashOf("old\n"));
+    t.dispose();
+  });
+
+  it("never overwrites a later change, and says so", async () => {
+    const disk: Disk = new Map([["a.ts", "typed later\n"]]);
+    const t = offer(disk, () => false);
+    t.undo();
+    await until(() => toasts.length > 0);
+    expect(toasts[0]!.message).toContain("a.ts changed after that");
+    expect(disk.get("a.ts")).toBe("typed later\n");
+    expect(t.writes()).toHaveLength(0);
+    t.dispose();
+  });
+});

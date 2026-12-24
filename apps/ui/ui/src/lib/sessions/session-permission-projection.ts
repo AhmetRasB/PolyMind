@@ -4,7 +4,9 @@ import { resolveUiConversationIdentity } from "./session-key.ts";
 import type { createSessionRosterObservations } from "./session-roster-observations.ts";
 import type { SessionGateway } from "./session-types.ts";
 
-type PermissionFields = Pick<GatewaySessionRow, "sessionId" | "permissionMode" | "updatedAt">;
+// POLYMIND: `permissionModeInherited` belongs to the mode: it says whether the mode is the chat's own
+type PermissionValue = Pick<GatewaySessionRow, "permissionMode" | "permissionModeInherited">;
+type PermissionFields = PermissionValue & Pick<GatewaySessionRow, "sessionId" | "updatedAt">;
 export type SessionPermissionClaim = {
   isCurrent: () => boolean;
   confirm: (row: PermissionFields) => "confirmed" | "superseded" | "refresh";
@@ -18,13 +20,34 @@ type PermissionProjectionRoster = {
   >;
 };
 
-function withPermissionMode(
-  row: GatewaySessionRow,
-  permissionMode: PermissionFields["permissionMode"],
-) {
-  const next = { ...row, permissionMode };
-  if (permissionMode === undefined) {
+/** POLYMIND: the mode in the row is not the chat's own, only what applies right now. Older servers do not say. */
+export function showsInheritedMode(
+  row: { permissionModeInherited?: boolean } | null | undefined,
+): boolean {
+  return row?.permissionModeInherited === true;
+}
+
+function permissionValue(row: PermissionValue): PermissionValue {
+  return {
+    permissionMode: row.permissionMode,
+    permissionModeInherited: row.permissionModeInherited,
+  };
+}
+
+function samePermission(a: PermissionValue, b: PermissionValue): boolean {
+  return (
+    a.permissionMode === b.permissionMode &&
+    (a.permissionModeInherited === true) === (b.permissionModeInherited === true)
+  );
+}
+
+function withPermission(row: GatewaySessionRow, value: PermissionValue) {
+  const next = { ...row, ...permissionValue(value) };
+  if (next.permissionMode === undefined) {
     delete next.permissionMode;
+  }
+  if (next.permissionModeInherited === undefined) {
+    delete next.permissionModeInherited;
   }
   return next;
 }
@@ -37,7 +60,7 @@ export function createSessionPermissionProjection(
     string,
     {
       sessionId?: string;
-      fact?: Pick<GatewaySessionRow, "permissionMode" | "updatedAt"> & { revision: number };
+      fact?: PermissionValue & Pick<GatewaySessionRow, "updatedAt"> & { revision: number };
     }
   >();
   const permissionIdentity = (key: string, agentId?: string | null) => {
@@ -68,7 +91,7 @@ export function createSessionPermissionProjection(
     const projection = createProjection(identity, sessionId);
     if (!projection.fact && published && published.sessionId === sessionId) {
       projection.fact = {
-        permissionMode: published.permissionMode,
+        ...permissionValue(published),
         updatedAt: published.updatedAt,
         revision: roster.observations.rowRevision(published),
       };
@@ -80,7 +103,7 @@ export function createSessionPermissionProjection(
     const isCurrent = () => ownsClaim() && (!confirmed || projection.fact === confirmedFact);
     return {
       isCurrent,
-      confirm(row: Pick<GatewaySessionRow, "sessionId" | "permissionMode" | "updatedAt">) {
+      confirm(row: PermissionFields) {
         const fact = projection.sessionId === row.sessionId ? projection.fact : undefined;
         if (
           !ownsClaim() ||
@@ -95,7 +118,7 @@ export function createSessionPermissionProjection(
           fact &&
           fact !== initialFact &&
           fact.updatedAt === row.updatedAt &&
-          fact.permissionMode !== row.permissionMode
+          !samePermission(fact, row)
         ) {
           return "refresh";
         }
@@ -104,7 +127,7 @@ export function createSessionPermissionProjection(
         }
         projection.sessionId = row.sessionId;
         projection.fact = {
-          permissionMode: row.permissionMode,
+          ...permissionValue(row),
           updatedAt: row.updatedAt,
           revision: getRoster().requestRevision,
         };
@@ -147,15 +170,11 @@ export function createSessionPermissionProjection(
       fact?.updatedAt != null && row.updatedAt != null && row.updatedAt > fact.updatedAt;
     if (!fact || newer || (!older && revision > fact.revision)) {
       if (observe) {
-        if (
-          fact &&
-          fact.permissionMode === row.permissionMode &&
-          fact.updatedAt === row.updatedAt
-        ) {
+        if (fact && samePermission(fact, row) && fact.updatedAt === row.updatedAt) {
           fact.revision = revision;
         } else {
           projection.fact = {
-            permissionMode: row.permissionMode,
+            ...permissionValue(row),
             updatedAt: row.updatedAt,
             revision: Math.max(revision, fact?.revision ?? 0),
           };
@@ -163,10 +182,10 @@ export function createSessionPermissionProjection(
       }
       return row;
     }
-    if (row.permissionMode === fact.permissionMode) {
+    if (samePermission(row, fact)) {
       return row;
     }
-    const next = withPermissionMode(row, fact.permissionMode);
+    const next = withPermission(row, fact);
     return getRoster().observations.inheritRow(next, row);
   };
   const projectPermissionList = (
@@ -202,11 +221,11 @@ export function createSessionPermissionProjection(
       row.updatedAt != null &&
       row.updatedAt < projection.fact.updatedAt
     ) {
-      return withPermissionMode(row, projection.fact.permissionMode);
+      return withPermission(row, projection.fact);
     }
     if (row.sessionId) {
       projection.fact = {
-        permissionMode: row.permissionMode,
+        ...permissionValue(row),
         updatedAt: row.updatedAt,
         revision: getRoster().requestRevision,
       };

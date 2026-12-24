@@ -315,6 +315,10 @@ const CODE_TEXT: Record<string, Text> = {
     "This folder does not exist right now. Check the path, or a drive or link that is not there.",
     "Bu klasör şu anda yok. Yolu ya da yerinde olmayan bir sürücüyü veya bağlantıyı denetleyin.",
   ],
+  folder_no_answer: [
+    "The drive with the folder of this chat is not answering, so nothing was started. Check the drive, then try again.",
+    "Bu sohbetin klasörünün bulunduğu sürücü yanıt vermiyor, bu yüzden hiçbir şey başlatılmadı. Sürücüyü denetleyip yeniden deneyin.",
+  ],
   project_not_found: [
     "This project no longer exists. It may have been removed in another window.",
     "Bu proje artık yok. Başka bir pencerede kaldırılmış olabilir.",
@@ -330,6 +334,11 @@ const CODE_TEXT: Record<string, Text> = {
   bad_allowlist: [
     "The list of MCP tools that run without asking is not valid: it is too long, or a tool name is empty, too long or has invisible characters.",
     "Sormadan çalışan MCP araçlarının listesi geçerli değil: liste çok uzun ya da bir araç adı boş, çok uzun veya görünmeyen karakter içeriyor.",
+  ],
+  // the page asks first (config-yolo-acknowledgement.ts); this is read when the user said no, or the page cannot ask
+  YOLO_NOT_ACKNOWLEDGED: [
+    "Nothing was changed. YOLO also approves dangerous actions, so it is turned on only after you confirm it.",
+    "Hiçbir şey değiştirilmedi. YOLO tehlikeli işlemleri de onaylar; bu yüzden yalnızca siz onaylayınca açılır.",
   ],
   locale_required: ["The language is missing from the request.", "İstekte dil belirtilmemiş."],
   collection_exists: ["A collection with that name already exists.", "Bu adda bir koleksiyon zaten var."],
@@ -358,6 +367,8 @@ const SERVER_SAYS_MORE: Record<string, readonly [en: RegExp, tr: RegExp]> = {
   bad_number: [/ must be /u, / olmalı$/u],
   server_name_duplicate: [/ already a tool server named /u, / adında bir araç sunucusu zaten var$/u],
   server_name_too_long: AT_MOST,
+  // not the usual case: the change is saved, and the servers it names are switched off
+  approvals_not_removed: [/^The change was saved, but /u, /^Değişiklik kaydedildi/u],
   server_not_saved: [/could not be saved: /u, /kaydedilemedi: /u],
 };
 

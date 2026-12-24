@@ -9,6 +9,7 @@ import { REDACTED_SENTINEL } from "../config-form-utils.ts";
 import { listen } from "../reactive/listener.ts";
 import { showToast } from "../toast.ts";
 import type { ConfigPatchAck } from "./config-draft-model.ts";
+import { showServerNotices } from "./config-gateway-operations.ts"; // POLYMIND
 import { buildSecretFieldPatch, secretRowMatchesSavedList } from "./config-secret-field-patch.ts";
 import { resolveEditableSnapshotConfig } from "./config-state-model.ts";
 import { storedSecretSource, type StoredSecretSource } from "./stored-secret-source.ts";
@@ -173,7 +174,7 @@ function createConfigSecretFields(context: SecretFieldsContext): ConfigSecretFie
   };
   const write = (path: ConfigPath, value: unknown, saveScope: number) =>
     runtime.runExternalMutation<ConfigPatchAck>(
-      (client) => {
+      async (client) => {
         const snapshot = runtime.state.configSnapshot;
         const base = resolveEditableSnapshotConfig(snapshot);
         if (!base || !snapshot?.hash) {
@@ -185,13 +186,16 @@ function createConfigSecretFields(context: SecretFieldsContext): ConfigSecretFie
           path,
           value,
         });
-        return client.request<ConfigPatchAck>("config.patch", {
+        const ack = await client.request<ConfigPatchAck>("config.patch", {
           baseHash: snapshot.hash,
           raw: JSON.stringify(patch),
           sessionKey: runtime.state.applySessionKey,
           note: `settings: update ${path.map(String).join(".")}`,
           ...(replacePaths.length > 0 ? { replacePaths } : {}),
         });
+        // POLYMIND: a changed variable or header of a tool server saves that server switched off, and the user is told
+        showServerNotices(ack);
+        return ack;
       },
       {
         canDispatch: () =>

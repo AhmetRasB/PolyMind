@@ -27,7 +27,6 @@ export function StoppedNote(props: {
     const failure = await retryInPlace(client ? (method, params) => client.request(method, params) : undefined, {
       sessionKey: props.sessionKey ?? "",
       messageId: question.messageId,
-      text: question.text,
     });
     if (failure) {
       showToast({ message: failure, severity: "error" });

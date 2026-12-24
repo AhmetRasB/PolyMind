@@ -22,6 +22,7 @@ import {
   areUiSessionKeysEquivalent,
   isSubagentSessionKey,
 } from "../../lib/sessions/session-key.ts";
+import { showsInheritedMode } from "../../lib/sessions/session-permission-projection.ts";
 import { showToast } from "../../lib/toast.ts";
 import { captureChatConnectionOwner } from "./chat-connection-owner.ts";
 import { projectChatFields } from "./chat-field-projection.ts";
@@ -461,6 +462,9 @@ export function renderChatPaneComposerControls(params: {
               selectedSession.sharingRole !== "admin"
             ? selectedSession.invitedPermission
             : selectedSession?.permissionMode,
+      // POLYMIND: `mode` above is then not the chat's own (a choice being saved, or a snapshot, is)
+      modeInherited:
+        !currentChange && !permissionSnapshot && showsInheritedMode(selectedSession),
       pending: permissionPending,
       appliesNextTurn:
         selectedSession?.hasActiveRun === true &&

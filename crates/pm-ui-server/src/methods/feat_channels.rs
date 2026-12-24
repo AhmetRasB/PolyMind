@@ -516,29 +516,84 @@ fn secret_query_name(name: &str) -> bool {
     // a Greek or Cyrillic letter among Latin ones is there to look like another name
     let mixed = n.chars().any(|c| c.is_ascii_alphabetic()) && n.chars().any(|c| matches!(c, '\u{370}'..='\u{52F}'));
     [
-        "key", "token", "secret", "pass", "pwd", "auth", "signature", "credential", "jwt", "bearer", "access", "session", "cookie", "ticket", "parola", "sifre", "anahtar", "kimlik",
+        "key", "token", "secret", "pass", "pwd", "auth", "signature", "credential", "jwt", "bearer", "access", "session", "cookie", "ticket", "parola", "sifre", "anahtar", "kimlik", "gizli",
+        "imza", "jeton",
     ]
     .iter()
     .any(|w| n.contains(w))
         || mixed
         || matches!(n.as_str(), "sig" | "code" | "pat" | "sas" | "hmac" | "sid" | "otp" | "pin" | "hash" | "tok" | "pw")
+        // too short to say what they are: many services use them for a token or a key
+        || matches!(n.as_str(), "t" | "k" | "w" | "s")
 }
 
-/// Whether a text holds a named secret of its own: `token:abc`, `{"token":"abc"}`, `["token","abc"]`, `Bearer abc`, also
-/// escaped.
+/// `name` of a setting that says who somebody is: `name:password` in its value is a login.
+fn login_name(name: &str) -> bool {
+    let n = super::sessions::fold_with(&readable(name), true).0;
+    ["user", "usr", "login", "kullanici"].iter().any(|w| n.contains(w))
+}
+
+/// Whether `s` is `name:password`.
+fn is_login(s: &str) -> bool {
+    s.split_once(':').is_some_and(|(name, password)| !name.trim().is_empty() && !password.trim().is_empty())
+}
+
+/// Whether a text holds a login of an address, also without a scheme: `//user:password@host`, `user:password@host`,
+/// `//token@host`.
+fn holds_login(text: &str) -> bool {
+    text.match_indices('@').any(|(at, _)| {
+        let before = &text[..at];
+        match before.rfind("//") {
+            Some(i) => at > i + 2,
+            None => is_login(before),
+        }
+    })
+}
+
+/// A path segment after which the secret comes: `(hook word, word for a key)`.
+fn opens_secret(segment: &str) -> (bool, bool) {
+    let word = super::sessions::fold_with(&readable(segment), true).0;
+    let hook = word.contains("hook") || word.contains("trigger") || matches!(word.as_str(), "services" | "catch" | "incoming" | "inbound" | "invoke");
+    let key = matches!(
+        word.as_str(),
+        "key" | "keys" | "apikey" | "api-key" | "api_key" | "token" | "tokens" | "secret" | "secrets" | "sifre" | "parola" | "anahtar" | "gizli" | "imza" | "jeton"
+    );
+    (hook, key)
+}
+
+/// Whether a name for a secret stands before its value in a list (`token,abc`, `token|abc`, `token;abc`). One letter is
+/// not enough here: `s,m,l` are sizes.
+fn holds_listed_secret(text: &str) -> bool {
+    let items: Vec<&str> = text.split([',', '|', ';']).map(str::trim).collect();
+    items.windows(2).any(|w| w[0].chars().count() > 1 && !w[0].contains([':', '=']) && !w[1].is_empty() && secret_query_name(w[0]))
+}
+
+/// Whether a text holds a named secret of its own: `token:abc`, `{"token":"abc"}`, `["token","abc"]`, `Bearer abc`,
+/// `<token>abc</token>`, `token,abc`, `/token/abc`, `user=name:abc`, also escaped.
 fn holds_named_secret(s: &str) -> bool {
     let text = readable(s);
     let edge = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '+' | '[' | ']');
-    let ends_name = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '+' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | '/' | ':' | '=');
+    let ends_name = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '\\' | '+' | '{' | '}' | '[' | ']' | '(' | ')' | ',' | ';' | '&' | '?' | '/' | ':' | '=' | '<' | '>');
     let named = text.char_indices().filter(|(_, c)| matches!(c, ':' | '=')).any(|(i, _)| {
         let name = text[..i].trim_end_matches(edge).rsplit(ends_name).next().unwrap_or("");
         let value = text[i + 1..].trim_matches(edge);
-        !value.is_empty() && secret_query_name(name)
+        let first = value.split(['"', '\'', ',', ';', '&', '{', '}', '[', ']']).next().unwrap_or("");
+        !value.is_empty() && (secret_query_name(name) || (login_name(name) && is_login(first)))
     });
     // a list has no signs between a name and its value
     let listed = || text.trim_start().starts_with('[') && text.split(ends_name).any(secret_query_name);
     let scheme = || text.to_ascii_lowercase().split_once("bearer").is_some_and(|(_, v)| v.starts_with(|c: char| c.is_whitespace() || c == '+') && !v.trim_matches(edge).is_empty());
-    named || listed() || scheme()
+    let tagged = || {
+        text.split('<').skip(1).any(|tag| {
+            let name = tag.split(|c: char| c.is_whitespace() || matches!(c, '>' | '/')).next().unwrap_or("");
+            tag.split_once('>').is_some_and(|(_, v)| !v.trim().is_empty()) && secret_query_name(name)
+        })
+    };
+    let in_path = || {
+        let parts: Vec<&str> = text.split(['/', '\\']).collect();
+        (1..parts.len()).any(|i| parts[i..].iter().any(|p| !p.is_empty()) && opens_secret(parts[i - 1]) != (false, false))
+    };
+    named || listed() || scheme() || tagged() || in_path() || holds_listed_secret(&text)
 }
 
 /// Whether a value under a harmless name reads like a key: a long run of letters and digits, not words or a date.
@@ -554,7 +609,7 @@ fn looks_random(v: &str) -> bool {
 
 /// Whether a part of an address without a name has to be hidden.
 fn hides_secret(part: &str) -> bool {
-    looks_random(part) || looks_random(&readable(part)) || holds_named_secret(part)
+    looks_random(part) || looks_random(&readable(part)) || holds_named_secret(part) || holds_login(&readable(part))
 }
 
 /// One `name=value` setting of an address (or a part without `=`) as it is shown. A value that holds more settings
@@ -572,7 +627,8 @@ fn mask_param(piece: &str) -> String {
     // `;` and `?` start another setting, but inside a JSON value they are part of a text
     let structured = readable(value).trim_start().starts_with(['{', '[']);
     let next = value.find([';', '?']).filter(|_| !structured);
-    if secret_query_name(name) || packed || looks_random(value) || hides_secret(&value[..next.unwrap_or(value.len())]) {
+    let login = holds_login(&readable(value)) || (login_name(name) && is_login(&readable(value)));
+    if secret_query_name(name) || packed || login || holds_listed_secret(&readable(value)) || looks_random(value) || hides_secret(&value[..next.unwrap_or(value.len())]) {
         return format!("{name}={ADDRESS_MASK}");
     }
     match next {
@@ -590,6 +646,7 @@ fn plain_segment(seg: &str) -> bool {
 
 /// The path of an address as it is shown. Most webhook services put the secret there (`/services/T../B../<secret>`,
 /// `/api/webhooks/<id>/<token>`): all that follows a hook word or the word for a key is hidden, and elsewhere every segment that is not words.
+/// A plain word behind any other word (`/rooms/abc`) is shown: hiding it would hide the whole of every address.
 fn mask_path(path: &str) -> String {
     let mut out = String::new();
     let (mut after_hook, mut after_key) = (false, false);
@@ -606,16 +663,65 @@ fn mask_path(path: &str) -> String {
                 out.push(';');
                 out.push_str(&mask_param(p));
             }
-            let word = super::sessions::fold_with(&readable(head), true).0;
-            after_hook |= word.contains("hook") || matches!(word.as_str(), "services" | "catch");
-            after_key |= matches!(word.as_str(), "key" | "keys" | "apikey" | "api-key" | "api_key" | "token" | "tokens" | "secret" | "secrets" | "sifre" | "parola" | "anahtar");
+            let (hook, key) = opens_secret(head);
+            after_hook |= hook;
+            after_key |= key;
         }
         out.push_str(&part[seg.len()..]);
     }
     out
 }
 
-/// An address as it is shown: a login (`user:password@`), the parts of the path that can be a key and the values of
+/// The settings after `?` or `#` as they are shown. A page address of its own (`#/token/<secret>?a=1`) is read as a path.
+fn mask_settings(settings: &str) -> String {
+    let params = |s: &str| s.split('&').map(mask_param).collect::<Vec<_>>().join("&");
+    let first = settings.split(['=', '&', '?']).next().unwrap_or("");
+    if !first.contains(['/', '\\']) {
+        return params(settings);
+    }
+    match settings.split_once('?') {
+        Some((path, query)) => format!("{}?{}", mask_path(path), params(query)),
+        None => mask_path(settings),
+    }
+}
+
+/// Services that give every user a host name of their own, and that name is all a caller needs to know.
+const KEY_HOSTS: &[&str] = &[".m.pipedream.net", ".x.pipedream.net", ".webhook.site", ".requestcatcher.com"];
+
+/// The host of an address as it is shown: a part in front of the domain that is or looks like a key is hidden. The last
+/// two parts are always shown: they are the public name of the receiver, and the user has to see where the results go.
+/// A short key of letters only under a service that is not in `KEY_HOSTS` is shown: it looks like any other host name.
+fn mask_host(host: &str) -> String {
+    if host.starts_with('[') {
+        return host.to_string();
+    }
+    let read = readable(host).to_ascii_lowercase();
+    let name = read.split(':').next().unwrap_or("").trim_end_matches('.');
+    // how many parts at the end belong to the service
+    let service = KEY_HOSTS.iter().find(|k| name.ends_with(*k)).map(|k| k.matches('.').count());
+    let labels: Vec<&str> = host.split('.').collect();
+    let port_or_dot = usize::from(labels.last().is_some_and(|l| l.is_empty() || l.starts_with(':')));
+    let count = labels.len() - port_or_dot;
+    let shown = |(i, label): (usize, &&str)| {
+        let from_end = count.saturating_sub(i);
+        let hide = !label.is_empty() && from_end > service.unwrap_or(2) && (service.is_some() || key_label(&readable(label)));
+        if hide { ADDRESS_MASK.to_string() } else { label.to_string() }
+    };
+    labels.iter().enumerate().map(shown).collect::<Vec<_>>().join(".")
+}
+
+/// Whether a part of a host name reads like a key: a run of 10 or more letters and digits with at least two digits
+/// between or before letters (`production2024` is a word and a year). `xn--` is a name in another script.
+fn key_label(label: &str) -> bool {
+    !label.to_ascii_lowercase().starts_with("xn--")
+        && (looks_random(label)
+            || label.split(|c: char| !c.is_alphanumeric()).any(|run| {
+                let word = run.trim_end_matches(|c: char| c.is_ascii_digit());
+                run.chars().count() >= 10 && word.chars().filter(char::is_ascii_digit).count() >= 2
+            }))
+}
+
+/// An address as it is shown: a login (`user:password@`), a key in the host name, the parts of the path that can be a key and the values of
 /// secret settings (in the query, after `;` or `#`) are masked. When in doubt a part is hidden: the form keeps the
 /// stored address as long as nobody edits it.
 pub(super) fn mask_address(url: &str) -> String {
@@ -623,8 +729,8 @@ pub(super) fn mask_address(url: &str) -> String {
     let (host, tail) = rest.split_at(rest.find(['/', '\\', '?', '#']).unwrap_or(rest.len()));
     let mut out = scheme.to_string();
     match host.rfind('@') {
-        Some(at) => out.push_str(&format!("{ADDRESS_MASK}{}", &host[at..])),
-        None => out.push_str(host),
+        Some(at) => out.push_str(&format!("{ADDRESS_MASK}@{}", mask_host(&host[at + 1..]))),
+        None => out.push_str(&mask_host(host)),
     }
     let (before, fragment) = tail.split_once('#').map_or((tail, None), |(b, f)| (b, Some(f)));
     let (path, query) = before.split_once('?').map_or((before, None), |(p, q)| (p, Some(q)));
@@ -632,7 +738,7 @@ pub(super) fn mask_address(url: &str) -> String {
     for (sign, settings) in [('?', query), ('#', fragment)] {
         let Some(settings) = settings else { continue };
         out.push(sign);
-        out.push_str(&settings.split('&').map(mask_param).collect::<Vec<_>>().join("&"));
+        out.push_str(&mask_settings(settings));
     }
     out
 }
@@ -644,7 +750,7 @@ pub(super) fn unmask_address<'a>(typed: &'a str, stored: Option<&'a str>) -> &'a
 
 /// Whether an outgoing address points into this computer or a private network: loopback, private, link-local (cloud
 /// metadata services live at 169.254.169.254), carrier-grade NAT, unique-local IPv6, unspecified, multicast, reserved,
-/// and names that only a local network or a test knows (`localhost`, `*.local`, `*.internal`, `*.home`, `*.test`). Read with the same parser the sender uses, so
+/// and names that only a local network or a test knows (`localhost`, `*.local`, `*.internal`, `*.home`, `*.test`, `fritz.box`). Read with the same parser the sender uses, so
 /// `http://2852039166/` and `http://0xa9fea9fe/` count as 169.254.169.254. An IPv6 address that carries an IPv4 one
 /// (mapped, compatible, translated, NAT64, 6to4) counts as that one. An address that does not parse counts as private
 /// (refused). A public name that leads to a private address (`127.0.0.1.nip.io`) is found when the result is sent:
@@ -659,16 +765,20 @@ pub(super) fn private_network_url(s: &str) -> bool {
         Ok(IpAddr::V6(ip)) => private_v6(ip),
         Err(_) => {
             host == "localhost"
+                // the name of a home router; other names in `.box` are public
+                || host == "fritz.box"
                 || LOCAL_NAMES.iter().any(|suf| host.ends_with(suf))
                 || !host.contains('.')
         }
     }
 }
 
-/// Endings of names that never lead to a public host: reserved for local use or tests, or never given out because so many
-/// routers and company networks use them (RFC 2606, 6761, 6762 appendix G, 7686, 9476).
+/// Endings of names that may lead into a local network: reserved for local use or tests, or never given out because so many
+/// routers and company networks use them (RFC 2606, 6761, 6762 appendix G, 7686, 9476). `.invalid` and `.example` are not
+/// here: they are reserved so that they never resolve, which makes them the safe names for tests.
 const LOCAL_NAMES: &[&str] = &[
     ".localhost", ".localdomain", ".local", ".internal", ".intranet", ".private", ".lan", ".home", ".home.arpa", ".corp", ".mail", ".test", ".onion", ".alt",
+    ".localnet", ".workgroup", ".svc", ".fritz.box",
 ];
 
 fn private_v4(ip: std::net::Ipv4Addr) -> bool {
@@ -1257,10 +1367,16 @@ mod tests {
             "http://A.TEST./",
             "http://nas.home.arpa/",
             "http://wiki.intranet/",
+            "http://fritz.box/",
+            "http://FRITZ.BOX./hook",
+            "http://nas.fritz.box/",
+            "http://nas.localnet/",
+            "http://pc.workgroup/",
+            "http://api.default.svc/",
         ] {
             assert!(private_network_url(bad), "{bad}");
         }
-        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/", "https://[64:ff9b::5db8:d70e]/", "https://[2002:5db8:d70e::1]/", "https://[2001:4860:4860::8888]/", "https://192.88.98.1/", "https://test.example.com/", "https://home.example.org/"] {
+        for ok in ["https://example.com/hook", "https://hooks.example.org:8443/in", "http://93.184.215.14/", "https://[2606:4700::1111]/", "https://[64:ff9b::5db8:d70e]/", "https://[2002:5db8:d70e::1]/", "https://[2001:4860:4860::8888]/", "https://192.88.98.1/", "https://test.example.com/", "https://home.example.org/", "https://hooks.box/", "https://notfritz.box/", "https://svc.example.com/", "https://example.invalid/hook", "https://hooks.example/"] {
             assert!(!private_network_url(ok), "{ok}");
         }
     }
@@ -1317,7 +1433,7 @@ mod tests {
             (format!("https://hooks.example.com/services/T/B/{random}"), format!("https://hooks.example.com/services/{m}/{m}/{m}")),
             (format!("https://chat.example.com/api/webhooks/123/{random}"), format!("https://chat.example.com/api/webhooks/{m}/{m}")),
             ("https://flow.example.com/hooks/catch/55/abc/".into(), format!("https://flow.example.com/hooks/{m}/{m}/{m}/")),
-            ("https://example.com/trigger/new-order/with/key/abc".into(), format!("https://example.com/trigger/new-order/with/key/{m}")),
+            ("https://example.com/trigger/new-order/with/key/abc".into(), format!("https://example.com/trigger/{m}/{m}/{m}/{m}")),
             (format!("https://example.com/{random}"), format!("https://example.com/{m}")),
             (format!("https://example.com\\{random}"), format!("https://example.com\\{m}")),
             // other names, escaped names, other separators
@@ -1394,6 +1510,91 @@ mod tests {
             "https://example.com/in?город=5&q=forbearer",
         ] {
             assert_eq!(mask_address(plain), plain);
+        }
+    }
+
+    /// S2-234: short names, more path words, Turkish names, page addresses after `#`, logins without a scheme, and secrets
+    /// inside a value.
+    #[test]
+    fn a_short_secret_is_masked_wherever_it_stands() {
+        let m = ADDRESS_MASK;
+        // 11 characters: too short to be found by its look
+        let s = ["abc", "defgh", "ijk"].concat();
+        for (tail, shown) in [
+            (format!("?t={s}&k={s}&w={s}&s={s}&room=5"), format!("?t={m}&k={m}&w={m}&s={m}&room=5")),
+            (format!("/trigger/{s}"), format!("/trigger/{m}")),
+            (format!("/api/triggers/{s}/run"), format!("/api/triggers/{m}/{m}")),
+            (format!("/incoming/{s}"), format!("/incoming/{m}")),
+            (format!("?gizli={s}&imza={s}&İMZA={s}&GİZLİ_KOD={s}"), format!("?gizli={m}&imza={m}&İMZA={m}&GİZLİ_KOD={m}")),
+            (format!("/gizli/{s}"), format!("/gizli/{m}")),
+            // after the `#`
+            (format!("#/token/{s}"), format!("#/token/{m}")),
+            (format!("#!/app/token/{s}?room=5&t={s}"), format!("#!/app/token/{m}?room=5&t={m}")),
+            (format!("#/token/{s}=="), format!("#/token/{m}")),
+            (format!("#/token/{s}&room=5"), format!("#/token/{m}")),
+            (format!("?/token/{s}"), format!("?/token/{m}")),
+            // a login without a scheme
+            (format!("?cb=//u:{s}@h"), format!("?cb={m}")),
+            (format!("?cb=//{s}@h"), format!("?cb={m}")),
+            (format!("?cb=u:{s}@h"), format!("?cb={m}")),
+            (format!("?cb=%2F%2Fu%3A{s}%40h"), format!("?cb={m}")),
+            (format!("?//u:{s}@h"), format!("?//{m}")),
+            (format!("?user=name:{s}&KULLANICI=ad:{s}"), format!("?user={m}&KULLANICI={m}")),
+            (format!("?user=name%3A{s}"), format!("?user={m}")),
+            (format!(r#"?q={{"user":"name:{s}"}}"#), format!("?q={m}")),
+            // inside a value
+            (format!("?q=<token>{s}</token>"), format!("?q={m}")),
+            (format!("?q=%3Ca%3E%3Cimza%20v%3E{s}%3C/imza%3E%3C/a%3E"), format!("?q={m}")),
+            (format!("?p=token,{s}"), format!("?p={m}")),
+            (format!("?p=token|{s}"), format!("?p={m}")),
+            (format!("?p=token;{s}"), format!("?p={m}")),
+            (format!("?p=a%2Ctoken%2C{s}"), format!("?p={m}")),
+            (format!("?p=/token/{s}"), format!("?p={m}")),
+        ] {
+            let url = format!("https://example.com{tail}");
+            let want = format!("https://example.com{shown}");
+            assert_eq!(mask_address(&url), want, "{url}");
+            assert_eq!(mask_address(&want), want, "masking twice changes nothing");
+            assert_eq!(unmask_address(&want, Some(&url)), url);
+        }
+        for plain in [
+            "https://example.com/in?user=ali&size=s,m,l&day=2026/01/02",
+            r#"https://example.com/in?q={"user":"ali","room":5}"#,
+            "https://example.com/in?q=<b>5</b>&range=a|b",
+            "https://example.com/in#/rooms/5?lang=tr",
+            "https://example.com/in?to=ali@example.com",
+            "https://example.com/api/trigger",
+        ] {
+            assert_eq!(mask_address(plain), plain);
+        }
+    }
+
+    #[test]
+    fn a_key_in_the_host_name_is_masked() {
+        let m = ADDRESS_MASK;
+        let key = ["eoa1b2", "c3d4e5"].concat();
+        for (url, shown) in [
+            (format!("https://{key}.m.pipedream.net/in?room=5"), format!("https://{m}.m.pipedream.net/in?room=5")),
+            ("https://word.M.Pipedream.net.:8443".into(), format!("https://{m}.M.Pipedream.net.:8443")),
+            (format!("https://{key}.example.com:8443/"), format!("https://{m}.example.com:8443/")),
+            (format!("https://hooks.{key}.eu.example.com/"), format!("https://hooks.{m}.eu.example.com/")),
+            (format!("https://u:p@{key}.example.com/"), format!("https://{m}@{m}.example.com/")),
+        ] {
+            assert_eq!(mask_address(&url), shown, "{url}");
+            assert_eq!(mask_address(&shown), shown, "masking twice changes nothing");
+            assert_eq!(unmask_address(&shown, Some(&url)), url);
+        }
+        // the domain itself is public and says who gets the results
+        for plain in [
+            format!("https://{key}.com/"),
+            "https://production2024.example.com/".into(),
+            "https://eu-west-1.hooks.example.com/".into(),
+            "https://xn--80ak6aa92e.example.com/".into(),
+            "http://93.184.215.14:8080/".into(),
+            "https://[2606:4700::1111]:8443/".into(),
+            "https://m.pipedream.net/".into(),
+        ] {
+            assert_eq!(mask_address(&plain), plain);
         }
     }
 

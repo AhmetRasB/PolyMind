@@ -229,7 +229,7 @@ impl MediaProvider for Fal {
             let s = read_json(get(&status_url, &h, &cancel).await?, &cancel).await?;
             match s.get("status").and_then(|x| x.as_str()) {
                 Some("COMPLETED") => break,
-                Some("FAILED") | Some("ERROR") => return Err(ProviderError::other(format!("fal job failed: {}", error_message(&s.to_string())))),
+                Some("FAILED") | Some("ERROR") => return Err(ProviderError::other("fal job failed")),
                 _ => {}
             }
         }
@@ -359,7 +359,7 @@ impl MediaProvider for Replicate {
         loop {
             match cur.get("status").and_then(|s| s.as_str()) {
                 Some("succeeded") => break,
-                Some("failed") => return Err(ProviderError::other(format!("Replicate prediction failed: {}", cur.get("error").and_then(|e| e.as_str()).unwrap_or("unknown error")))),
+                Some("failed") => return Err(ProviderError::other("Replicate prediction failed")),
                 Some("canceled") => return Err(ProviderError::Cancelled),
                 _ => {}
             }
@@ -435,7 +435,7 @@ impl MediaProvider for Runway {
                     return save_urls(urls, "mp4", out_dir, &cancel).await;
                 }
                 Some("FAILED") | Some("CANCELLED") => {
-                    return Err(ProviderError::other(format!("Runway task failed: {}", s.get("failure").and_then(|f| f.as_str()).unwrap_or("unknown"))))
+                    return Err(ProviderError::other("Runway task failed"))
                 }
                 _ => {}
             }

@@ -481,6 +481,43 @@ async fn a_provider_error_is_told_without_the_providers_own_answer() {
     h.server.stop().await;
 }
 
+/// S2-212: a new connection of the same window goes on with its dictation by the token it was given.
+#[tokio::test]
+async fn a_window_that_reconnects_goes_on_with_its_dictation() {
+    let h = harness().await;
+    let (mut c, _) = Client::open(&h).await;
+    let (mut other, _) = Client::open(&h).await;
+    pick_fake_models(&mut c).await;
+    let created = c.request("talk.session.create", json!({ "mode": "transcription" })).await;
+    let id = created["sessionId"].as_str().unwrap().to_string();
+    let token = created["resumeToken"].as_str().unwrap().to_string();
+    assert!(token.len() >= 32 && created["resumeWithinMs"].as_u64().unwrap() > 0 && !token.contains(&id));
+    let loud = base64_encode(&(0..4000).map(|i| if i % 2 == 0 { 0x00 } else { 0x80 }).collect::<Vec<u8>>());
+    let add = json!({ "sessionId": id, "audioBase64": loud });
+    c.request("talk.session.appendAudio", add.clone()).await;
+    let _ = c.ws.close(None).await;
+
+    // another window that knows the id cannot take it, also not after it started one of its own
+    other.request("talk.session.create", json!({ "mode": "transcription" })).await;
+    let r = other.request_raw("talk.session.resume", json!({ "sessionId": id, "resumeToken": "guess" })).await;
+    assert_eq!(r["error"]["details"]["code"], "DICTATION_NOT_FOUND", "{r}");
+    assert_eq!(other.request_raw("talk.session.resume", json!({ "sessionId": id })).await["ok"], false);
+
+    let (mut back, _) = Client::open(&h).await;
+    assert_eq!(back.request_raw("talk.session.appendAudio", add.clone()).await["ok"], false, "not before it resumed");
+    let r = back.request("talk.session.resume", json!({ "sessionId": id, "resumeToken": token })).await;
+    assert_eq!(r["receivedBytes"], 4000);
+    back.request("talk.session.appendAudio", add.clone()).await;
+    assert_eq!(other.request_raw("talk.session.appendAudio", add).await["ok"], false);
+    back.request("talk.session.close", json!({ "sessionId": id })).await;
+    let ev = back.event(|e| e["event"] == "talk.event" && e["payload"]["type"] == "transcript").await;
+    // both parts: 8000 samples of two bytes and the header of the WAV file
+    assert_eq!(ev["payload"]["text"], "heard 16044 bytes lang:auto", "{ev}");
+    // delivered: nothing is left to resume
+    assert_eq!(back.request_raw("talk.session.resume", json!({ "sessionId": id, "resumeToken": token })).await["ok"], false);
+    h.server.stop().await;
+}
+
 /// Eight closed windows with eight dictations each used to fill all places for minutes.
 #[tokio::test]
 async fn closed_windows_do_not_keep_their_dictations() {

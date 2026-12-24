@@ -255,7 +255,13 @@ async fn fan_out_and_failure_isolated() {
     let done = wait_done(&hub, 1).await;
     assert_eq!(done.iter().filter(|j| j.status == MediaJobStatus::Succeeded).count(), 1);
     let f = done.iter().find(|j| j.status == MediaJobStatus::Failed).unwrap();
-    assert!(f.error.as_deref().unwrap().contains("nope"));
+    assert_eq!(f.error.as_deref(), Some("bad request: the provider refused the request"), "the kind of failure, not the provider's words");
+    // a job stored by an older version is told the same way
+    let mut old = serde_json::to_value(f).unwrap();
+    old["error"] = "rate limited: org 123 is over its limit".into();
+    hub.store.kv_set(&format!("{JOB_PREFIX}{}", f.id), &old).await.unwrap();
+    let again = hub.list_jobs(10).await;
+    assert_eq!(again.iter().find(|j| j.id == f.id).unwrap().error.as_deref(), Some("rate limited: too many requests right now"));
 }
 
 #[tokio::test]

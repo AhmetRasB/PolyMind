@@ -1522,7 +1522,9 @@ async fn stop_removed_run(ctx: Arc<UiCtx>, gw: Arc<Gateway>, id: String) {
             if let Some(sid) = gw.running_automation_session(&id) {
                 for (run, session, depth) in ctx.deps.engine.headless_runs() {
                     if depth == 0 && session == sid {
-                        ctx.deps.engine.cancel(&run);
+                        // `false` = the run ended by itself meanwhile, which is as good: nobody is told "stopped" here, and
+                        // the loop goes on until the scheduler has let go of the automation (S2-217)
+                        let _ = ctx.deps.engine.cancel(&run);
                     }
                 }
             }
@@ -1722,10 +1724,11 @@ async fn history(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     };
     let limit = p_u64(p, "limit").unwrap_or(100).clamp(1, 200) as usize;
     let msgs = ctx.deps.store.list_messages(&sid).await?;
+    let turkish = crate::translate::prefers_turkish(ctx);
     let mut out: Vec<Value> = Vec::new();
     let mut seq = 1u64;
     for m in &msgs {
-        let conv = convert_message(m, &ConvertOpts { seq_start: seq, ..Default::default() });
+        let conv = convert_message(m, &ConvertOpts { seq_start: seq, turkish, ..Default::default() });
         seq += conv.len() as u64;
         out.extend(conv);
     }

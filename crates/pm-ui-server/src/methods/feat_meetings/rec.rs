@@ -170,6 +170,11 @@ impl Recorder {
         Some(RunningSummary { rec: self.clone(), id: id.to_string(), stop })
     }
 
+    /// The meetings a summary is being written for.
+    pub(super) fn running_summaries(&self) -> HashSet<String> {
+        lock(&self.summaries).keys().cloned().collect()
+    }
+
     /// Cancel the running summary of `id`; false when none runs.
     pub(super) fn cancel_summary(&self, id: &str) -> bool {
         match lock(&self.summaries).get(id) {
@@ -229,8 +234,10 @@ pub(super) fn is_active(ctx: &UiCtx, meeting_id: &str) -> bool {
     lock(&recorder(ctx).active).as_ref().map(|a| a.meeting_id == meeting_id).unwrap_or(false)
 }
 
+/// Every window gets the failure texts of the payload in its own language.
 fn emit(ctx: &UiCtx, payload: Value) {
-    ctx.emit_event(EVENT, payload);
+    let f = crate::hub::OutFrame::new(EVENT, payload);
+    ctx.emit(crate::translate::in_both(f, false, |v| texts_tr(v, &["message", "detail", "error"])));
 }
 
 fn state_event(ctx: &UiCtx, meeting_id: &str, state: &str, extra: Value) {
@@ -322,7 +329,7 @@ async fn worker(ctx: Arc<UiCtx>, rec: Arc<Recorder>, engine: Arc<Engine>, meetin
                 *lock(&counters.last_error) = Some(e.clone());
                 let first = lock(&rec.warned).insert(e.chars().take(80).collect());
                 if first {
-                    emit(&ctx, json!({ "kind": "warning", "code": "CHUNK_FAILED", "meetingId": meeting_id, "message": format!("A speech chunk could not be transcribed: {e}"), "detail": e, "ts": now() }));
+                    emit(&ctx, json!({ "kind": "warning", "code": "CHUNK_FAILED", "meetingId": meeting_id, "message": format!("{CHUNK_FAILED}{e}"), "detail": e, "ts": now() }));
                 }
             }
         }
@@ -795,7 +802,7 @@ async fn finalize(ctx: Arc<UiCtx>, rec: Arc<Recorder>, summary: StopSummary) {
             let failed = counters.failed.load(Ordering::Relaxed);
             let last_error = lock(&counters.last_error).clone();
             match last_error.filter(|_| m.segments.is_empty() && failed > 0) {
-                Some(e) => m.set_error("LIVE_TRANSCRIPTION_FAILED", format!("nothing could be transcribed live ({e}); the audio was saved, you can transcribe the recording file")),
+                Some(e) => m.set_error("LIVE_TRANSCRIPTION_FAILED", live_failed(&e)),
                 None if m.segments.is_empty() => m.set_error("NO_SPEECH", "no speech was heard"),
                 None => m.clear_error(),
             }

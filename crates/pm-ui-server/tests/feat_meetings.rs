@@ -18,6 +18,12 @@ use tokio_tungstenite::tungstenite::Message as WsMsg;
 
 const SUMMARY_JSON: &str = "{\"overview\":\"The team agreed the launch date.\",\"decisions\":[\"Launch on Friday\"],\"actionItems\":[{\"text\":\"Send the deck\",\"owner\":\"Can\",\"due\":\"Thursday\"},{\"text\":\"Book the room\",\"owner\":null,\"due\":null}],\"risks\":[\"Vendor may be late\"]}";
 
+/// What a real service may answer: its own words, with an account in them.
+const PROVIDER_BODY: &str = "{\"error\":\"bad request of account 4242\"}";
+
+/// Lets a model with "WAIT-FOR-GO" in its prompt answer.
+static GO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
 struct ScriptedChat {
     cfg: ProviderConfig,
     reply_json: bool,
@@ -36,6 +42,15 @@ impl Provider for ScriptedChat {
         // a model that never answers, to cancel a summary while it runs
         if prompt.contains("HANG-UNTIL-CANCELLED") {
             return Ok(Box::pin(futures::stream::pending()));
+        }
+        if prompt.contains("WAIT-FOR-GO") {
+            GO.acquire().await.unwrap().forget();
+        }
+        if prompt.contains("REFUSED-AT-ONCE") {
+            return Err(ProviderError::bad_request(PROVIDER_BODY));
+        }
+        if prompt.contains("BREAKS-MIDWAY") {
+            return Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::TextDelta { text: "The".into() }), Err(ProviderError::Server { status: 500, message: PROVIDER_BODY.into() })])));
         }
         let text = if prompt.contains("Reply with ONLY one JSON object") && self.reply_json { SUMMARY_JSON.to_string() } else if prompt.contains("Reply with ONLY one JSON object") { "I cannot do JSON today.".to_string() } else { "Part notes.".to_string() };
         Ok(Box::pin(futures::stream::iter(vec![Ok(StreamEvent::TextDelta { text }), Ok(StreamEvent::Done { stop_reason: StopReason::EndTurn })])))
@@ -64,6 +79,9 @@ impl MediaProvider for ScriptedTranscriber {
         if !std::path::Path::new(&input).is_file() {
             return Err(ProviderError::other("input missing"));
         }
+        if req.language.as_deref() == Some("xx") {
+            return Err(ProviderError::Auth { message: PROVIDER_BODY.into() });
+        }
         tokio::time::sleep(Duration::from_millis(150)).await;
         tokio::fs::create_dir_all(out_dir).await.unwrap();
         let p = out_dir.join(format!("{}.txt", pm_types::new_id()));
@@ -78,6 +96,7 @@ struct Harness {
     url: String,
     token: String,
     port: u16,
+    store: Arc<dyn Store>,
     _dir: tempfile::TempDir,
 }
 
@@ -97,10 +116,11 @@ async fn harness(reply_json: bool) -> Harness {
     media.register(Arc::new(ScriptedTranscriber));
     let extras = UiExtras { media: Some(media), ..Default::default() };
     store.upsert_project(&Project { id: "proj-1".into(), name: "acme-api".into(), path: dir.path().to_path_buf(), created_at: 1, last_opened_at: None }).await.unwrap();
+    let kept: Arc<dyn Store> = store.clone();
     let deps = UiDeps { engine, router, store: store.clone(), mcp, gateway: None, tools: Some(tools), gate, hub, extras };
     let server = UiServer::new(deps, UiConfig { token: Some("test-token-0123456789abcdef".into()), tick_interval_ms: 60_000, data_dir: Some(dir.path().to_path_buf()), ..Default::default() });
     let addr = server.start().await.unwrap();
-    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, _dir: dir }
+    Harness { url: format!("ws://127.0.0.1:{}/", addr.port()), token: server.token().to_string(), port: addr.port(), _server: server, store: kept, _dir: dir }
 }
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -113,13 +133,17 @@ struct Client {
 
 impl Client {
     async fn open(h: &Harness) -> Client {
+        Self::open_in(h, "en").await
+    }
+
+    async fn open_in(h: &Harness, locale: &str) -> Client {
         let mut req = h.url.as_str().into_client_request().unwrap();
         req.headers_mut().insert("Origin", format!("http://127.0.0.1:{}", h.port).parse().unwrap());
         let (ws, _) = tokio_tungstenite::connect_async(req).await.expect("ws connect");
         let mut c = Client { ws, events: VecDeque::new(), next_id: 0 };
         let challenge = c.read().await;
         assert_eq!(challenge["event"], "connect.challenge");
-        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "auth": { "token": h.token } })).await;
+        c.request("connect", json!({ "minProtocol": 4, "maxProtocol": 4, "client": { "id": "test", "version": "0", "platform": "test", "mode": "webchat" }, "role": "operator", "locale": locale, "auth": { "token": h.token } })).await;
         c
     }
 
@@ -603,6 +627,115 @@ async fn a_refused_transcription_leaves_the_meeting_as_it_was() {
     let texts: Vec<&str> = m["segments"].as_array().unwrap().iter().map(|s| s["text"].as_str().unwrap()).collect();
     assert_eq!(texts.first(), Some(&"Typed by hand."), "{m}");
     assert!(texts.iter().any(|t| t.contains("launch on Friday")), "{m}");
+}
+
+/// S2-209: a failed transcription or summary names the model and the kind of failure, in the window's language.
+#[tokio::test]
+async fn a_failed_model_is_told_without_the_providers_own_answer() {
+    let h = harness(true).await;
+    let mut en = Client::open(&h).await;
+    let mut tr = Client::open_in(&h, "tr").await;
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(b"RIFF\x24\0\0\0WAVEfmt ");
+    let id = en.request("polymind.meetings.create", json!({ "title": "Broken" })).await["meeting"]["id"].as_str().unwrap().to_string();
+    en.request("polymind.meetings.transcribe", json!({ "id": id, "models": ["mocktx/whisper"], "language": "xx", "audioBase64": b64, "fileName": "a.wav" })).await;
+    let m = transcribed(&mut en, &id).await;
+    assert_eq!((&m["errorCode"], &m["error"]), (&json!("TRANSCRIPTION_FAILED"), &json!("transcription failed (mocktx/whisper: its key was not accepted)")));
+    let m = transcribed(&mut tr, &id).await;
+    assert_eq!(m["error"], "Yazıya dökme başarısız oldu (mocktx/whisper: anahtarı kabul edilmedi)");
+    let jobs = en.request("polymind.media.jobs", json!({})).await;
+    assert_eq!((&jobs["jobs"][0]["model"], &jobs["jobs"][0]["error"]), (&json!("mocktx/whisper"), &json!("authentication failed: the provider did not accept the key")));
+    assert!(!jobs.to_string().contains("4242"));
+
+    let ok = en.request("polymind.meetings.create", json!({ "title": "Fine", "transcript": "We met." })).await["meeting"]["id"].as_str().unwrap().to_string();
+    let model = en.request("polymind.meetings.summarize", json!({ "id": ok })).await["meeting"]["summary"]["model"].as_str().unwrap().to_string();
+    for (text, code, why_en, why_tr) in [
+        ("REFUSED-AT-ONCE", "MODEL_UNREACHABLE", "it refused the request", "isteği reddetti"),
+        ("BREAKS-MIDWAY", "MODEL_FAILED", "the provider has a problem right now", "sağlayıcıda şu anda bir sorun var"),
+    ] {
+        let id = en.request("polymind.meetings.create", json!({ "title": text, "transcript": text })).await["meeting"]["id"].as_str().unwrap().to_string();
+        let ask = json!({ "id": id, "model": model });
+        let e = en.request_raw("polymind.meetings.summarize", ask.clone()).await["error"].clone();
+        let t = tr.request_raw("polymind.meetings.summarize", ask).await["error"].clone();
+        assert_eq!((e["details"]["code"].as_str(), t["details"]["code"].as_str()), (Some(code), Some(code)), "{e} {t}");
+        assert_eq!(e["message"], format!("the summary failed ({model}: {why_en})"));
+        assert_eq!(t["message"], format!("Özet yazılamadı ({model}: {why_tr})"));
+        let job = tr.request("polymind.meetings.jobs", json!({ "limit": 1 })).await["jobs"][0].clone();
+        assert_eq!((&job["status"], &job["errorCode"], &job["error"]), (&json!("failed"), &json!(code), &t["message"]), "{job}");
+    }
+}
+
+/// A finished summary that cannot be saved ends as failed in every window, not as one that still runs.
+#[tokio::test]
+async fn a_summary_that_cannot_be_saved_is_announced_as_failed() {
+    let h = harness(true).await;
+    let (mut a, mut b) = (Client::open(&h).await, Client::open(&h).await);
+    let id = a.request("polymind.meetings.create", json!({ "title": "Lost", "transcript": "WAIT-FOR-GO. We met." })).await["meeting"]["id"].as_str().unwrap().to_string();
+    a.ws.send(WsMsg::Text(json!({ "type": "req", "id": "s-1", "method": "polymind.meetings.summarize", "params": { "id": id } }).to_string().into())).await.unwrap();
+    b.event_where(summary_event(&id, "running")).await;
+    // the record goes while the model writes
+    let rows = h.store.kv_list("meetings/").await.unwrap();
+    let key = rows.iter().find(|(_, v)| v["id"] == id.as_str() && v["title"] == "Lost").map(|(k, _)| k.clone()).unwrap();
+    h.store.kv_delete(&key).await.unwrap();
+    GO.add_permits(1);
+    b.event_where(summary_event(&id, "failed")).await;
+    let r = loop {
+        let f = a.read().await;
+        if f["type"] == "res" && f["id"] == "s-1" {
+            break f;
+        }
+    };
+    assert_eq!(r["ok"], false, "{r}");
+    // (the list leaves out the jobs of a meeting that is gone)
+    let jobs = h.store.kv_list("meetings/summary-job/").await.unwrap();
+    assert_eq!((jobs.len(), &jobs[0].1["status"]), (1, &json!("failed")));
+    assert!(!b.events.iter().any(summary_event(&id, "done")));
+}
+
+/// S2-155: Studio can list the summaries that run and ran.
+#[tokio::test]
+async fn summaries_are_listed_as_jobs() {
+    let h = harness(true).await;
+    let mut a = Client::open(&h).await;
+    let mut b = Client::open(&h).await;
+    let mut new = vec![];
+    for (title, transcript) in [("Done", "We met."), ("Stuck", "HANG-UNTIL-CANCELLED. We met."), ("Empty", "")] {
+        new.push(a.request("polymind.meetings.create", json!({ "title": title, "transcript": transcript })).await["meeting"]["id"].as_str().unwrap().to_string());
+    }
+    // refused before a model was asked: no job
+    assert_eq!(a.request_raw("polymind.meetings.summarize", json!({ "id": new[2] })).await["error"]["details"]["code"], "NO_TRANSCRIPT");
+    assert_eq!(a.request("polymind.meetings.jobs", json!({})).await["jobs"], json!([]));
+
+    let s = a.request("polymind.meetings.summarize", json!({ "id": new[0] })).await;
+    let jobs = a.request("polymind.meetings.jobs", json!({})).await["jobs"].clone();
+    assert_eq!(jobs.as_array().unwrap().len(), 1);
+    let j = &jobs[0];
+    assert_eq!((&j["kind"], &j["status"], &j["meetingId"], &j["prompt"]), (&json!("summary"), &json!("succeeded"), &json!(new[0]), &json!("Done")), "{j}");
+    assert_eq!(j["model"], s["meeting"]["summary"]["model"]);
+    assert!(j["finishedAt"].as_i64().unwrap() >= j["createdAt"].as_i64().unwrap() && j["error"].is_null(), "{j}");
+
+    // running, then cancelled
+    a.ws.send(WsMsg::Text(json!({ "type": "req", "id": "s-1", "method": "polymind.meetings.summarize", "params": { "id": new[1] } }).to_string().into())).await.unwrap();
+    b.event_where(summary_event(&new[1], "running")).await;
+    let of = |jobs: &Value, id: &str| jobs["jobs"].as_array().unwrap().iter().find(|j| j["meetingId"] == id).cloned().unwrap();
+    let j = of(&b.request("polymind.meetings.jobs", json!({})).await, &new[1]);
+    assert!(j["status"] == "running" && j["finishedAt"].is_null(), "{j}");
+    b.request("polymind.meetings.cancelSummary", json!({ "id": new[1] })).await;
+    b.event_where(summary_event(&new[1], "cancelled")).await;
+    assert_eq!(of(&b.request("polymind.meetings.jobs", json!({})).await, &new[1])["status"], "cancelled");
+
+    // the app was closed during a summary: the job does not run for ever
+    let left = json!({ "id": "left", "meetingId": new[0], "status": "running", "createdAt": 1 });
+    h.store.kv_set("meetings/summary-job/left", &left).await.unwrap();
+    let jobs = b.request("polymind.meetings.jobs", json!({})).await;
+    let j = jobs["jobs"].as_array().unwrap().last().unwrap();
+    assert_eq!((&j["id"], &j["status"], &j["errorCode"]), (&json!("left"), &json!("failed"), &json!("SUMMARY_INTERRUPTED")));
+
+    // the jobs of a deleted meeting go with it
+    a.request("polymind.meetings.delete", json!({ "id": new[0] })).await;
+    let jobs = b.request("polymind.meetings.jobs", json!({})).await;
+    assert!(jobs["jobs"].as_array().unwrap().iter().all(|j| j["meetingId"] == new[1].as_str()), "{jobs}");
+    assert_eq!(h.store.kv_list("meetings/summary-job/").await.unwrap().len(), 1);
 }
 
 /// The lines of an edited transcript are matched outside the write lock: changes saved meanwhile are kept, also to the

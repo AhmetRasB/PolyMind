@@ -27,6 +27,7 @@ pub const METHODS: &[&str] = &[
     "talk.speak",
     "tts.speak",
     "talk.session.create",
+    "talk.session.resume",
     "talk.session.appendAudio",
     "talk.session.close",
     "talk.dictation.recovery",
@@ -46,7 +47,8 @@ const DICTATION_TTL: Duration = Duration::from_secs(20 * 60);
 const DICTATION_MAX_OPEN: usize = 8;
 const DICTATION_MAX_TOTAL: usize = 64;
 /// With all places taken, a session that got no audio for this long gives its place to a new one (an open microphone
-/// sends audio all the time, so such a session was left behind by a closed window).
+/// sends audio all the time, so such a session was left behind by a closed window). A window that lost its connection
+/// has the same time to come back for its session (`talk.session.resume`).
 const DICTATION_IDLE: Duration = Duration::from_secs(60);
 const WAKE_REASON: &str = "Wake word needs a microphone that is always listening, which a browser tab cannot do safely. It is not supported in Polymind yet.";
 
@@ -60,6 +62,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.talk.transcribe" => transcribe_upload(ctx, p).await,
         "talk.speak" | "tts.speak" => speak(ctx, p).await,
         "talk.session.create" => session_create(ctx, p),
+        "talk.session.resume" => session_resume(ctx, p),
         "talk.session.appendAudio" => session_append(p),
         "talk.session.close" => session_close(ctx, p).await,
         "talk.dictation.recovery" => Ok(json!({ "status": "unavailable" })),
@@ -641,9 +644,9 @@ async fn speak(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     Err(RpcError::new("UNAVAILABLE", format!("speech failed ({last_err})")).with_detail_code("SPEECH_FAILED"))
 }
 
-/// Why a voice model failed, in English and Turkish. The provider's own answer can hold account ids or parts of a key and
+/// Why a model failed, in English and Turkish (voice models here, the models of a meeting in `feat_meetings`). The provider's own answer can hold account ids or parts of a key and
 /// is in the provider's language, so it is never passed on; the kind of failure is what the user can act on.
-const FAILURE_REASONS: [(&str, &str); 11] = [
+const FAILURE_REASONS: [(&str, &str); 13] = [
     ("its key was not accepted", "anahtarı kabul edilmedi"),
     ("too many requests right now, try again shortly", "şu anda çok fazla istek var, biraz sonra yeniden deneyin"),
     ("its usage limit is reached", "kullanım sınırına ulaşıldı"),
@@ -655,21 +658,52 @@ const FAILURE_REASONS: [(&str, &str); 11] = [
     ("it did not answer in time", "zamanında yanıt vermedi"),
     ("it returned no audio", "ses döndürmedi"),
     ("it failed", "başarısız oldu"),
+    ("it returned nothing", "hiçbir şey döndürmedi"),
+    ("the app was closed while it ran", "çalışırken uygulama kapandı"),
 ];
 
-fn failure_reason(e: &PmError) -> &'static str {
+fn provider_reason_index(e: &ProviderError) -> usize {
+    match e {
+        ProviderError::Auth { .. } => 0,
+        ProviderError::RateLimited { .. } => 1,
+        ProviderError::QuotaExhausted { .. } => 2,
+        ProviderError::BadRequest { .. } | ProviderError::ContextTooLong { .. } => 3,
+        ProviderError::ModelNotFound { .. } => 4,
+        ProviderError::Network { .. } => 5,
+        ProviderError::Server { .. } => 6,
+        ProviderError::Unsupported { .. } => 7,
+        ProviderError::Cancelled | ProviderError::Other { .. } => 10,
+    }
+}
+
+/// The kind of failure of a chat model.
+pub(super) fn provider_failure_reason(e: &ProviderError) -> &'static str {
+    FAILURE_REASONS[provider_reason_index(e)].0
+}
+
+/// The kind of failure of a media job, from the text the media hub stored for it.
+pub(super) fn job_failure_reason(error: &str) -> &'static str {
+    const STARTS: [(&str, usize); 13] = [
+        ("authentication failed:", 0),
+        ("rate limited:", 1),
+        ("quota exhausted:", 2),
+        ("bad request:", 3),
+        ("context too long:", 3),
+        ("model not found:", 4),
+        ("network error:", 5),
+        ("server error (", 6),
+        ("unsupported:", 7),
+        ("timed out after ", 8),
+        ("provider returned no ", 11),
+        ("provider returned an empty file", 11),
+        ("interrupted (", 12),
+    ];
+    FAILURE_REASONS[STARTS.iter().find(|(s, _)| error.starts_with(s)).map_or(10, |(_, i)| *i)].0
+}
+
+pub(super) fn failure_reason(e: &PmError) -> &'static str {
     let i = match e {
-        PmError::Provider(p) => match p {
-            ProviderError::Auth { .. } => 0,
-            ProviderError::RateLimited { .. } => 1,
-            ProviderError::QuotaExhausted { .. } => 2,
-            ProviderError::BadRequest { .. } | ProviderError::ContextTooLong { .. } => 3,
-            ProviderError::ModelNotFound { .. } => 4,
-            ProviderError::Network { .. } => 5,
-            ProviderError::Server { .. } => 6,
-            ProviderError::Unsupported { .. } => 7,
-            ProviderError::Cancelled | ProviderError::Other { .. } => 10,
-        },
+        PmError::Provider(p) => provider_reason_index(p),
         // `MediaHub::run_once` words its own time limit
         PmError::Other(m) if m.contains(" did not answer within ") => 8,
         PmError::Other(m) if m.contains(" is busy with other media jobs") => 1,
@@ -680,8 +714,13 @@ fn failure_reason(e: &PmError) -> &'static str {
 
 /// `(model: reason)` with the reason in Turkish.
 fn failure_tr(rest: &str) -> String {
-    let known = rest.strip_suffix(')').and_then(|r| FAILURE_REASONS.iter().find_map(|(en, tr)| r.strip_suffix(en).map(|model| format!("{model}{tr})"))));
-    known.unwrap_or_else(|| rest.to_string())
+    let known = rest.strip_prefix('(').and_then(|r| r.strip_suffix(')')).and_then(model_failure_tr);
+    known.map_or_else(|| rest.to_string(), |k| format!("({k})"))
+}
+
+/// `model: reason` with the reason in Turkish; `None` when it is not one of [`FAILURE_REASONS`].
+pub(super) fn model_failure_tr(text: &str) -> Option<String> {
+    FAILURE_REASONS.iter().find_map(|(en, tr)| text.strip_suffix(en).filter(|model| model.ends_with(": ")).map(|model| format!("{model}{tr}")))
 }
 
 // ================================================================== transcription
@@ -786,6 +825,11 @@ struct Dictation {
     owner: Option<String>,
     /// The server the window is connected to (`UiCtx::boot_id`).
     server: String,
+    /// Only the window that started the session was told this. After a reconnect it shows with it that the session is
+    /// its own (`talk.session.resume`); the session id alone is not enough.
+    token: String,
+    /// It was closed and its text is being made. It stays until the text has reached its window.
+    closing: bool,
     audio: Vec<u8>,
     language: Option<String>,
     ui_language: Option<String>,
@@ -799,17 +843,54 @@ fn sessions() -> std::sync::MutexGuard<'static, HashMap<String, Dictation>> {
     SESSIONS.get_or_init(|| Mutex::new(HashMap::new())).lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Drops expired sessions, those of windows that are closed (`open` lists the connections of `server`; a window that
-/// connects again is a new connection and cannot go on with its old session) and, when all places (of `owner`, or of all
-/// windows) are taken, those left without audio. False when there is still no room for `owner`.
+/// Drops expired sessions and those of windows that are closed (`open` lists the connections of `server`) and did not
+/// come back in time. When all places together are taken, a closed window's sessions go at once; when the places (of
+/// `owner`, or of all windows) are still taken, so do those left without audio. False when there is still no room for
+/// `owner`.
 fn make_room(s: &mut HashMap<String, Dictation>, server: &str, open: &[String], owner: &Option<String>, now: Instant) -> bool {
     let full = |s: &HashMap<String, Dictation>| s.len() >= DICTATION_MAX_TOTAL || s.values().filter(|d| d.owner == *owner).count() >= DICTATION_MAX_OPEN;
     s.retain(|_, d| now.saturating_duration_since(d.created) < DICTATION_TTL);
-    s.retain(|_, d| d.server != server || d.owner.as_ref().is_none_or(|o| open.contains(o)));
+    let gone = |d: &Dictation| d.server == server && d.owner.as_ref().is_some_and(|o| !open.contains(o));
+    s.retain(|_, d| !gone(d) || now.saturating_duration_since(d.last_audio) < DICTATION_IDLE);
+    if s.len() >= DICTATION_MAX_TOTAL {
+        s.retain(|_, d| !gone(d));
+    }
     if full(s) {
         s.retain(|_, d| now.saturating_duration_since(d.last_audio) < DICTATION_IDLE);
     }
     !full(s)
+}
+
+/// Gives session `id` to `owner`, a new connection of the window that started it: `token` proves that. Returns how much
+/// audio the session holds (one byte per sample); `None` for an unknown session or a wrong token.
+fn take_over(s: &mut HashMap<String, Dictation>, server: &str, id: &str, token: &str, owner: Option<String>, now: Instant) -> Option<usize> {
+    let d = s.get_mut(id).filter(|d| d.server == server && crate::conn::ct_eq(&d.token, token) && now.saturating_duration_since(d.created) < DICTATION_TTL)?;
+    d.owner = owner;
+    d.last_audio = now;
+    // Closed before, but its text never arrived: it can be closed again.
+    d.closing = false;
+    Some(d.audio.len())
+}
+
+/// The text of a closed session was sent to `owner`. The session goes, unless that window is no longer connected or
+/// came back meanwhile: then it can still be resumed and closed again.
+fn delivered(s: &mut HashMap<String, Dictation>, id: &str, owner: &Option<String>, open: &[String]) {
+    let connected = owner.as_ref().is_none_or(|o| open.contains(o));
+    if connected && s.get(id).is_some_and(|d| d.closing && d.owner == *owner) {
+        s.remove(id);
+    }
+}
+
+fn open_connections(ctx: &UiCtx) -> Vec<String> {
+    crate::clients::list(&ctx.boot_id).into_iter().map(|c| c.conn_id).collect()
+}
+
+/// `talk.session.resume {sessionId, resumeToken}`: a window that lost its connection goes on with its dictation.
+fn session_resume(ctx: &UiCtx, p: &Value) -> RpcResult {
+    let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?;
+    let token = p_str(p, "resumeToken").ok_or_else(|| RpcError::invalid("`resumeToken` is required"))?;
+    let received = take_over(&mut sessions(), &ctx.boot_id, id, token, crate::translate::request_connection(), Instant::now()).ok_or_else(unknown_dictation)?;
+    Ok(json!({ "ok": true, "sessionId": id, "transcriptionSessionId": id, "receivedBytes": received }))
 }
 
 fn unknown_dictation() -> RpcError {
@@ -823,16 +904,18 @@ fn session_create(ctx: &UiCtx, p: &Value) -> RpcResult {
     }
     let id = new_id();
     // (read before the sessions are locked)
-    let open: Vec<String> = crate::clients::list(&ctx.boot_id).into_iter().map(|c| c.conn_id).collect();
+    let open = open_connections(ctx);
+    let token = format!("{}{}", new_id(), new_id());
     let mut s = sessions();
     let now = Instant::now();
     let owner = crate::translate::request_connection();
     if !make_room(&mut s, &ctx.boot_id, &open, &owner, now) {
         return Err(RpcError::unavailable("too many open dictation sessions").with_detail_code("TOO_MANY_DICTATIONS"));
     }
-    s.insert(id.clone(), Dictation { owner, server: ctx.boot_id.clone(), audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
+    s.insert(id.clone(), Dictation { owner, server: ctx.boot_id.clone(), token: token.clone(), closing: false, audio: Vec::new(), language: p_str(p, "language").map(str::to_string), ui_language: p_str(p, "uiLanguage").map(str::to_string), created: now, last_audio: now });
     Ok(json!({
         "sessionId": id, "mode": "transcription", "transport": "gateway-relay", "brain": "none", "transcriptionSessionId": id,
+        "resumeToken": token, "resumeWithinMs": DICTATION_IDLE.as_millis() as u64,
         "audio": { "inputEncoding": "g711_ulaw", "inputSampleRateHz": DICTATION_RATE_HZ, "outputEncoding": "g711_ulaw", "outputSampleRateHz": DICTATION_RATE_HZ },
     }))
 }
@@ -842,7 +925,7 @@ fn session_append(p: &Value) -> RpcResult {
     let b64 = p_str(p, "audioBase64").ok_or_else(|| RpcError::invalid("`audioBase64` is required"))?;
     let chunk = base64::engine::general_purpose::STANDARD.decode(b64.as_bytes()).map_err(|_| bad_audio_data())?;
     let mut s = sessions();
-    let d = s.get_mut(id).filter(|d| d.owner == crate::translate::request_connection()).ok_or_else(unknown_dictation)?;
+    let d = s.get_mut(id).filter(|d| !d.closing && d.owner == crate::translate::request_connection()).ok_or_else(unknown_dictation)?;
     if d.audio.len() + chunk.len() > DICTATION_MAX_BYTES {
         return Err(RpcError::invalid("the recording is too long (limit 10 minutes)").with_detail_code("RECORDING_TOO_LONG"));
     }
@@ -875,40 +958,53 @@ fn decode_ulaw(audio: &[u8]) -> (Vec<u8>, i32) {
 async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
     let id = p_str(p, "sessionId").ok_or_else(|| RpcError::invalid("`sessionId` is required"))?.to_string();
     let discard = p_bool(p, "discard").unwrap_or(false);
+    let owner = crate::translate::request_connection();
+    // What is transcribed: (audio, language, page language). The session itself stays until its text was sent.
     let session = {
         let mut s = sessions();
-        if s.get(&id).is_some_and(|d| d.owner != crate::translate::request_connection()) {
-            return Err(unknown_dictation());
+        match s.get_mut(&id) {
+            Some(d) if d.owner != owner => return Err(unknown_dictation()),
+            Some(_) if discard => s.remove(&id).map(|d| (d.audio, d.language, d.ui_language)),
+            Some(d) if !d.closing => {
+                d.closing = true;
+                Some((d.audio.clone(), d.language.clone(), d.ui_language.clone()))
+            }
+            _ => None,
         }
-        s.remove(&id)
     };
     // dictated text goes to the window that dictated it, not to every open one
     let emit = |payload: Value| ctx.emit(crate::hub::OutFrame::new("talk.event", payload).for_requester());
-    let Some(d) = session else {
+    let Some((audio, language, ui_language)) = session else {
         return Ok(json!({ "ok": true }));
     };
     if discard {
         emit(json!({ "type": "close", "reason": "discarded", "transcriptionSessionId": id }));
         return Ok(json!({ "ok": true }));
     }
-    let (pcm, peak) = decode_ulaw(&d.audio);
+    let sent = || {
+        let open = open_connections(ctx);
+        delivered(&mut sessions(), &id, &owner, &open);
+    };
+    let (pcm, peak) = decode_ulaw(&audio);
     // Under a third of a second, or silence: nothing was said (and a speech model would invent words for silence).
-    if d.audio.len() < (DICTATION_RATE_HZ as usize) / 3 || peak < 80 {
+    if audio.len() < (DICTATION_RATE_HZ as usize) / 3 || peak < 80 {
         emit(json!({ "type": "close", "reason": "closed", "transcriptionSessionId": id }));
+        sent();
         return Ok(json!({ "ok": true }));
     }
     let wav = pm_media::util::pcm_to_wav(&pcm, DICTATION_RATE_HZ);
     let settings = load_settings(ctx).await;
-    let language = d.language.filter(|l| l != "auto").or_else(|| settings.language_code());
+    let language = language.filter(|l| l != "auto").or_else(|| settings.language_code());
     let path = match write_tmp("wav", &wav).await {
         Ok(p) => p,
         Err(e) => {
             ctx.emit(talk_error_frame(&id, &e).for_requester());
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
+            sent();
             return Ok(json!({ "ok": true }));
         }
     };
-    let ui_language = rank_language(&settings, &json!({ "uiLanguage": d.ui_language }));
+    let ui_language = rank_language(&settings, &json!({ "uiLanguage": ui_language }));
     let result = transcribe_file(ctx, &path, language, ui_language, None).await;
     let _ = tokio::fs::remove_file(&path).await;
     match result {
@@ -923,6 +1019,7 @@ async fn session_close(ctx: &Arc<UiCtx>, p: &Value) -> RpcResult {
             emit(json!({ "type": "close", "reason": "error", "transcriptionSessionId": id }));
         }
     }
+    sent();
     Ok(json!({ "ok": true }))
 }
 
@@ -937,7 +1034,7 @@ fn talk_error_frame(id: &str, e: &RpcError) -> crate::hub::OutFrame {
 }
 
 /// The Turkish text of an error this file words in English (the part after a prefix is kept as is).
-fn talk_error_tr(msg: &str) -> Option<String> {
+pub(super) fn talk_error_tr(msg: &str) -> Option<String> {
     let exact = match msg {
         "voice needs the media service, which is not configured here" => "Ses özelliği medya hizmetine gerek duyar; bu hizmet burada kurulu değil",
         "there is nothing to say once code and formatting are removed" => "Kod ve biçimlendirme çıkarılınca okunacak bir şey kalmıyor",
@@ -1023,7 +1120,7 @@ mod tests {
         let me = Some("w1".to_string());
         let open = ["w1".to_string(), "w2".to_string()];
         let make_room = |s: &mut HashMap<String, Dictation>, owner: &Option<String>, now| make_room(s, "s", &open, owner, now);
-        let session = || Dictation { owner: Some("w1".into()), server: "s".into(), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let session = || Dictation { owner: Some("w1".into()), server: "s".into(), token: "t".into(), closing: false, audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
         let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_OPEN).map(|i| (i.to_string(), session())).collect();
         assert!(!make_room(&mut s, &me, t0 + DICTATION_IDLE / 2), "all of them may still be in use");
         assert!(make_room(&mut s, &Some("w2".into()), t0 + DICTATION_IDLE / 2) && s.len() == DICTATION_MAX_OPEN, "another window has its own places");
@@ -1037,9 +1134,63 @@ mod tests {
     }
 
     #[test]
+    fn a_window_that_comes_back_takes_its_dictation_with_its_token_only() {
+        let t0 = Instant::now();
+        let mine = || Dictation { owner: Some("old".into()), server: "s".into(), token: "right".into(), closing: false, audio: vec![1, 2, 3], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let mut s = HashMap::from([("d".to_string(), mine())]);
+        let open = ["new".to_string(), "other".to_string()];
+        let new = || Some("new".to_string());
+        // another window dictates meanwhile: the lost one keeps its place for a while
+        assert!(make_room(&mut s, "s", &open, &Some("other".into()), t0 + DICTATION_IDLE / 2) && s.len() == 1);
+        for (server, id, token) in [("s", "d", "wrong"), ("s", "d", ""), ("s2", "d", "right"), ("s", "x", "right")] {
+            assert_eq!(take_over(&mut s, server, id, token, Some("other".into()), t0), None);
+        }
+        assert_eq!(s["d"].owner.as_deref(), Some("old"));
+        assert_eq!(take_over(&mut s, "s", "d", "right", new(), t0), Some(3));
+        assert_eq!(s["d"].owner, new());
+
+        // closed, and the connection broke before the text arrived: it can still be resumed and closed again
+        s.get_mut("d").unwrap().closing = true;
+        delivered(&mut s, "d", &new(), &["other".into()]);
+        assert_eq!(take_over(&mut s, "s", "d", "right", Some("newer".into()), t0), Some(3));
+        assert!(!s["d"].closing);
+        // the late answer to the lost connection does not end the resumed session
+        delivered(&mut s, "d", &new(), &open);
+        assert_eq!(s.len(), 1);
+        s.get_mut("d").unwrap().closing = true;
+        delivered(&mut s, "d", &Some("newer".into()), &["newer".into()]);
+        assert!(s.is_empty());
+
+        // too late: the audio of a window that did not come back is dropped
+        s.insert("d".into(), mine());
+        assert!(make_room(&mut s, "s", &open, &new(), t0 + DICTATION_IDLE) && s.is_empty());
+        s.insert("d".into(), mine());
+        assert_eq!(take_over(&mut s, "s", "d", "right", new(), t0 + DICTATION_TTL), None);
+    }
+
+    #[test]
+    fn a_media_job_is_told_by_its_kind_of_failure() {
+        for (error, reason) in [
+            ("authentication failed: the provider did not accept the key", "its key was not accepted"),
+            ("server error (500): x", "the provider has a problem right now"),
+            ("timed out after 10 min", "it did not answer in time"),
+            ("provider returned no output", "it returned nothing"),
+            ("interrupted (the app was closed while this job was running)", "the app was closed while it ran"),
+            ("something else", "it failed"),
+        ] {
+            assert_eq!(job_failure_reason(error), reason);
+        }
+        assert_eq!(model_failure_tr("groq/x: it failed").as_deref(), Some("groq/x: başarısız oldu"));
+        assert_eq!(model_failure_tr("groq/x: some text of a provider"), None);
+        for (en, tr) in FAILURE_REASONS {
+            assert_eq!(model_failure_tr(&format!("a/b: {en}")), Some(format!("a/b: {tr}")));
+        }
+    }
+
+    #[test]
     fn dictations_of_closed_windows_give_their_places_back_at_once() {
         let t0 = Instant::now();
-        let session = |owner: &str, server: &str| Dictation { owner: Some(owner.into()), server: server.into(), audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
+        let session = |owner: &str, server: &str| Dictation { owner: Some(owner.into()), server: server.into(), token: "t".into(), closing: false, audio: vec![], language: None, ui_language: None, created: t0, last_audio: t0 };
         let mut s: HashMap<String, Dictation> = (0..DICTATION_MAX_TOTAL).map(|i| (i.to_string(), session(&format!("closed{}", i / 8), "s"))).collect();
         s.insert("mine".into(), session("w1", "s"));
         // the windows of another server in this process are not known here

@@ -6,6 +6,7 @@
 //!
 //! No pricing reaches the UI: `price_hint` is always cleared and job JSON carries no `costUsd` (see `job_json`).
 
+mod failure;
 pub mod lang;
 pub mod oneshot;
 pub mod providers;
@@ -21,6 +22,7 @@ use futures::FutureExt as _;
 use pm_types::*;
 use tokio::sync::Semaphore;
 
+pub use failure::safe_error;
 use util::{has_credentials, key_info, local_date_dir_name};
 
 const JOB_PREFIX: &str = "media/jobs/";
@@ -422,6 +424,8 @@ impl MediaHub {
                     j.status = MediaJobStatus::Failed;
                     j.error = Some("interrupted (the app was closed while this job was running)".into());
                 }
+                // an older version stored the provider's answer
+                j.error = j.error.as_deref().map(safe_error);
                 j
             })
             .collect();
@@ -570,7 +574,7 @@ impl MediaHub {
             }
             Err(e) => {
                 job.status = MediaJobStatus::Failed;
-                job.error = Some(e.to_string());
+                job.error = Some(safe_error(&e.to_string()));
             }
         }
         job.finished_at = Some(now_ms());
@@ -633,7 +637,7 @@ impl MediaHub {
                 wait = wait.max(Duration::from_millis((*ms).min(30_000)));
             }
             attempt += 1;
-            tracing::info!("media job {} retry {attempt} after {err}", job.id);
+            tracing::info!("media job {} retry {attempt} after {}", job.id, safe_error(&err.to_string()));
             tokio::select! {
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
                 _ = tokio::time::sleep(wait) => {}

@@ -25,6 +25,7 @@ use crate::ctx::UiCtx;
 use crate::wire::{now, p_bool, p_str, p_u64, RpcError, RpcResult};
 
 mod detect;
+mod jobs;
 mod rec;
 mod sources;
 mod stt;
@@ -56,6 +57,7 @@ pub const METHODS: &[&str] = &[
     "polymind.meetings.cancelTranscription",
     "polymind.meetings.summarize",
     "polymind.meetings.cancelSummary",
+    "polymind.meetings.jobs",
     "polymind.meetings.export",
     "polymind.meetings.sendActionItems",
     "transcripts.list",
@@ -873,6 +875,14 @@ fn summary_prefs(models: &[ModelInfo], target: &RouteTarget) -> RoutingPrefs {
     RoutingPrefs { ignore, ..RoutingPrefs::default() }
 }
 
+/// Who a failed summary names when the router chose and no model answered.
+const AUTO_CHOICE: &str = "the automatic choice";
+
+/// A summary whose model failed: the model and the kind of failure, never the provider's own answer.
+fn summary_failed(model: &str, e: &ProviderError) -> RpcError {
+    RpcError::unavailable(format!("the summary failed ({model}: {})", super::feat_talk::provider_failure_reason(e)))
+}
+
 /// One tool-less model call returning the full text and the model that answered.
 /// `stop` cancels the call (the user pressed Cancel on the summary): the answer is `SUMMARY_CANCELLED`.
 async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, system: &str, prompt: String, max_tokens: u32, stop: &CancellationToken) -> Result<(String, Option<ModelRef>), RpcError> {
@@ -888,7 +898,8 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, syst
             (RouteTarget::Auto { .. }, ProviderError::ModelNotFound { .. }) => {
                 RpcError::unavailable("no model is ready for an automatic summary (models of signed-in apps are only used when you pick one); add a key in Accounts & models or choose a model").with_detail_code("NO_AUTO_MODEL")
             }
-            _ => RpcError::unavailable(format!("the model could not be reached: {e}")).with_detail_code("MODEL_UNREACHABLE"),
+            (RouteTarget::Model { model, .. }, e) => summary_failed(&model.to_string(), e).with_detail_code("MODEL_UNREACHABLE"),
+            (_, e) => summary_failed(AUTO_CHOICE, e).with_detail_code("MODEL_UNREACHABLE"),
         })?;
         let mut text = String::new();
         while let Some(ev) = stream.next().await {
@@ -896,7 +907,7 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, syst
                 Ok(StreamEvent::TextDelta { text: t }) => text.push_str(&t),
                 Ok(StreamEvent::Done { .. }) => break,
                 Ok(_) => {}
-                Err(e) => return Err(RpcError::unavailable(format!("the model failed: {e}")).with_detail_code("MODEL_FAILED")),
+                Err(e) => return Err(summary_failed(&used.to_string(), &e).with_detail_code("MODEL_FAILED")),
             }
         }
         Ok((text, Some(used)))
@@ -912,6 +923,10 @@ async fn ask_model(ctx: &UiCtx, target: &RouteTarget, prefs: &RoutingPrefs, syst
         },
         _ = stop.cancelled() => Err(summary_cancelled()),
     }
+}
+
+fn no_transcript() -> RpcError {
+    RpcError::invalid("this meeting has no transcript to summarize yet").with_detail_code("NO_TRANSCRIPT")
 }
 
 fn summary_cancelled() -> RpcError {
@@ -958,7 +973,7 @@ async fn run_summary(ctx: &UiCtx, m: &Meeting, model: Option<&str>, language: &s
     let prefs = summary_prefs(&ctx.deps.router.list_models().await, &target);
     let full = transcript_text(m);
     if full.trim().is_empty() {
-        return Err(RpcError::invalid("this meeting has no transcript to summarize yet").with_detail_code("NO_TRANSCRIPT"));
+        return Err(no_transcript());
     }
     let mut used: Option<ModelRef> = None;
     let body = if full.chars().count() > CHUNK_CHARS {
@@ -1065,8 +1080,8 @@ async fn job_outcome(ctx: &UiCtx, job: Option<&JobRef>) -> Option<Outcome> {
     if jobs.iter().all(|j| j.status == MediaJobStatus::Cancelled) {
         return Some(Outcome::Failed("TRANSCRIPTION_CANCELLED", "transcription was cancelled".into()));
     }
-    Some(match jobs.iter().find_map(|j| j.error.clone()) {
-        Some(e) => Outcome::Failed("TRANSCRIPTION_FAILED", e),
+    Some(match jobs.iter().find_map(|j| j.error.as_deref().map(|e| (&j.model, e))) {
+        Some((model, e)) => Outcome::Failed("TRANSCRIPTION_FAILED", format!("transcription failed ({model}: {})", super::feat_talk::job_failure_reason(e))),
         None => Outcome::Failed("TRANSCRIPTION_EMPTY", "the transcription returned no text".into()),
     })
 }
@@ -1416,9 +1431,107 @@ fn list_view(m: &Meeting) -> Value {
     })
 }
 
+const TRANSCRIPTION_FAILED: &str = "the transcription failed";
+
+/// "nothing could be transcribed live (<why>); ..."
+const LIVE_FAILED: (&str, &str) = ("nothing could be transcribed live (", "); the audio was saved, you can transcribe the recording file");
+
+fn live_failed(why: &str) -> String {
+    format!("{}{why}{}", LIVE_FAILED.0, LIVE_FAILED.1)
+}
+
+/// The saved failure of a meeting. Older versions put the provider's own answer in it: a text that is not one of ours
+/// is told in general words.
+fn saved_error(m: &Meeting) -> Option<String> {
+    let e = m.error.clone()?;
+    Some(match m.error_code.as_deref() {
+        Some("TRANSCRIPTION_FAILED") if failure_text_tr(&e).is_none() => TRANSCRIPTION_FAILED.into(),
+        Some("LIVE_TRANSCRIPTION_FAILED") if failure_text_tr(&e).is_none() => live_failed(TRANSCRIPTION_FAILED),
+        _ => e,
+    })
+}
+
+/// Why a piece of speech has no text (`stt::Engine::transcribe`), in Turkish.
+fn heard_error_tr(e: &str) -> Option<String> {
+    if e == TRANSCRIPTION_FAILED {
+        return Some("yazıya dökme başarısız oldu".into());
+    }
+    if e == stt::NO_MEDIA {
+        return Some("bu sürümde medya stüdyosu kurulu değil".into());
+    }
+    if let Some(rest) = e.strip_prefix("cannot write the chunk: ") {
+        return Some(format!("ses parçası yazılamadı: {rest}"));
+    }
+    let shared = e.starts_with("no transcription model is usable") || e.starts_with("cannot create the temporary folder: ");
+    super::feat_talk::model_failure_tr(e).or_else(|| shared.then(|| super::feat_talk::talk_error_tr(e)).flatten())
+}
+
+/// The Turkish form of the failure texts that name a model, for the page of a Turkish window. The other texts of this
+/// file are translated by the page.
+fn failure_text_tr(msg: &str) -> Option<String> {
+    if msg == TRANSCRIPTION_FAILED {
+        return Some("Yazıya dökme başarısız oldu".into());
+    }
+    let inside = |start: &str, end: &str| msg.strip_prefix(start).and_then(|r| r.strip_suffix(end));
+    if let Some(why) = inside("the summary failed (", ")") {
+        let why = super::feat_talk::model_failure_tr(why)?;
+        return Some(format!("Özet yazılamadı ({})", why.replacen(AUTO_CHOICE, "otomatik seçim", 1)));
+    }
+    if let Some(why) = inside("transcription failed (", ")") {
+        return super::feat_talk::model_failure_tr(why).map(|w| format!("Yazıya dökme başarısız oldu ({w})"));
+    }
+    if let Some(why) = inside(LIVE_FAILED.0, LIVE_FAILED.1) {
+        return heard_error_tr(why).map(|w| format!("Canlı olarak hiçbir şey yazıya dökülemedi ({w}); ses kaydedildi, kayıt dosyasını yazıya dökebilirsiniz"));
+    }
+    if let Some(why) = msg.strip_prefix(CHUNK_FAILED) {
+        return heard_error_tr(why).map(|w| format!("Bir konuşma parçası yazıya dökülemedi: {w}"));
+    }
+    heard_error_tr(msg)
+}
+
+const CHUNK_FAILED: &str = "A speech chunk could not be transcribed: ";
+
+/// Puts the failure texts in `v` (fields `keys`) in Turkish.
+fn texts_tr(v: &mut Value, keys: &[&str]) {
+    for k in keys {
+        if let Some(t) = v.get(*k).and_then(Value::as_str).and_then(failure_text_tr) {
+            v[*k] = json!(t);
+        }
+    }
+}
+
+/// An answer in the language of the window that asked: the failure texts of the meeting, of the recording that runs,
+/// of the listed jobs, or the error itself. Codes are the same in both languages.
+fn in_reader_language(ctx: &UiCtx, answer: RpcResult) -> RpcResult {
+    if !crate::translate::prefers_turkish(ctx) {
+        return answer;
+    }
+    match answer {
+        Ok(mut v) => {
+            if v.is_object() {
+                texts_tr(&mut v, &["lastError"]);
+            }
+            if let Some(m) = v.get_mut("meeting").filter(|m| m.is_object()) {
+                texts_tr(m, &["error"]);
+            }
+            for j in v.get_mut("jobs").and_then(Value::as_array_mut).into_iter().flatten().filter(|j| j.is_object()) {
+                texts_tr(j, &["error"]);
+            }
+            Ok(v)
+        }
+        Err(mut e) => {
+            if let Some(t) = failure_text_tr(&e.message) {
+                e.message = t;
+            }
+            Err(e)
+        }
+    }
+}
+
 fn full_view(m: &Meeting) -> Value {
     let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
     if let Some(o) = v.as_object_mut() {
+        o.insert("error".into(), json!(saved_error(m)));
         o.insert("segmentCount".into(), json!(m.segments.len()));
         // The audio path is shown as a file name only.
         let kept = o.get_mut("recordings").and_then(Value::as_array_mut).map(|a| a.iter_mut().collect::<Vec<_>>()).unwrap_or_default();
@@ -1782,6 +1895,7 @@ async fn delete(ctx: &UiCtx, p: &Value) -> RpcResult {
     ctx.deps.store.kv_delete(&kv_key(id)).await?;
     drop(w);
     rec.cancel_summary(id);
+    jobs::forget_meeting(ctx, id).await;
     let dir = meetings_dir(ctx).join(id);
     // The transcripts live in the media jobs too (Studio lists them): they go with the meeting.
     if let Ok(hub) = media(ctx) {
@@ -1804,19 +1918,32 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     let Some(running) = rec.start_summary(id) else {
         return Err(RpcError::invalid("a summary of this meeting is already being written").with_detail_code("SUMMARY_RUNNING"));
     };
+    // refused before any model is asked: that is no job
+    target_of(p_str(p, "model"))?;
+    if transcript_text(&m).trim().is_empty() {
+        return Err(no_transcript());
+    }
+    let mut job = jobs::SummaryJob::start(ctx, id, p_str(p, "model")).await;
     // the model calls are counted in Usage under "meetings", not as chat (S2-155)
     let usage = pm_types::usage_ctx::UsageCtx { session_id: None, source: "meetings".into() };
     let out = pm_types::usage_ctx::scope(usage, run_summary(ctx, &m, p_str(p, "model"), &language, &running.stop)).await;
     let mut s = match out {
         Ok(s) => s,
+        Err(_) if running.stop.is_cancelled() => {
+            job.cancelled(ctx).await;
+            summary_progress(ctx, id, "cancelled", 0, 0);
+            return Err(summary_cancelled());
+        }
         Err(e) => {
-            let state = if running.stop.is_cancelled() { "cancelled" } else { "failed" };
-            summary_progress(ctx, id, state, 0, 0);
-            return Err(if running.stop.is_cancelled() { summary_cancelled() } else { e });
+            job.failed(ctx, &e).await;
+            summary_progress(ctx, id, "failed", 0, 0);
+            return Err(e);
         }
     };
+    job.succeeded(ctx, s.model.clone()).await;
     if running.stop.is_cancelled() {
         // cancelled while the last answer was being read: nothing is saved
+        job.cancelled(ctx).await;
         summary_progress(ctx, id, "cancelled", 0, 0);
         return Err(summary_cancelled());
     }
@@ -1824,14 +1951,25 @@ async fn summarize(ctx: &UiCtx, p: &Value) -> RpcResult {
     // The model call can take minutes: the record is read again under the write lock, so segments recorded and
     // edits saved meanwhile are kept.
     let _w = rec.write.lock().await;
-    let mut m = load(ctx, id).await?;
-    // Only the AI items are replaced: hand-added ones stay and done states carry over (matched by text).
-    if let Some(old) = &m.summary {
-        s.action_items = merge_regenerated_items(&old.action_items, std::mem::take(&mut s.action_items));
-    }
-    m.summary = Some(s);
-    m.updated_at = now();
-    save(ctx, &m).await?;
+    let saved = async {
+        let mut m = load(ctx, id).await?;
+        // Only the AI items are replaced: hand-added ones stay and done states carry over (matched by text).
+        if let Some(old) = &m.summary {
+            s.action_items = merge_regenerated_items(&old.action_items, std::mem::take(&mut s.action_items));
+        }
+        m.summary = Some(s);
+        m.updated_at = now();
+        save(ctx, &m).await?;
+        Ok::<_, RpcError>(m)
+    };
+    let m = match saved.await {
+        Ok(m) => m,
+        Err(e) => {
+            job.failed(ctx, &e).await;
+            summary_progress(ctx, id, "failed", 0, 0);
+            return Err(e);
+        }
+    };
     summary_progress(ctx, id, "done", 0, 0);
     changed(ctx, &m, "summary");
     Ok(json!({ "meeting": full_view(&m) }))
@@ -2125,6 +2263,10 @@ async fn transcripts_status(ctx: &UiCtx) -> RpcResult {
 // ------------------------------------------------------------------ dispatch
 
 pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
+    Some(in_reader_language(ctx, answer(ctx, method, p).await?))
+}
+
+async fn answer(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcResult> {
     if method.starts_with("polymind.meetings.record.") {
         return rec::dispatch(ctx, method, p).await;
     }
@@ -2139,6 +2281,7 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
         "polymind.meetings.cancelTranscription" => cancel_transcription(ctx, p).await,
         "polymind.meetings.summarize" => summarize(ctx, p).await,
         "polymind.meetings.cancelSummary" => cancel_summary(ctx, p).await,
+        "polymind.meetings.jobs" => jobs::list(ctx, p).await,
         "polymind.meetings.export" => export(ctx, p).await,
         "polymind.meetings.sendActionItems" => send_action_items(ctx, p).await,
         "transcripts.list" => transcripts_list(ctx, p).await,
@@ -2153,6 +2296,32 @@ pub async fn dispatch(ctx: &Arc<UiCtx>, method: &str, p: &Value) -> Option<RpcRe
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn failures_name_the_model_and_never_repeat_the_provider() {
+        // S2-209: ours, in both languages
+        for (en, tr) in [
+            (summary_failed("groq/x", &ProviderError::Auth { message: "SECRET acct 123".into() }).message, "Özet yazılamadı (groq/x: anahtarı kabul edilmedi)"),
+            (summary_failed(AUTO_CHOICE, &ProviderError::network("SECRET")).message, "Özet yazılamadı (otomatik seçim: sunucusuna ulaşılamadı)"),
+            ("transcription failed (a/b: it returned nothing)".into(), "Yazıya dökme başarısız oldu (a/b: hiçbir şey döndürmedi)"),
+            (live_failed("a/b: it failed"), "Canlı olarak hiçbir şey yazıya dökülemedi (a/b: başarısız oldu); ses kaydedildi, kayıt dosyasını yazıya dökebilirsiniz"),
+            (format!("{CHUNK_FAILED}a/b: it failed"), "Bir konuşma parçası yazıya dökülemedi: a/b: başarısız oldu"),
+        ] {
+            assert!(!en.contains("SECRET"), "{en}");
+            assert_eq!(failure_text_tr(&en).as_deref(), Some(tr));
+        }
+        // saved by an older version, with the provider's answer
+        let mut m = Meeting::default();
+        for (code, text, told) in [
+            ("TRANSCRIPTION_FAILED", "authentication failed: SECRET acct 123".to_string(), TRANSCRIPTION_FAILED.to_string()),
+            ("LIVE_TRANSCRIPTION_FAILED", live_failed("groq/x: rate limited: SECRET"), live_failed(TRANSCRIPTION_FAILED)),
+            ("LIVE_TRANSCRIPTION_FAILED", live_failed("groq/x: it failed"), live_failed("groq/x: it failed")),
+            ("NO_SPEECH", "no speech was heard".to_string(), "no speech was heard".to_string()),
+        ] {
+            m.set_error(code, text);
+            assert_eq!(full_view(&m)["error"], told.as_str());
+        }
+    }
 
     #[test]
     fn a_recording_by_path_must_be_media_in_a_user_folder() {

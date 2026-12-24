@@ -12,6 +12,9 @@ use pm_types::*;
 
 use crate::ctx::UiCtx;
 
+/// There is no media service to transcribe with.
+pub(super) const NO_MEDIA: &str = "the media studio is not set up in this build";
+
 const MODEL_TTL: Duration = Duration::from_secs(45);
 
 pub(super) struct Heard {
@@ -97,7 +100,7 @@ impl Engine {
             tokio::time::sleep(Duration::from_millis(350)).await;
             return Ok(Heard { text: scripted_line(chunk.source, chunk.seq, self.language.as_deref()), model: "demo/scripted-stt".into() });
         }
-        let hub = self.ctx.deps.extras.media.clone().ok_or_else(|| "the media studio is not set up in this build".to_string())?;
+        let hub = self.ctx.deps.extras.media.clone().ok_or_else(|| NO_MEDIA.to_string())?;
         tokio::fs::create_dir_all(tmp).await.map_err(|e| format!("cannot create the temporary folder: {e}"))?;
         let path = tmp.join(format!("{}-{}.wav", chunk.source.as_str(), chunk.seq));
         tokio::fs::write(&path, wav::encode(&chunk.samples, TARGET_RATE)).await.map_err(|e| format!("cannot write the chunk: {e}"))?;
@@ -123,7 +126,10 @@ impl Engine {
                         *self.sticky.lock().unwrap_or_else(|e| e.into_inner()) = Some(m.model.to_string());
                         return Ok(Heard { text, model: m.model.to_string() });
                     }
-                    Err(e) => last = format!("{}: {e}", m.model),
+                    Err(e) => {
+                        // the kind of failure only: the provider's own answer can hold account ids
+                        last = format!("{}: {}", m.model, super::super::feat_talk::failure_reason(&e));
+                    }
                 }
             }
         }

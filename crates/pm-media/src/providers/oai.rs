@@ -248,8 +248,7 @@ impl OaiProvider {
                 return Ok(vec![save_bytes(out_dir, bytes, "mp4").await?]);
             }
             if matches!(st, "failed" | "cancelled" | "expired" | "canceled") {
-                let msg = first_str(&s, &["/error/message", "/error"]).unwrap_or("video generation failed");
-                return Err(ProviderError::other(format!("video job {st}: {msg}")));
+                return Err(ProviderError::other(format!("video job {st}")));
             }
         }
     }

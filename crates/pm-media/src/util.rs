@@ -5,6 +5,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
+use crate::failure;
 use pm_types::{CancellationToken, MediaAsset, ProviderError, SecretStore};
 
 pub type PResult<T> = Result<T, ProviderError>;
@@ -181,20 +182,21 @@ pub fn error_message(body: &str) -> String {
     body.chars().take(400).collect()
 }
 
+/// The kind of failure a status stands for. The body is only looked at, its text goes nowhere (see [`failure`]).
 pub fn map_status(status: u16, retry_after_ms: Option<u64>, body: &str) -> ProviderError {
-    let message = error_message(body);
+    let is = |words: &str| words.to_string();
     match status {
-        401 | 403 => ProviderError::Auth { message },
-        402 if message.starts_with("Free limit") => ProviderError::RateLimited { retry_after_ms, message },
-        402 => ProviderError::QuotaExhausted { message },
-        429 => ProviderError::RateLimited { retry_after_ms, message },
+        401 | 403 => ProviderError::Auth { message: is(failure::AUTH) },
+        402 if error_message(body).starts_with("Free limit") => ProviderError::RateLimited { retry_after_ms, message: is(failure::RATE) },
+        402 => ProviderError::QuotaExhausted { message: is(failure::QUOTA) },
+        429 => ProviderError::RateLimited { retry_after_ms, message: is(failure::RATE) },
         // 414: a prompt too long for a GET url (Pollinations puts the prompt in the path).
-        400 | 413 | 414 | 415 | 422 => ProviderError::BadRequest { message },
+        400 | 413 | 414 | 415 | 422 => ProviderError::BadRequest { message: is(failure::REFUSED) },
         // 408: the server gave up waiting for our request; worth another try like a network error.
-        408 => ProviderError::Network { message: if message.is_empty() { "request timed out".into() } else { message } },
-        404 => ProviderError::ModelNotFound { message },
-        500..=599 => ProviderError::Server { status, message },
-        _ => ProviderError::Other { message: format!("HTTP {status}: {message}") },
+        408 => ProviderError::Network { message: is("request timed out") },
+        404 => ProviderError::ModelNotFound { message: is(failure::NO_MODEL) },
+        500..=599 => ProviderError::Server { status, message: is(failure::SERVER) },
+        _ => ProviderError::Other { message: format!("HTTP {status}") },
     }
 }
 

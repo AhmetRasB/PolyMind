@@ -326,6 +326,58 @@ async fn detached_channels_are_stored_masked_and_tested_by_simulation() {
     assert_eq!(c.request_raw("polymind.channels.delete", json!({ "id": id })).await["ok"], false);
 }
 
+/// S2-234, S2-235: Channels and Automations hide the same secrets in an address, take the shown address back as the
+/// stored one, and refuse names only a local network knows.
+#[tokio::test]
+async fn channels_and_automations_share_the_address_rules() {
+    let h = harness(true).await;
+    let (mut c, _) = Client::open(&h).await;
+    let first = "https://example.com/in";
+    let ch = c.request("polymind.channels.save", json!({ "kind": "webhook", "name": "Hook", "enabled": false, "settings": { "url": first } })).await["channel"]["id"].clone();
+    let job = json!({ "name": "x", "enabled": false, "schedule": { "kind": "every", "everyMs": 3_600_000 }, "payload": { "kind": "agentTurn", "message": "m" }, "delivery": { "mode": "webhook", "to": first } });
+    let job = c.request("cron.add", job).await["id"].clone();
+    let channel_url = |url: &str| json!({ "id": ch, "settings": { "url": url } });
+    let job_url = |url: &str| json!({ "id": job, "patch": { "delivery": { "mode": "webhook", "to": url } } });
+    let s = ["abc", "defgh", "ijk"].concat();
+    for (url, shown) in [
+        (format!("https://example.com/in?t={s}"), "https://example.com/in?t=••••••"),
+        (format!("https://example.com/trigger/{s}"), "https://example.com/trigger/••••••"),
+        (format!("https://{s}.m.pipedream.net/"), "https://••••••.m.pipedream.net/"),
+        (format!("https://example.com/in?imza={s}"), "https://example.com/in?imza=••••••"),
+        (format!("https://example.com/#/token/{s}"), "https://example.com/#/token/••••••"),
+        (format!("https://example.com/in?cb=//u:{s}@h"), "https://example.com/in?cb=••••••"),
+        (format!("https://example.com/in?user=name:{s}"), "https://example.com/in?user=••••••"),
+        (format!("https://example.com/in?q=<token>{s}</token>"), "https://example.com/in?q=••••••"),
+        (format!("https://example.com/in?p=token|{s}"), "https://example.com/in?p=••••••"),
+    ] {
+        // the second round sends the masked address back
+        for sent in [url.as_str(), shown] {
+            let r = c.request("polymind.channels.save", channel_url(sent)).await;
+            assert_eq!(r["channel"]["settings"]["url"], shown);
+            let r = c.request("cron.update", job_url(sent)).await;
+            assert_eq!(r["delivery"]["to"], shown);
+        }
+        let gw = h.gw.as_ref().unwrap();
+        let stored = gw.list_channels().await.into_iter().find(|x| json!(x.config.id) == ch).unwrap();
+        assert_eq!(stored.config.settings["url"], url);
+        let stored = serde_json::to_value(gw.get_automation(job.as_str().unwrap()).unwrap()).unwrap();
+        assert!(stored.to_string().contains(&serde_json::to_string(&url).unwrap()), "the automation keeps the whole address");
+    }
+    for host in ["fritz.box", "nas.fritz.box", "nas.localnet", "pc.workgroup", "api.default.svc"] {
+        let url = format!("https://{host}/hook");
+        for (method, p) in [("polymind.channels.save", channel_url(&url)), ("cron.update", job_url(&url))] {
+            let r = c.request_raw(method, p).await;
+            assert_eq!(r["error"]["details"]["code"], "private_network_url", "{method} {url}: {r}");
+        }
+    }
+    // reserved names that never resolve are the safe ones for a test
+    for url in ["https://example.invalid/hook", "https://hooks.example/hook"] {
+        assert_eq!(c.request("polymind.channels.save", channel_url(url)).await["channel"]["settings"]["url"], url);
+        assert_eq!(c.request("cron.update", job_url(url)).await["delivery"]["to"], url);
+    }
+    h.gw.as_ref().unwrap().shutdown().await;
+}
+
 /// Mock Telegram Bot API: getMe, one DM from an unknown sender, then silence; records sent messages.
 async fn mock_telegram(sent: Arc<std::sync::Mutex<Vec<String>>>) -> String {
     use axum::extract::State;

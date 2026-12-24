@@ -17,10 +17,15 @@ export function GatewayConnectionView(props: {
   retryPending: boolean;
   hasFailedAttempt?: boolean;
   reconnectAt?: number;
+  /** POLYMIND (S2-78): the server takes no further window. It is tried again by itself. */
+  tooManyConnections?: boolean;
   onRetry: () => void;
   onReload: () => Promise<boolean>;
 }): JSX.Element {
   const state = () => {
+    if (props.tooManyConnections && (props.kind === "connecting" || props.kind === "offline")) {
+      return "tooManyWindows";
+    }
     if (props.kind === "connecting" && props.hasFailedAttempt) {
       return "reconnecting";
     }
@@ -41,10 +46,18 @@ export function GatewayConnectionView(props: {
     }
     return props.kind;
   };
-  const busy = () => !["offline", "paused", "reload"].includes(state());
-  const canRetry = () => state() === "offline" && !props.retryPending;
+  const busy = () => !["offline", "paused", "reload", "tooManyWindows"].includes(state());
+  // With too many windows the button stays during the automatic attempts, so it does not come and go.
+  const canRetry = () =>
+    state() === "tooManyWindows" || (state() === "offline" && !props.retryPending);
   const pose = () =>
-    busy() ? "busy" : state() === "offline" ? "error" : state() === "reload" ? "updated" : "rest";
+    busy()
+      ? "busy"
+      : state() === "offline" || state() === "tooManyWindows"
+        ? "error"
+        : state() === "reload"
+          ? "updated"
+          : "rest";
   return (
     <section
       class="gateway-connection-view"

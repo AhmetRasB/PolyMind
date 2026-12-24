@@ -8,6 +8,7 @@ import {
   buildAgentMainSessionKey,
   normalizeAgentId,
   resolveUiConfiguredMainKey,
+  resolveUiDefaultAgentId,
 } from "../../lib/sessions/session-key.ts";
 import { subscribeToSharedRequest } from "../../lib/shared-request-subscription.ts";
 import type { SessionRouteContext as ApplicationContext } from "./route-loader-context.ts";
@@ -21,6 +22,8 @@ export type MissingSessionRouteData = {
   face: BoardFace;
   currentSessionHref: string;
   sessionsHref: string;
+  /** POLYMIND: the link names an agent that does not exist; `currentSessionHref` opens the default agent (S2-107). */
+  missingAgent?: true;
 };
 
 type SessionReferenceSearch = { agentId: string; key: string; slug?: string };
@@ -33,11 +36,45 @@ type PendingSessionReference = {
 
 const resolutionCache = new WeakMap<GatewayBrowserClient, Map<string, PendingSessionReference>>();
 
+/**
+ * POLYMIND: does the link name an agent the server does not have (S2-107)? Only a list that was read from the server
+ * says so: while disconnected, or when the list cannot be read, the agent counts as known and the chat opens.
+ */
+export async function isUnknownAgent(
+  context: Pick<ApplicationContext, "agents" | "gateway">,
+  agentId: string,
+): Promise<boolean> {
+  const wanted = normalizeAgentId(agentId);
+  const isWanted = (id: string | null | undefined) => Boolean(id) && normalizeAgentId(id) === wanted;
+  const { agents, gateway } = context;
+  const listed = () =>
+    agents.state.agentsList?.agents?.some((agent) => isWanted(agent.id)) === true ||
+    isWanted(agents.state.pendingAgent?.id) ||
+    isWanted(agents.state.recentlyCreatedAgentId);
+  if (
+    gateway.snapshot.phase !== "connected" ||
+    isWanted(gateway.snapshot.assistantAgentId) ||
+    listed()
+  ) {
+    return false;
+  }
+  // The held list may be older than the agent (created in another window), so a miss in it is asked again once.
+  const held = agents.state.agentsList;
+  let roster = await agents.ensureList();
+  if (held && roster === held && !listed()) {
+    roster = await agents.refreshList();
+  }
+  return Boolean(roster?.agents) && !listed();
+}
+
 export async function missingSessionRouteData(
   context: ApplicationContext,
   face: BoardFace,
   agentId: string,
 ): Promise<MissingSessionRouteData> {
+  if (await isUnknownAgent(context, agentId)) {
+    return missingAgentRouteData(context, face);
+  }
   const { registerSessionNotFoundEnglish } =
     await import("../../i18n/locales/en-session-not-found.ts");
   registerSessionNotFoundEnglish();
@@ -55,6 +92,32 @@ export async function missingSessionRouteData(
       sessionKey: mainSessionKey,
       agentId,
     }).href,
+    sessionsHref: pathForRoute("sessions", context.basePath),
+  };
+}
+
+/** POLYMIND: the not-found page of a link to an agent that does not exist (S2-107). */
+export async function missingAgentRouteData(
+  context: ApplicationContext,
+  face: BoardFace,
+): Promise<MissingSessionRouteData> {
+  const { registerSessionNotFoundEnglish } =
+    await import("../../i18n/locales/en-session-not-found.ts");
+  registerSessionNotFoundEnglish();
+  const configured = {
+    agentsList: context.agents.state.agentsList,
+    hello: context.gateway.snapshot.hello,
+  };
+  const agentId = resolveUiDefaultAgentId(configured);
+  const sessionKey = buildAgentMainSessionKey({
+    agentId,
+    mainKey: resolveUiConfiguredMainKey(configured),
+  });
+  return {
+    kind: "missing-session",
+    missingAgent: true,
+    face,
+    currentSessionHref: sessionNavigationTarget({ context, face: "chat", sessionKey, agentId }).href,
     sessionsHref: pathForRoute("sessions", context.basePath),
   };
 }

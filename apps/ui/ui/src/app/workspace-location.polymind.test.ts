@@ -16,4 +16,9 @@ describe("isWorkspaceLocation", () => {
     expect(isWorkspaceLocation("model-providers")).toBe(false);
     expect(isWorkspaceLocation(undefined)).toBe(false);
   });
+
+  it("skips pages that Settings opens for an errand, so Back leaves Settings for the last chat", () => {
+    expect(isWorkspaceLocation("memory-import")).toBe(false);
+    expect(isWorkspaceLocation("setup")).toBe(false);
+  });
 });

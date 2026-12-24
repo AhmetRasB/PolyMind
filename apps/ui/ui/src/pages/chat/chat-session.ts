@@ -48,6 +48,7 @@ import {
   uiSessionRowMatchesSelectedChat,
 } from "../../lib/sessions/session-key.ts";
 import { DEFAULT_SESSION_LIST_QUERY } from "../../lib/sessions/session-requests.ts";
+import { showToast } from "../../lib/toast.ts";
 import { setChatError } from "./chat-history-state.ts";
 import { formatChatSettingError, patchChatSessionSettings } from "./chat-settings-patches.ts";
 
@@ -474,12 +475,15 @@ export async function switchChatModel(
         const { showConfirmDialog } = await retryControlUiImport(
           () => import("../../components/confirm-dialog.ts"),
         );
-        const nextLabel =
-          nextEntry?.name.trim() ||
+        const modelLabel = (value: string) =>
+          host.chatModelCatalog
+            .find((entry) => buildQualifiedChatModelValue(entry.id, entry.provider) === value)
+            ?.name.trim() ||
           formatCatalogChatModelDisplayFromLookup(
-            nextValue,
+            value,
             buildCatalogDisplayLookup(host.chatModelCatalog),
           );
+        const nextLabel = modelLabel(nextValue);
         const confirmed = await showConfirmDialog({
           compact: true,
           title: t("chat.modelControls.switchTitle", { new: nextLabel }),
@@ -496,6 +500,16 @@ export async function switchChatModel(
           canConfirm: canDispatch,
         });
         if (!confirmed || !canDispatch()) {
+          // POLYMIND (S2-34): say that the picked model was not applied. A newer pick owns its own outcome.
+          if (!selection.owner.signal.aborted) {
+            showToast({
+              severity: "info",
+              dedupeKey: "chat-model-switch",
+              message: t("chat.modelControls.switchNotApplied", {
+                current: currentValue ? modelLabel(currentValue) : t("chat.modelControls.defaultModel"),
+              }),
+            });
+          }
           return false;
         }
       }

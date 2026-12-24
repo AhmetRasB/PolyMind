@@ -25,6 +25,7 @@ import {
   usageQueryFieldOptions,
   usageQueryFieldValues,
   usageQueryFilterSearchLabel,
+  usageQueryValueLabel,
   type UsageQueryFilterKey,
 } from "./view-query-filter.tsx";
 import {
@@ -99,7 +100,7 @@ export function createUsageFilterFields(ctx: UsageFilterContext) {
       multiple: true,
       optionsReady: () => ctx.props.data.filterOptions !== undefined,
       options: createMemo(() =>
-        usageQueryFieldOptions(ctx.filterOptions()[key], ctx.counts(key), selected()),
+        usageQueryFieldOptions(ctx.filterOptions()[key], ctx.counts(key), selected(), usageQueryValueLabel(key)),
       ),
       selected,
       isSelected: (value) => selectedSet().has(normalizeLowercaseStringOrEmpty(value)),

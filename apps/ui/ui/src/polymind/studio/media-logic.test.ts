@@ -1,6 +1,12 @@
-import { describe, expect, it } from "vitest";
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+
+const locale = vi.hoisted(() => ({ value: "en" }));
+vi.mock("../../lib/reactive/i18n.ts", () => ({ getLocale: () => locale.value }));
+
 import { ps, type StudioKey } from "./i18n.ts";
 import {
+  cancelCall,
   clampDuration,
   effectiveOption,
   fillDefaultPicks,
@@ -10,13 +16,18 @@ import {
   jobErrorReason,
   languageName,
   languageOptions,
+  listsSummaryJobs,
   mediaRequestErrorCode,
+  mergeJobLists,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
   promptFor,
+  queueJobs,
   retryParams,
   runnablePicks,
+  summaryJobEvent,
+  withSummaryProgress,
   withPrompt,
   sizeRequests,
 } from "./media-logic.ts";
@@ -194,6 +205,68 @@ describe("retry and delete", () => {
   it("tells a deleted-job event from a normal one", () => {
     expect(isDeletedJobEvent({ id: "j1", deleted: true })).toBe(true);
     expect(isDeletedJobEvent({ id: "j1", status: "succeeded" })).toBe(false);
+  });
+});
+
+describe("meeting summaries in the job list (S2-155)", () => {
+  const image = (id: string, createdAt: number, status = "succeeded") => ({ id, kind: "image", status, createdAt });
+  const summary = (id: string, createdAt: number, status = "running") => ({ id, kind: "summary", status, createdAt, meetingId: `m-${id}`, progress: null });
+
+  it("puts both kinds in one list, newest first", () => {
+    const list = mergeJobLists<{ id: string; kind: string; status: string; createdAt: number }>([image("c", 30), image("a", 10)], [summary("d", 40), summary("b", 20)]);
+    expect(list.map((j) => j.id)).toEqual(["d", "c", "b", "a"]);
+    expect(mergeJobLists([image("c", 30)], []).map((j) => j.id)).toEqual(["c"]);
+  });
+
+  it("shows running jobs before ended ones in the queue, and no finished ones", () => {
+    const failed = Array.from({ length: 5 }, (_, i) => summary(`f${i}`, 100 - i, "failed"));
+    const list = [...failed, image("done", 50), image("run", 10, "running"), image("wait", 5, "queued")];
+    expect(queueJobs(list, 3).map((j) => j.id)).toEqual(["run", "wait", "f0"]);
+  });
+
+  it("reads the list again on summary events and when a meeting is deleted", () => {
+    const ev = (more: Record<string, unknown>) => summaryJobEvent({ meetingId: "m1", ...more });
+    expect(ev({ kind: "summary", state: "running", part: 3, parts: 4 })).toEqual({ meetingId: "m1", progress: 0.5 });
+    // one model call: how far it is, is not known
+    expect(ev({ kind: "summary", state: "running", part: 1, parts: 1 })).toEqual({ meetingId: "m1", progress: null });
+    expect(ev({ kind: "summary", state: "done", part: 0, parts: 0 })).toEqual({ meetingId: "m1", progress: null });
+    expect(ev({ kind: "changed", reason: "deleted" })).toEqual({ meetingId: "m1", progress: null });
+    expect(ev({ kind: "changed", reason: "updated" })).toBeNull();
+    expect(summaryJobEvent({ kind: "summary", state: "done" })).toBeNull();
+  });
+
+  it("gives a running summary the progress of its events", () => {
+    const [run, ended, media] = withSummaryProgress<{ id: string; kind: string; status: string; createdAt: number; meetingId?: string; progress?: number | null }>([summary("a", 1), summary("b", 2, "failed"), image("c", 3, "running")], { "m-a": 0.5, "m-b": 0.9 });
+    expect(run?.progress).toBe(0.5);
+    expect(ended?.progress).toBeNull();
+    expect(media).toEqual(image("c", 3, "running"));
+  });
+
+  it("stops a summary by its meeting and a media job by its id", () => {
+    expect(cancelCall({ id: "j1", kind: "summary", meetingId: "m1" })).toEqual(["polymind.meetings.cancelSummary", { id: "m1" }]);
+    expect(cancelCall({ id: "j2", kind: "image" })).toEqual(["polymind.media.cancel", { jobId: "j2" }]);
+  });
+
+  it("asks only a server that knows the list", () => {
+    expect(listsSummaryJobs(["polymind.media.jobs", "polymind.meetings.jobs"])).toBe(true);
+    expect(listsSummaryJobs(["polymind.media.jobs"])).toBe(false);
+    expect(listsSummaryJobs(undefined)).toBe(false);
+  });
+
+  it("names the kind, the missing model and the details in both languages", () => {
+    const texts = () => (["media.summary", "media.modelAuto", "media.openMeeting", "media.jobErr.details"] as const).map((k) => ps(k));
+    expect(texts()).toEqual(["Summary", "Automatic choice", "Open meeting", "Technical details"]);
+    locale.value = "tr";
+    expect(texts()).toEqual(["Özet", "Otomatik seçim", "Toplantıyı aç", "Teknik ayrıntı"]);
+    locale.value = "en";
+  });
+
+  it("is what the panel uses", () => {
+    const panel = readFileSync(new URL("./media-panel.tsx", import.meta.url), "utf8");
+    expect(panel).toContain('gw.call<{ jobs: Job[] }>("polymind.meetings.jobs"');
+    expect(panel).toContain('event === "polymind.meetings.event" ? summaryJobEvent(payload) : null');
+    expect(panel).toContain("mergeJobLists(jobs(), withSummaryProgress(summaries(), summaryProgress()))");
+    expect(panel).toContain("gw.call(...cancelCall(job))");
   });
 });
 

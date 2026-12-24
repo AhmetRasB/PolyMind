@@ -85,6 +85,7 @@ export const CORE_GATEWAY_METHOD_SPECS = [
   ["talk.client.toolCall", "talk", "operator.talk", "<=2026.7"],
   ["talk.client.steer", "talk", "operator.talk", "<=2026.7"],
   ["talk.session.create", "talk", "operator.talk", "<=2026.7"],
+  ["talk.session.resume", "talk", "operator.talk", "<=2026.7"],
   ["talk.session.appendAudio", "talk", "operator.talk", "<=2026.7"],
   ["talk.session.cancelOutput", "talk", "operator.talk", "<=2026.7"],
   ["talk.session.acknowledgeMark", "talk", "operator.talk", "<=2026.7"],

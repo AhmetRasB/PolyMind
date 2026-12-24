@@ -4,6 +4,7 @@ import type { extractQueryTerms } from "../../../../src/shared/usage-query.js";
 import type { OverlayPlacement } from "../../components/overlay-anchor.ts";
 import { t } from "../../lib/reactive/i18n.ts";
 import { setQueryTokensForKey } from "./query.ts";
+import { usageSourceLabel } from "./source-label.ts"; // POLYMIND
 import { UsageValuePicker, type UsageValueOption } from "./view-value-picker.tsx";
 
 export type UsageQueryFilterKey = "channel" | "provider" | "model" | "tool";
@@ -23,18 +24,24 @@ export function usageQueryFieldOptions(
   options: readonly string[],
   counts: Readonly<Record<string, number>> | undefined,
   selected: readonly string[],
+  labelOf: (value: string) => string = (value) => value, // POLYMIND
 ): UsageValueOption[] {
   const known = new Set(options.map((value) => normalizeLowercaseStringOrEmpty(value)));
   return [
     ...options.map((value) => ({
       value,
-      label: value,
+      label: labelOf(value),
       count: counts && Object.hasOwn(counts, value) ? counts[value] : undefined,
     })),
     ...selected
       .filter((value) => !known.has(normalizeLowercaseStringOrEmpty(value)))
-      .map((value) => ({ value, label: value })),
+      .map((value) => ({ value, label: labelOf(value) })),
   ];
+}
+
+/** POLYMIND: how the values of a filter are shown; the value itself stays in the query. */
+export function usageQueryValueLabel(filterKey: UsageQueryFilterKey): ((value: string) => string) | undefined {
+  return filterKey === "channel" ? usageSourceLabel : undefined;
 }
 
 export function toggleUsageQueryValue(
@@ -72,7 +79,7 @@ export function UsageQueryFilter(props: {
     () => new Set(selected().map((value) => normalizeLowercaseStringOrEmpty(value))),
   );
   const options = createMemo(() =>
-    usageQueryFieldOptions(props.options ?? [], props.counts, selected()),
+    usageQueryFieldOptions(props.options ?? [], props.counts, selected(), usageQueryValueLabel(props.filterKey)),
   );
   return (
     <UsageValuePicker

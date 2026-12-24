@@ -1035,7 +1035,7 @@ function InstallDialog(props: {
       >
         {(p) => (
           <>
-            <ReviewTarget of={p()} runLabel={ps("mcp.willRun")} />
+            <ReviewTarget of={p()} runLabel={ps(texts().run)} connectLabel={ps(texts().connect)} />
             <Show when={p().env.length > 0}>
               <div class="studio-env">
                 <ReviewLines lines={reviewLines(p().env, [])} />

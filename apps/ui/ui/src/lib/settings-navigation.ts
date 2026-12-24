@@ -9,6 +9,7 @@ import { pathForRoute, pluginSettingsIdFromPath, skillPageFromPath } from "../ap
 import type { NativeDeviceSettingsSnapshot } from "../app/native-device-settings.ts";
 import { askBrandLabel } from "../components/theme-brand-label.ts";
 import { i18n, t } from "../i18n/index.ts";
+import { isRouteAlias, ROUTE_ALIASES } from "../polymind/shell/route-gates.ts"; // POLYMIND: shell
 
 const SETTINGS_SUBPAGE_OWNER_ROUTES: Partial<
   Readonly<Record<NavigationRouteId, NavigationRouteId>>
@@ -20,6 +21,15 @@ const SETTINGS_SUBPAGE_OWNER_ROUTES: Partial<
 
 export function settingsNavigationOwnerRoute(routeId: NavigationRouteId): NavigationRouteId {
   return SETTINGS_SUBPAGE_OWNER_ROUTES[routeId] ?? routeId;
+}
+
+/**
+ * POLYMIND: the Settings menu item to highlight for a page. A route that only opens another page (route-gates.ts
+ * ROUTE_ALIASES) is not in the menu, so the item of the page it opens is highlighted (S2-36).
+ */
+export function settingsNavigationHighlightRoute(routeId: NavigationRouteId): NavigationRouteId {
+  const owner = settingsNavigationOwnerRoute(routeId);
+  return isRouteAlias(owner) ? ROUTE_ALIASES[owner as keyof typeof ROUTE_ALIASES][0] : owner;
 }
 
 function settingsParentRoute(

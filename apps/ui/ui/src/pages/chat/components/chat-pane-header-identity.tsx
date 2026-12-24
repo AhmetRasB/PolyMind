@@ -1,4 +1,4 @@
-import { Show, createMemo, onSettled } from "solid-js";
+import { Show, createEffect, createMemo, onSettled } from "solid-js";
 import { SessionColorDot } from "../../../components/session-color.tsx";
 import { GatewayStatus } from "../../../components/solid/gateway-status.tsx";
 import { Icon } from "../../../components/solid/icon.tsx";
@@ -17,6 +17,7 @@ import { registerEnglishCatalog, t } from "../../../lib/reactive/i18n.ts";
 import { isSessionTitlePending, resolveSessionTitleText } from "../../../lib/session-display.ts";
 import { nativeListener } from "../../../lib/solid-native-listener.ts";
 import type { ChatPaneHeaderProps } from "./chat-pane-header.types.ts";
+import { createRenameFocusReturn } from "./chat-pane-header-rename-focus.ts";
 import { ChatSessionPublicIndicator } from "./chat-session-sharing-shared.tsx";
 
 registerEnglishCatalog(registerChatSessionEnglish);
@@ -181,6 +182,16 @@ function SessionTitle(props: IdentityProps) {
 }
 
 function SessionCrumb(props: IdentityProps) {
+  let titleButton: HTMLButtonElement | undefined;
+  // POLYMIND (S2-123): the rename input leaves the page when it closes; keyboard focus goes back to the title button.
+  const renameFocus = createRenameFocusReturn(
+    () => titleButton,
+    () => Boolean(document.activeElement?.matches(".chat-pane__session-title-input")),
+  );
+  createEffect(
+    () => !props.mobileHost && props.editing,
+    (editing) => renameFocus.editingChanged(editing),
+  );
   return (
     <Show
       when={!props.mobileHost && props.editing}
@@ -192,6 +203,7 @@ function SessionCrumb(props: IdentityProps) {
           }
           fallback={
             <button
+              ref={(element) => (titleButton = element)}
               class={
                 props.mobileHost
                   ? "mobile-header__title"
@@ -220,7 +232,11 @@ function SessionCrumb(props: IdentityProps) {
         </Show>
       }
     >
-      <SessionRenameInput {...props} />
+      <SessionRenameInput
+        {...props}
+        onCommitRename={() => renameFocus.close(props.onCommitRename)}
+        onCancelRename={() => renameFocus.close(props.onCancelRename)}
+      />
     </Show>
   );
 }

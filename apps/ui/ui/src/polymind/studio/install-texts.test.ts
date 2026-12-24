@@ -44,6 +44,17 @@ describe("the install review of a catalog server", () => {
     expect(button({ transport: "http" })).toBe("Install and connect");
   });
 
+  it("does not say that a switched-off server runs or connects now", () => {
+    const labels = (p: Parameters<typeof installTexts>[0]) => [ps(installTexts(p).run), ps(installTexts(p).connect)];
+    const off = { ...stdio, enabled: false };
+    expect(labels(stdio)).toEqual(["This command will run", "Polymind will connect to"]);
+    expect(labels({ transport: "http" })).toEqual(labels(stdio));
+    expect(labels(off)).toEqual(["This command runs when you switch it on", "Polymind connects to this address when you switch it on"]);
+    locale.value = "tr";
+    expect(labels(off)).toEqual(["Bu komut, siz açtığınızda çalışır", "Polymind bu adrese, siz açtığınızda bağlanır"]);
+    expect(panel).toContain("<ReviewTarget of={p()} runLabel={ps(texts().run)} connectLabel={ps(texts().connect)} />");
+  });
+
   it("is what the dialog shows", () => {
     const dialog = panel.slice(panel.indexOf("function InstallDialog("), panel.indexOf("function ImportDialog("));
     expect(dialog).toContain("const texts = () => installTexts(preview() ?? e());");

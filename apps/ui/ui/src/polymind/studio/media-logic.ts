@@ -56,6 +56,63 @@ export function mergeJobSnapshot<T extends JobLike>(prev: readonly T[], snapshot
   return snapshot.map((j) => newerJob(known.get(j.id), j));
 }
 
+// ------------------------------------------------------------------ meeting summaries
+
+/** Most summary jobs the server lists. */
+export const SUMMARY_WINDOW = 100;
+
+type DatedJob = JobLike & { kind: string; createdAt: number; meetingId?: string; progress?: number | null };
+
+/** Media jobs and summary jobs as one list, newest first. */
+export function mergeJobLists<T extends DatedJob>(media: readonly T[], summaries: readonly T[]): T[] {
+  return summaries.length === 0 ? [...media] : [...media, ...summaries].sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/**
+ * The jobs of the Queue section: what waits or runs first, so that older failures (a summary cannot be removed from
+ * the list) never hide it, then what failed or was cancelled.
+ */
+export function queueJobs<T extends JobLike>(jobs: readonly T[], max: number): T[] {
+  const active = jobs.filter((j) => (STATUS_RANK[j.status] ?? 0) < 2);
+  const ended = jobs.filter((j) => j.status === "failed" || j.status === "cancelled");
+  return [...active, ...ended].slice(0, max);
+}
+
+/** True when the server lists summary jobs (an older one does not know the method). */
+export function listsSummaryJobs(methods: unknown): boolean {
+  return Array.isArray(methods) && methods.includes("polymind.meetings.jobs");
+}
+
+/**
+ * A `polymind.meetings.event` after which the summary jobs are read again: a summary went on or ended (`progress` is
+ * the part that is done, null when that is not known), or a meeting was deleted with its jobs. Null for any other.
+ */
+export function summaryJobEvent(payload: Record<string, unknown>): { meetingId: string; progress: number | null } | null {
+  const { kind, meetingId, reason, state, part, parts } = payload;
+  if (typeof meetingId !== "string" || (kind !== "summary" && !(kind === "changed" && reason === "deleted"))) {
+    return null;
+  }
+  // "part 3 of 9" means that two of nine are done
+  const known = kind === "summary" && state === "running" && typeof part === "number" && typeof parts === "number" && parts > 1 && part >= 1;
+  return { meetingId, progress: known ? Math.min(1, (part - 1) / parts) : null };
+}
+
+/** The list does not say how far a running summary is; its events do (`progress`, by meeting). */
+export function withSummaryProgress<T extends DatedJob>(jobs: readonly T[], progress: Readonly<Record<string, number | null>>): T[] {
+  return jobs.map((j) =>
+    j.kind === "summary" && j.status === "running" && j.meetingId !== undefined
+      ? { ...j, progress: progress[j.meetingId] ?? null }
+      : j,
+  );
+}
+
+/** The call that stops a job: a summary is stopped by its meeting. */
+export function cancelCall(job: { id: string; kind: string; meetingId?: string }): [method: string, params: Record<string, unknown>] {
+  return job.kind === "summary"
+    ? ["polymind.meetings.cancelSummary", { id: job.meetingId }]
+    : ["polymind.media.cancel", { jobId: job.id }];
+}
+
 /** The error the server stores for a job that was running when the app closed (shown translated). */
 export function isInterruptedJobError(error: string | null | undefined): boolean {
   return typeof error === "string" && error.startsWith("interrupted (the app was closed");

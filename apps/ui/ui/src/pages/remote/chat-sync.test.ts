@@ -70,6 +70,24 @@ describe("loading the history of an open chat", () => {
     expect(texts(m)).toEqual(["sent", "queued", "open"]);
     expect(m.lines[1]?.state).toBe("sending");
   });
+
+  it("keeps the notices of the running reply, above it and once", () => {
+    const notice = (runId: string, seq: number, message: string) => ["agent", { sessionKey: K, runId, seq, stream: "notice", data: { phase: "warning", message } }] as const;
+    const m = new ChatModel(K);
+    m.apply(...notice("r0", 1, "old run"));
+    m.apply(...notice("r1", 2, "switched"));
+    m.apply(...chat("r1", "delta", reply("", "Hel")));
+    const loaded = { messages: [user("u1", "hi")], inFlightRun: { runId: "r1", text: "Hello", textThroughEventSeq: 5 } };
+    // the second notice came while the history was loading, and a part of the reply too
+    applyHistory(m, loaded, [notice("r1", 2, "switched"), notice("r1", 4, "slow")], none);
+    expect(texts(m)).toEqual(["hi", "switched", "slow", "Hello"]);
+    // a second reload, before the reply has any text, changes nothing
+    applyHistory(m, { ...loaded, inFlightRun: { runId: "r1" } }, [], none);
+    expect(texts(m)).toEqual(["hi", "switched", "slow"]);
+    // the reply is over: its notices are not part of the transcript
+    applyHistory(m, { messages: [user("u1", "hi"), reply("a1", "Hello")] }, [], none);
+    expect(texts(m)).toEqual(["hi", "Hello"]);
+  });
 });
 
 describe("the open chat page", () => {
@@ -120,6 +138,23 @@ describe("the open chat page", () => {
     t.emit("sessions.changed", { sessionKey: K, sessionId: "s-1", reason: "run-end" });
     await new Promise((resolve) => setImmediate(resolve));
     expect(t.answers).toHaveLength(3);
+    t.page.dispose();
+  });
+
+  it("shows the notices of a run as the computer words them", async () => {
+    const t = await mount();
+    await vi.waitFor(() => expect(t.answers).toHaveLength(1));
+    const notice = (seq: number, phase: string, message: string) => ["agent", { sessionKey: K, runId: "r1", seq, stream: "notice", data: { phase, message } }] as const;
+    // one comes while the history loads, one after it
+    t.emit(...notice(1, "warning", "Model yanıt vermedi, başka modele geçildi."));
+    t.answers[0]!({ sessionId: "s", messages: [user("u1", "hi")] });
+    await vi.waitFor(() => expect(t.shown()).toEqual(["hi", "Model yanıt vermedi, başka modele geçildi."]));
+    t.emit(...notice(2, "info", "<b>Bilgi</b>"));
+    const lines = [...t.page.el.querySelectorAll('[data-testid="run-notice"]')];
+    expect(lines.map((el) => [el.className, el.textContent])).toEqual([
+      ["r-banner warn", "Model yanıt vermedi, başka modele geçildi."],
+      ["r-muted", "<b>Bilgi</b>"],
+    ]);
     t.page.dispose();
   });
 });

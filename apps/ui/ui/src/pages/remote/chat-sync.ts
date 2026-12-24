@@ -43,10 +43,13 @@ export function applyHistory(model: ChatModel, hist: ChatHistory | null | undefi
   const queued = new Set((hist?.pendingInputs?.items ?? []).map((i) => i?.runId));
   // An own message that is not in the transcript yet stays on screen while it waits.
   const waiting: ChatLine[] = model.lines.filter((l) => l.state === "sending" && !!l.runId && !stored.has(l.runId) && (unanswered.has(l.runId) || queued.has(l.runId)));
-  model.reset(linesFromHistory(messages as never));
   const run = hist?.inFlightRun;
+  // Notices are not part of the transcript: those of the reply being written stay, above it.
+  const notices = run?.runId ? model.lines.filter((l) => l.role === "notice" && l.runId === run.runId) : [];
+  model.reset(linesFromHistory(messages as never));
   if (run?.runId) {
     model.activeRunId = run.runId;
+    model.lines.push(...notices);
     if (run.text) model.lines.push({ key: `run:${run.runId}`, role: "assistant", text: run.text, state: "streaming", runId: run.runId });
   }
   model.lines.push(...waiting);

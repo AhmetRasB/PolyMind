@@ -40,7 +40,11 @@ type UpdatePreview = {
 };
 
 /** What a review says will run, and the address it connects to: an SSE server has both. */
-export function ReviewTarget(props: { of: { transport: string; runsProgram?: boolean; commandLine: string; url: string | null }; runLabel: string }) {
+export function ReviewTarget(props: {
+  of: { transport: string; runsProgram?: boolean; commandLine: string; url: string | null };
+  runLabel: string;
+  connectLabel?: string;
+}) {
   const runs = () => runsProgram(props.of);
   return (
     <>
@@ -52,7 +56,7 @@ export function ReviewTarget(props: { of: { transport: string; runsProgram?: boo
       </Show>
       <Show when={!runs() || props.of.url}>
         <div>
-          <p class="mcp-server-row__label">{ps("mcp.willConnect")}</p>
+          <p class="mcp-server-row__label">{props.connectLabel ?? ps("mcp.willConnect")}</p>
           <Code label={ps("mcp.url")}>{visibleText(props.of.url ?? props.of.commandLine)}</Code>
         </div>
       </Show>

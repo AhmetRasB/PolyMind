@@ -32,7 +32,10 @@ const CONNECTION_LOST: Text = [
   "The connection to Polymind was interrupted. It reconnects by itself; try again in a moment.",
   "Polymind ile bağlantı kesildi. Bağlantı kendiliğinden yeniden kurulur; birazdan yeniden deneyin.",
 ];
-// The server refuses a connection with close code 1013 when too many windows are connected (S2-78).
+// The server refuses a connection with close code 1013 and this reason when too many windows are connected (S2-78).
+// Another 1013 close ("slow consumer") is a lost connection like any other. The same check as
+// isTooManyConnectionsClose in api/gateway-connect-errors.ts, which imports this file.
+const TOO_MANY_WINDOWS_CLOSE = /^gateway closed \(1013\):\s*too many connections\s*$/i;
 const TOO_MANY_WINDOWS: Text = [
   "Too many Polymind windows are open. Close one, then try again.",
   "Çok fazla Polymind penceresi açık. Birini kapatıp yeniden deneyin.",
@@ -44,7 +47,7 @@ const pick = (text: Text, lang: ErrorLang) => (lang === "tr" ? text[1] : text[0]
 /** Transport errors: rewritten in every language. */
 const TRANSPORT: readonly (readonly [RegExp, Text])[] = [
   [/^(?:gateway not connected|not connected|gateway client stopped|gateway connection retired)\.?$/i, NOT_CONNECTED],
-  [/^gateway closed \(1013\)/i, TOO_MANY_WINDOWS],
+  [TOO_MANY_WINDOWS_CLOSE, TOO_MANY_WINDOWS],
   [/^gateway closed \(\d+\)/i, CONNECTION_LOST],
   [/^gateway transient pre-hello clean close$/i, CONNECTION_LOST],
   [/^gateway request aborted\b/i, ABORTED],
@@ -490,7 +493,8 @@ export function localizeErrorValue(error: unknown, lang: ErrorLang = getLocale()
   }
   const code = gatewayTransportErrorCode(error);
   if (code === "GATEWAY_CLOSED") {
-    return pick((error as { closeCode?: number }).closeCode === 1013 ? TOO_MANY_WINDOWS : CONNECTION_LOST, lang);
+    const { message } = error as { message?: unknown };
+    return pick(typeof message === "string" && TOO_MANY_WINDOWS_CLOSE.test(message) ? TOO_MANY_WINDOWS : CONNECTION_LOST, lang);
   }
   if (code) {
     return pick(NOT_CONNECTED, lang);

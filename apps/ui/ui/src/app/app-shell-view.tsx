@@ -538,6 +538,7 @@ export function ApplicationShell(props: {
                 onRetry={view().callbacks.retryGateway}
                 retryPending={isGatewayConnectionAttemptPending(view().gatewaySnapshot)}
                 hasFailedAttempt={view().gatewaySnapshot.offlineStable}
+                tooManyConnections={view().tooManyConnections}
                 reconnectAt={view().gatewaySnapshot.reconnectAt}
                 onReload={props.host.refreshControlUi}
               />

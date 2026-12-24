@@ -64,7 +64,7 @@ const en = {
   "mcp.noLogs": "No output yet.",
   "mcp.autoApprove": "Auto-approve",
   "mcp.autoApproveHint": "Tools switched on run without asking each time. Leave this off for tools that change things.",
-  "mcp.changedTools": "The server changed these tools after you approved them, so they ask again: {tools}. Review them, then approve again.",
+  "mcp.changedTools": "The server changed these tools, so they ask every time: {tools}. Review them, then approve again.",
   "mcp.approveChanged": "Approve again",
   "mcp.newTools": "New tools since you last looked: {tools}. They ask before every use until you turn on auto-approve.",
   "mcp.newToolsOk": "Got it",
@@ -90,6 +90,8 @@ const en = {
   "mcp.reviewShowsSecrets": "Passwords and keys are shown in full on this screen, so you see exactly what will run. The server list hides them.",
   "mcp.willRun": "This command will run",
   "mcp.willConnect": "Polymind will connect to",
+  "mcp.runsWhenOn": "This command runs when you switch it on",
+  "mcp.connectsWhenOn": "Polymind connects to this address when you switch it on",
   "mcp.confirmInstall": "Install and start",
   "mcp.confirmInstallRemote": "Install and connect",
   "mcp.back": "Back",
@@ -211,6 +213,9 @@ const en = {
   "media.speech": "Speech",
   "media.transcription": "Transcription",
   "media.music": "Music",
+  "media.summary": "Summary",
+  "media.modelAuto": "Automatic choice",
+  "media.openMeeting": "Open meeting",
   "media.prompt": "Prompt",
   "media.promptSpeech": "Text to speak",
   "media.promptPlaceholder": "Describe what you want to see",
@@ -291,7 +296,7 @@ const en = {
   "media.jobErr.refused": "The provider refused this request. Try a different prompt or size.",
   "media.jobErr.demo": "Demo mode: this model needs the internet, so it does not run here.",
   "media.jobErr.crashed": "The provider stopped unexpectedly.",
-  "media.jobErr.details": "Details from the provider",
+  "media.jobErr.details": "Technical details",
   "media.noUsableGeneric": "No {type} model is ready yet. Add a key for one of the providers in Accounts & models.",
   "media.openAccounts": "Open Accounts & models",
   "media.generateBlocked": "Add a key for the {type} model first (see above).",
@@ -429,7 +434,7 @@ const tr: Record<Key, string> = {
   "mcp.noLogs": "Henüz çıktı yok.",
   "mcp.autoApprove": "Otomatik onay",
   "mcp.autoApproveHint": "Açık araçlar her seferinde sormadan çalışır. Bir şeyleri değiştiren araçlarda kapalı bırakın.",
-  "mcp.changedTools": "Sunucu şu araçları siz onayladıktan sonra değiştirdi, bu yüzden yeniden soruyorlar: {tools}. İnceleyin, sonra yeniden onaylayın.",
+  "mcp.changedTools": "Sunucu şu araçları değiştirdi, bu yüzden her seferinde soruyorlar: {tools}. İnceleyin, sonra yeniden onaylayın.",
   "mcp.approveChanged": "Yeniden onayla",
   "mcp.newTools": "Son bakışınızdan sonra gelen yeni araçlar: {tools}. Otomatik onayı açana kadar her kullanımda sorarlar.",
   "mcp.newToolsOk": "Tamam",
@@ -455,6 +460,8 @@ const tr: Record<Key, string> = {
   "mcp.reviewShowsSecrets": "Parolalar ve anahtarlar bu ekranda tam gösterilir; böylece neyin çalışacağını aynen görürsünüz. Sunucu listesi onları gizler.",
   "mcp.willRun": "Şu komut çalışacak",
   "mcp.willConnect": "Polymind şuna bağlanacak",
+  "mcp.runsWhenOn": "Bu komut, siz açtığınızda çalışır",
+  "mcp.connectsWhenOn": "Polymind bu adrese, siz açtığınızda bağlanır",
   "mcp.confirmInstall": "Kur ve başlat",
   "mcp.confirmInstallRemote": "Kur ve bağlan",
   "mcp.back": "Geri",
@@ -576,6 +583,9 @@ const tr: Record<Key, string> = {
   "media.speech": "Seslendirme",
   "media.transcription": "Yazıya döküm",
   "media.music": "Müzik",
+  "media.summary": "Özet",
+  "media.modelAuto": "Otomatik seçim",
+  "media.openMeeting": "Toplantıyı aç",
   "media.prompt": "İstem",
   "media.promptSpeech": "Okunacak metin",
   "media.promptPlaceholder": "Görmek istediğinizi anlatın",
@@ -656,7 +666,7 @@ const tr: Record<Key, string> = {
   "media.jobErr.refused": "Sağlayıcı bu isteği reddetti. Farklı bir istem ya da boyut deneyin.",
   "media.jobErr.demo": "Demo modu: bu model internet gerektirdiği için burada çalışmaz.",
   "media.jobErr.crashed": "Sağlayıcı beklenmedik şekilde durdu.",
-  "media.jobErr.details": "Sağlayıcının verdiği ayrıntı",
+  "media.jobErr.details": "Teknik ayrıntı",
   "media.noUsableGeneric": "{type} için hazır model yok. Hesaplar ve modeller bölümünden sağlayıcılardan biri için anahtar ekleyin.",
   "media.openAccounts": "Hesaplar ve modellere git",
   "media.generateBlocked": "Önce {type} modeli için bir anahtar ekleyin (yukarıya bakın).",
@@ -749,11 +759,18 @@ export function ps(key: StudioKey, params?: Record<string, string | number>): st
  * What the install review of a catalog server says, by what installing does: it starts a program here, connects to an
  * address, or neither because the server is saved switched off. Older servers do not say `enabled`: they start it.
  */
-export function installTexts(p: { transport: string; runsProgram?: boolean; enabled?: boolean }): { lead: StudioKey; button: StudioKey } {
+export function installTexts(p: { transport: string; runsProgram?: boolean; enabled?: boolean }): {
+  lead: StudioKey;
+  button: StudioKey;
+  /** The labels above the command and above the address. */
+  run: StudioKey;
+  connect: StudioKey;
+} {
   if (p.enabled === false) {
-    return { lead: "mcp.installLeadOff", button: "mcp.install" };
+    return { lead: "mcp.installLeadOff", button: "mcp.install", run: "mcp.runsWhenOn", connect: "mcp.connectsWhenOn" };
   }
+  const now = { run: "mcp.willRun", connect: "mcp.willConnect" } as const;
   return runsProgram(p)
-    ? { lead: "mcp.installLead", button: "mcp.confirmInstall" }
-    : { lead: "mcp.installLeadRemote", button: "mcp.confirmInstallRemote" };
+    ? { lead: "mcp.installLead", button: "mcp.confirmInstall", ...now }
+    : { lead: "mcp.installLeadRemote", button: "mcp.confirmInstallRemote", ...now };
 }

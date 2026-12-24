@@ -1,3 +1,4 @@
+import { isTooManyConnectionsFailure } from "../api/gateway-connect-errors.ts"; // POLYMIND
 import { councilRouteEnabled } from "../polymind/council/gating.ts"; // POLYMIND: council
 import { localRouteEnabled } from "../polymind/local/gating.ts"; // POLYMIND: local
 import { skillPacksRouteEnabled } from "../polymind/skills/gating.ts"; // POLYMIND: skills
@@ -162,7 +163,11 @@ export function readShellView(host: ShellViewHost) {
           tab.placement === "route:workboard",
       ));
   const nativeEmbed = isNativeEmbedHost();
-  const initialGatewayConnection = host.initialConnectionPending;
+  // POLYMIND (S2-78): a window that never got in says why, also when it started with saved content.
+  const tooManyConnections = isTooManyConnectionsFailure(gatewaySnapshot);
+  const initialGatewayConnection =
+    host.initialConnectionPending ||
+    (tooManyConnections && gatewaySnapshot.phase === "connecting" && !nativeEmbed);
   const embedSettingsRoot = nativeEmbed && activeRoute === "settings";
   const settingsRoute = isSettingsTakeover(
     activeRoute,
@@ -425,6 +430,7 @@ export function readShellView(host: ShellViewHost) {
     nowMs: Date.now(),
     routeReady: host.routeState.routeId !== undefined || host.routeState.routeFailed,
     initialGatewayConnection,
+    tooManyConnections,
     browserRestoreWidth,
     contentStyle: shellContentStyle({
       newSession: activeRoute === "new-session",

@@ -156,6 +156,52 @@ describe("what a delete changed besides", () => {
     expect(done.text).toBe("“Speedy” was deleted. Plan mode uses the default model again.");
   });
 
+  const using = { automationsUsing: ["Nightly"], channelsUsing: ["Team"], templatesUsing: ["Report"], agentsUsing: ["Writer", "Coder"] };
+
+  it("names what still uses the models of a deleted provider, the council too", async () => {
+    const answer = { deleted: true, defaultsReset: [], ...using, councilProjectsUsing: ["Default council roles", "Site"], councilPinsUsing: ["Codex"] };
+    const en = await remove(answer, (S) => S.deleteCustom("lab", "Lab"));
+    expect(en.text).toBe(
+      "“Lab” was deleted. These automations still use its models; pick another model for them: Nightly. " +
+        "These channels still use its models; pick another model for them: Team. " +
+        "These templates still use its models; pick another model for them: Report. " +
+        "These agents still use its models; pick another model for them: Writer, Coder. " +
+        "Council roles still use its models; pick another model for the roles of: Default council roles, Site. " +
+        "These council agents are pinned to one of its models; check their model: Codex.",
+    );
+    locale.value = "tr";
+    const tr = await remove(answer, (S) => S.deleteCustom("lab", "Lab"));
+    locale.value = "en";
+    expect(tr.text).toBe(
+      "“Lab” silindi. Bu otomasyonlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: Nightly. " +
+        "Bu kanallar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: Team. " +
+        "Bu şablonlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: Report. " +
+        "Bu ajanlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: Writer, Coder. " +
+        "Konsey rolleri hâlâ onun modellerini kullanıyor; şunların rolleri için başka bir model seçin: Default council roles, Site. " +
+        "Bu konsey ajanları onun modellerinden birine sabitlenmiş; modellerini kontrol edin: Codex.",
+    );
+  });
+
+  it("speaks of the preset, not of its models, after a preset is deleted", async () => {
+    const answer = { deleted: true, defaultsReset: [], ...using };
+    const en = await remove(answer, (S) => S.deletePreset("speedy", "Speedy"));
+    expect(en.text).toBe(
+      "“Speedy” was deleted. These automations still use this preset; pick a model for them: Nightly. " +
+        "These channels still use this preset; pick a model for them: Team. " +
+        "These templates still use this preset; pick a model for them: Report. " +
+        "These agents still use this preset; pick a model for them: Writer, Coder.",
+    );
+    locale.value = "tr";
+    const tr = await remove(answer, (S) => S.deletePreset("speedy", "Speedy"));
+    locale.value = "en";
+    expect(tr.text).toBe(
+      "“Speedy” silindi. Bu otomasyonlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: Nightly. " +
+        "Bu kanallar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: Team. " +
+        "Bu şablonlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: Report. " +
+        "Bu ajanlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: Writer, Coder.",
+    );
+  });
+
   it("is not told when nothing else changed", async () => {
     expect((await remove({ deleted: true, defaultsReset: [] }, (S) => S.deleteCustom("lab", "Lab"))).text).toBeNull();
     // an older server

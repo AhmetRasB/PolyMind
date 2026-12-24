@@ -5,6 +5,7 @@ import {
 } from "../../../packages/gateway-protocol/src/connect-error-details.js";
 import { roleScopesAllow } from "../../../src/shared/operator-scope-compat.js";
 import type { BROWSER_WEBSOCKET_SECURITY_ERROR_CODE } from "../api/gateway-browser-socket.ts";
+import { isTooManyConnectionsFailure } from "../api/gateway-connect-errors.ts"; // POLYMIND: shell
 import {
   redactLoginFailureError,
   resolveAuthHintKind,
@@ -219,6 +220,16 @@ function resolveUpstreamLoginFailureFeedback(
   const lastErrorCode = params.lastErrorCode ?? null;
   const lower = normalizeLowercaseStringOrEmpty(rawError);
   const host = formatGatewayHost(params.gatewayUrl);
+
+  // POLYMIND (S2-78): the same text as the connection screen.
+  if (isTooManyConnectionsFailure(params)) {
+    return buildFeedback(rawError, "connection.workspace.tooManyWindows", {
+      kind: "busy",
+      tone: "warn",
+      summaryKey: "description",
+      stepKeys: [],
+    });
+  }
 
   if (lastErrorCode === "GATEWAY_BUSY" && params.reconnectPending) {
     return buildFeedback(rawError, "login.failure.busy", {

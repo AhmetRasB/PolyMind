@@ -164,11 +164,13 @@ export class ComposerDictationOwner extends EventTarget {
       this.options.sessionKey !== options.sessionKey ||
       this.options.draftKey !== options.draftKey
     ) {
-      if (this.options.client?.connected === false) {
-        this.session?.markGatewayDisconnected();
-        this.commits?.markGatewayDisconnected();
+      if (!this.moveToClient(options)) {
+        if (this.options.client?.connected === false) {
+          this.session?.markGatewayDisconnected();
+          this.commits?.markGatewayDisconnected();
+        }
+        this.cancel(true);
       }
-      this.cancel(true);
     }
     const disconnected = this.options.connected && !options.connected;
     this.options = options;
@@ -186,6 +188,17 @@ export class ComposerDictationOwner extends EventTarget {
     if (this.phase === "stopping") {
       return;
     }
+    // POLYMIND: only the connection is missing. The recording goes on and is sent when it is back.
+    if (
+      this.phase !== "idle" &&
+      !options.connected &&
+      options.enabled &&
+      !options.realtimeTalkActive &&
+      this.session?.resumable
+    ) {
+      this.session.markGatewayDisconnected();
+      return;
+    }
     if (this.phase !== "idle" && !this.canStart()) {
       const keepFinal = this.active && !options.connected;
       const recovering = Boolean(this.session?.recoveryRecordingId);
@@ -198,6 +211,19 @@ export class ComposerDictationOwner extends EventTarget {
         });
       }
     }
+  }
+
+  /** POLYMIND: a reconnect can bring a new client for the same draft: recordings go on over it. */
+  private moveToClient(next: ComposerDictationOwnerOptions): boolean {
+    const { client } = next;
+    return (
+      client !== null &&
+      this.options.sessionKey === next.sessionKey &&
+      this.options.draftKey === next.draftKey &&
+      (this.phase !== "idle" || this.transcribing) &&
+      (this.phase === "idle" || this.session?.moveTo(client) === true) &&
+      (!this.commits || this.commits.moveTo(client))
+    );
   }
 
   dispose(): void {

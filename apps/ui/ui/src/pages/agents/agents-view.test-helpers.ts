@@ -1,5 +1,4 @@
 import type { CronJob } from "../../api/types.ts";
-import { agentRoster } from "../../e2e/agent-roster.test-support.ts";
 import { githubIdentityViewFixture } from "../../features/github-connections/github-identity.test-support.ts";
 import { resolveAgentSettingsAccess } from "../../lib/agents/settings-access.ts";
 import { createInitialCronState } from "../../lib/cron/index.ts";
@@ -30,7 +29,15 @@ export function createAgentViewTestProps(
 ): AgentsViewProps {
   const retired = Promise.withResolvers<void>().promise;
   const data: ReturnType<AgentsViewProps["readData"]> = {
-    agentsList: agentRoster({ alpha: "Alpha", beta: "Beta" }, "alpha", "per-sender"),
+    agentsList: {
+      defaultId: "alpha",
+      mainKey: "main",
+      scope: "per-sender",
+      agents: [
+        { id: "alpha", name: "Alpha" },
+        { id: "beta", name: "Beta" },
+      ],
+    } as never,
     agentsSelectedId: "beta",
     agentsPanel: "overview",
     requestGeneration: 0,
@@ -82,6 +89,7 @@ export function createAgentViewTestProps(
       canCreateAgent: true,
       canPatchConfig: true,
       canUpdateConfig: true,
+      agentProfilesReadOnly: false,
       canUpdateIdentity: true,
       canWriteFiles: true,
       canRunCron: true,
@@ -180,6 +188,7 @@ export function createAgentViewTestProps(
     onOpenMemoryImport: () => undefined,
     onOpenMemorySettings: () => undefined,
     onOpenAgentDefaults: () => undefined,
+    onOpenRelatedSettings: () => undefined,
     ...overrides,
   };
 }

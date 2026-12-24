@@ -14,7 +14,9 @@ import {
   type StudioGateway,
 } from "./api.ts";
 import { ps, type StudioKey } from "./i18n.ts";
+import { localizeServerText } from "../meetings/server-i18n.ts";
 import {
+  cancelCall,
   clampDuration,
   effectiveOption,
   fillDefaultPicks,
@@ -23,15 +25,21 @@ import {
   jobErrorReason,
   languageName,
   languageOptions,
+  listsSummaryJobs,
   mediaRequestErrorCode,
+  mergeJobLists,
   mergeJobSnapshot,
   newerJob,
   prependJobs,
   promptFor,
+  queueJobs,
   retryParams,
   runnablePicks,
   sizeRequests,
+  SUMMARY_WINDOW,
+  summaryJobEvent,
   withPrompt,
+  withSummaryProgress,
 } from "./media-logic.ts";
 import { Badge, ErrorNote, Field } from "./ui.tsx";
 
@@ -78,11 +86,17 @@ type Asset = {
   durationSecs?: number | null;
   text?: string | null;
 };
+type JobKind = Kind | "summary";
+/** A media job, or the summary of a meeting (`polymind.meetings.jobs` answers with the same fields). */
 type Job = {
   id: string;
-  batchId: string;
-  kind: Kind;
-  model: string;
+  batchId?: string;
+  kind: JobKind;
+  /** Only a summary has one. */
+  meetingId?: string;
+  /** Null for a summary while the automatic choice has not answered. */
+  model: string | null;
+  /** The title of the meeting for a summary. */
   prompt: string;
   status: "queued" | "running" | "succeeded" | "failed" | "cancelled";
   progress?: number | null;
@@ -92,7 +106,7 @@ type Job = {
   finishedAt?: number | null;
 };
 
-const kindLabel = (k: Kind) => ps(`media.${k}` as StudioKey);
+const kindLabel = (k: JobKind) => ps(`media.${k}` as StudioKey);
 
 /** Most jobs loaded and kept: failed or cancelled runs must not push finished pictures out of the gallery. */
 const JOB_WINDOW = 200;
@@ -109,9 +123,12 @@ function requestErrorText(e: unknown): string {
 }
 
 /** A failed job's error in the user's language; unknown texts are shown as they are. */
-function jobErrorText(error: string): string {
+function jobErrorText(job: Job, error: string): string {
   const reason = jobErrorReason(error);
-  return reason ? ps(`media.jobErr.${reason}` as StudioKey) : error;
+  if (reason) {
+    return ps(`media.jobErr.${reason}` as StudioKey);
+  }
+  return job.kind === "summary" ? localizeServerText(error, getLocale() === "tr" ? "tr" : "en") : error;
 }
 
 /** "Sana (no key)" already has a "No key needed" badge next to it: keep the name itself clean. */
@@ -121,6 +138,10 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   const gw = props.gateway;
   const [models, setModels] = createSignal<MediaModel[] | null>(null);
   const [jobs, setJobs] = createSignal<Job[]>([]);
+  // summaries of meetings are not media jobs: they have a list, events and a cancel of their own
+  const [summaries, setSummaries] = createSignal<Job[]>([]);
+  const [summaryProgress, setSummaryProgress] = createSignal<Record<string, number | null>>({});
+  const [summariesError, setSummariesError] = createSignal<string | null>(null);
   // the model list and the job list load separately: one succeeding must not hide the other's failure
   const [modelsError, setModelsError] = createSignal<string | null>(null);
   const [jobsError, setJobsError] = createSignal<string | null>(null);
@@ -169,16 +190,42 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
       setJobsError(errorMessage(e));
     }
   }
+  let summaryRead = 0;
+  async function loadSummaries() {
+    if (!listsSummaryJobs(gw.app.gateway.snapshot.hello?.features?.methods)) {
+      return;
+    }
+    // events follow each other quickly: only the newest answer counts
+    const read = ++summaryRead;
+    try {
+      const res = await gw.call<{ jobs: Job[] }>("polymind.meetings.jobs", { limit: SUMMARY_WINDOW });
+      if (read === summaryRead) {
+        setSummaries(res.jobs);
+        setSummariesError(null);
+      }
+    } catch (e) {
+      if (read === summaryRead) {
+        setSummariesError(errorMessage(e));
+      }
+    }
+  }
   createEffect(
     () => gw.revision(),
     () => {
       if (gw.connected()) {
         void loadModels();
         void loadJobs();
+        void loadSummaries();
       }
     },
   );
   gw.onEvent((event, payload) => {
+    const summary = event === "polymind.meetings.event" ? summaryJobEvent(payload) : null;
+    if (summary) {
+      setSummaryProgress((prev) => ({ ...prev, [summary.meetingId]: summary.progress }));
+      void loadSummaries();
+      return;
+    }
     if (event !== "polymind.media.job" || typeof payload.id !== "string") {
       return;
     }
@@ -347,24 +394,33 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
     }
   }
 
-  const queue = createMemo(() => jobs().filter((j) => j.status !== "succeeded").slice(0, 12));
-  const results = createMemo(() => jobs().filter((j) => j.status === "succeeded"));
-  const cancel = async (id: string) => {
+  const allJobs = createMemo(() => mergeJobLists(jobs(), withSummaryProgress(summaries(), summaryProgress())));
+  const queue = createMemo(() => queueJobs(allJobs(), 12));
+  const results = createMemo(() => allJobs().filter((j) => j.status === "succeeded"));
+  const cancel = async (job: Job) => {
     try {
-      await gw.call("polymind.media.cancel", { jobId: id });
+      await gw.call(...cancelCall(job));
     } catch (e) {
       showToast({ message: ps("common.failed", { message: errorMessage(e) }), severity: "error" });
     }
+    if (job.kind === "summary") {
+      // it may have ended before the cancel arrived: then no event follows
+      void loadSummaries();
+    }
   };
+  const openMeeting = (job: Job) =>
+    gw.app.navigate("meetings", { search: job.meetingId ? `?id=${encodeURIComponent(job.meetingId)}` : "" });
   // plain sets, not signals: a second click in the same tick must see the first one
   const retrying = new Set<string>();
   const retry = async (job: Job) => {
-    if (retrying.has(job.id)) {
+    const { kind, model, prompt: text } = job;
+    // a summary is written again on the page of its meeting
+    if (kind === "summary" || model === null || retrying.has(job.id)) {
       return;
     }
     retrying.add(job.id);
     try {
-      const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", retryParams(job));
+      const res = await gw.call<{ jobs: Job[] }>("polymind.media.generate", retryParams({ kind, model, prompt: text }));
       setJobs((prev) => prependJobs(prev, res.jobs));
       showToast({ message: ps("media.startedOne"), severity: "success" });
     } catch (e) {
@@ -418,10 +474,11 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
   return (
     <div class="studio-stack">
       <ErrorNote
-        message={modelsError() ?? jobsError()}
+        message={modelsError() ?? jobsError() ?? summariesError()}
         onRetry={() => {
           void loadModels();
           void loadJobs();
+          void loadSummaries();
         }}
       />
       <div class="studio-media">
@@ -639,7 +696,8 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
                     <JobRow
                       job={job()}
                       models={models() ?? []}
-                      onCancel={() => void cancel(job().id)}
+                      onCancel={() => void cancel(job())}
+                      onOpenMeeting={() => openMeeting(job())}
                       onRetry={() => void retry(job())}
                       onDelete={() => void remove(job())}
                     />
@@ -656,18 +714,23 @@ export function MediaPanel(props: { gateway: StudioGateway }) {
               <div class="studio-gallery">
                 <For each={results()} keyed={(j) => j.id}>
                   {(job) => (
-                    <For each={job().assets} keyed={(a) => a.path || job().id}>
-                      {(asset) => (
-                        <Tile
-                          gateway={gw}
-                          job={job()}
-                          asset={asset()}
-                          models={models() ?? []}
-                          onRetry={() => void retry(job())}
-                          onDelete={() => void remove(job())}
-                        />
-                      )}
-                    </For>
+                    <Show
+                      when={job().kind !== "summary"}
+                      fallback={<SummaryTile job={job()} models={models() ?? []} onOpenMeeting={() => openMeeting(job())} />}
+                    >
+                      <For each={job().assets} keyed={(a) => a.path || job().id}>
+                        {(asset) => (
+                          <Tile
+                            gateway={gw}
+                            job={job()}
+                            asset={asset()}
+                            models={models() ?? []}
+                            onRetry={() => void retry(job())}
+                            onDelete={() => void remove(job())}
+                          />
+                        )}
+                      </For>
+                    </Show>
                   )}
                 </For>
               </div>
@@ -747,12 +810,22 @@ function ModelOption(props: { model: MediaModel; checked: boolean; onToggle: () 
   );
 }
 
-function modelName(models: MediaModel[], id: string) {
+function modelName(models: MediaModel[], id: string | null) {
+  if (id === null) {
+    return ps("media.modelAuto");
+  }
   const hit = models.find((m) => m.id === id);
   return hit ? cleanName(hit.displayName) : id;
 }
 
-function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; onRetry: () => void; onDelete: () => void }) {
+function JobRow(props: {
+  job: Job;
+  models: MediaModel[];
+  onCancel: () => void;
+  onOpenMeeting: () => void;
+  onRetry: () => void;
+  onDelete: () => void;
+}) {
   const j = () => props.job;
   const active = () => j().status === "queued" || j().status === "running";
   const kind = () =>
@@ -772,7 +845,15 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; o
         <Show
           when={active()}
           fallback={
-            <>
+            // a summary is written again on the page of its meeting, and its job goes with the meeting
+            <Show
+              when={j().kind !== "summary"}
+              fallback={
+                <button type="button" class="btn btn--sm" onClick={() => props.onOpenMeeting()}>
+                  {ps("media.openMeeting")}
+                </button>
+              }
+            >
               <button type="button" class="btn btn--sm" onClick={() => props.onRetry()}>
                 {ps("media.retry")}
               </button>
@@ -785,7 +866,7 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; o
               >
                 <Icon name="x" />
               </button>
-            </>
+            </Show>
           }
         >
           <button type="button" class="btn btn--sm" onClick={() => props.onCancel()}>
@@ -799,7 +880,8 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; o
           role="progressbar"
           aria-valuemin="0"
           aria-valuemax="100"
-          aria-valuenow={Math.round((j().progress ?? 0) * 100)}
+          // left out while it is not known how far the job is
+          aria-valuenow={j().progress == null ? undefined : Math.round((j().progress ?? 0) * 100)}
         >
           <span style={{ "inline-size": `${Math.max(3, Math.round((j().progress ?? 0) * 100))}%` }} />
         </div>
@@ -807,11 +889,32 @@ function JobRow(props: { job: Job; models: MediaModel[]; onCancel: () => void; o
       <Show when={j().error}>
         {(message) => (
           <span class="studio-job__error" title={jobErrorReason(message()) ? `${ps("media.jobErr.details")}: ${message()}` : undefined}>
-            {jobErrorText(message())}
+            {jobErrorText(j(), message())}
           </span>
         )}
       </Show>
     </div>
+  );
+}
+
+/** A finished summary: its text is on the page of the meeting, so there is nothing to preview, run again or delete. */
+function SummaryTile(props: { job: Job; models: MediaModel[]; onOpenMeeting: () => void }) {
+  return (
+    <figure class="studio-tile" style={{ margin: 0 }}>
+      <figcaption class="studio-tile__meta">
+        <span class="studio-tile__prompt" title={props.job.prompt}>
+          {props.job.prompt || kindLabel(props.job.kind)}
+        </span>
+        <span class="studio-tile__sub">
+          {kindLabel(props.job.kind)} · {modelName(props.models, props.job.model)}
+        </span>
+      </figcaption>
+      <div class="studio-tile__actions">
+        <button type="button" class="btn btn--sm btn--ghost" onClick={() => props.onOpenMeeting()}>
+          {ps("media.openMeeting")}
+        </button>
+      </div>
+    </figure>
   );
 }
 

@@ -38,7 +38,7 @@ import { normalizeAgentId } from "../lib/sessions/session-key.ts";
 import {
   createSettingsSearchTextMatcher,
   settingsNavigationLabelForRoute,
-  settingsNavigationOwnerRoute,
+  settingsNavigationHighlightRoute,
   settingsSearchTitleRank,
 } from "../lib/settings-navigation.ts";
 import type { AgentSelectOption } from "./agent-select-types.ts";
@@ -171,7 +171,7 @@ function SettingsNavigationItem(props: {
     props.tab
       ? props.sidebar.activePluginTab?.pluginId === props.tab.pluginId &&
         props.sidebar.activePluginTab?.id === props.tab.id
-      : settingsNavigationOwnerRoute(props.sidebar.activeRouteId) === props.routeId;
+      : settingsNavigationHighlightRoute(props.sidebar.activeRouteId) === props.routeId;
   const icon = () =>
     isIconName(props.tab?.icon) ? props.tab.icon : navigationIconForRoute(props.routeId);
   const navigate = () =>

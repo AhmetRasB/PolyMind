@@ -12,6 +12,7 @@ import {
 } from "@openclaw/gateway-client/browser";
 import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { isLoopbackHostname } from "../lib/gateway-locality.ts";
+import { localizeServerError } from "../polymind/common/server-errors.ts"; // POLYMIND: shell
 import {
   BROWSER_WEBSOCKET_SECURITY_ERROR_CODE,
   formatBrowserWebSocketConstructorError,
@@ -24,6 +25,34 @@ export type GatewayBrowserCloseInfo = {
   willRetry: boolean;
   busy?: boolean;
 };
+
+// POLYMIND (S2-78): the server refuses one window more than it takes with close 1013 and this reason. Other 1013
+// closes ("slow consumer") are not about the number of windows.
+const TOO_MANY_CONNECTIONS_CLOSE = "gateway closed (1013): too many connections";
+
+export function isTooManyConnectionsClose(code: number, reason: string): boolean {
+  return `gateway closed (${code}): ${reason.trim().toLowerCase()}` === TOO_MANY_CONNECTIONS_CLOSE;
+}
+
+/**
+ * What the gateway store publishes for such a close. The code is the one of a busy server on purpose: a code of its own
+ * would make a warm start delete the saved start record, and the other open windows then stop their connection.
+ */
+export function tooManyConnectionsFailure() {
+  return { lastError: localizeServerError(TOO_MANY_CONNECTIONS_CLOSE), lastErrorCode: "GATEWAY_BUSY" };
+}
+
+/** True when the last connection attempt failed because too many windows are open. */
+export function isTooManyConnectionsFailure(failure: {
+  lastError: string | null;
+  lastErrorCode?: string | null;
+}): boolean {
+  return (
+    failure.lastErrorCode === "GATEWAY_BUSY" &&
+    (failure.lastError === localizeServerError(TOO_MANY_CONNECTIONS_CLOSE, "en") ||
+      failure.lastError === localizeServerError(TOO_MANY_CONNECTIONS_CLOSE, "tr"))
+  );
+}
 
 export class GatewayRequestError extends GatewayProtocolRequestError {
   constructor(error: Partial<ErrorShape>) {

@@ -81,6 +81,7 @@ export function renderChat(app: App, nav: Nav, computerId: string): Page {
   // Very long messages are folded (a 200 KB message made a bubble 165,000 px tall); the keys the user unfolded stay open.
   const unfolded = new Set<string>();
   const drawLine = (l: ChatLine) => {
+    if (l.role === "notice") return h("div", { class: l.level === "warning" ? "r-banner warn" : "r-muted", "data-testid": "run-notice", "data-role": "notice" }, l.text);
     const folded = l.state === "streaming" || unfolded.has(l.key) ? null : foldedText(l.text);
     const more = folded !== null ? h("button", { class: "r-btn ghost r-more", type: "button", "data-testid": "show-all", onclick: () => (unfolded.add(l.key), drawMsgs()) }, tr("chat.showAll", { n: l.text.length.toLocaleString() })) : null;
     const failed = failureNote(l);

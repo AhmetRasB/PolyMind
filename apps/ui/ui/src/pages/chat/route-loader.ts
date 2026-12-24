@@ -30,6 +30,8 @@ import { sessionRouteHints } from "./route-draft.ts";
 import { loadCatalogShareRouteFromLocation } from "./route-loader-catalog-share.ts";
 import type { SessionRouteContext as ApplicationContext } from "./route-loader-context.ts";
 import {
+  isUnknownAgent,
+  missingAgentRouteData,
   missingSessionRouteData,
   querySessionReference,
 } from "./route-loader-session-reference.ts";
@@ -298,6 +300,12 @@ export async function loadChatRoute(
     if (preferenceDerived || !defaultsUsable) {
       await waitForGatewayClient(context.gateway, signal);
     }
+    // POLYMIND: a typed or old link to an agent that does not exist has no chat to open (S2-107).
+    const unknownAgent = await isUnknownAgent(context, target.agentId);
+    signal.throwIfAborted();
+    if (unknownAgent) {
+      return missingAgentRouteData(context, face);
+    }
     const sessionKey = mainSessionKey(context, target);
     const homeSnapshot = context.gateway.snapshot;
     if (homeSessionRequiresConfirmation(homeSnapshot)) {
@@ -400,6 +408,13 @@ export async function loadChatRoute(
     const canonicalLocation = defaultsKnown
       ? canonicalMainLocation(context, routeLocation, face, target.sessionKey)
       : null;
+    if (canonicalLocation) {
+      const unknownAgent = await isUnknownAgent(context, target.agentId);
+      signal.throwIfAborted();
+      if (unknownAgent) {
+        return missingAgentRouteData(context, face);
+      }
+    }
     const parsed = parseAgentSessionKey(target.sessionKey);
     const canonicalLocationReady =
       !defaultsKnown && parsed

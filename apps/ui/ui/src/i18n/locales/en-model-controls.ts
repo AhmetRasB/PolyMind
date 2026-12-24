@@ -67,6 +67,7 @@ const enModelControls = {
       switchWarning:
         "Switching re-sends the whole conversation to {new} with your next message, which uses more tokens. Long conversations may be summarized.",
       switchConfirm: "Switch model",
+      switchNotApplied: "Model not changed. Still using {current}.", // POLYMIND (S2-34)
       dontAskAgain: "Don’t ask again",
       searchModels: "Search models",
       noMatchingModels: "No models match your search",

@@ -18,6 +18,7 @@ import "../../components/tooltip.ts";
 import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentation.tsx";
 import type { ProviderUsageSummary } from "./data-types.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
+import { usageSourceLabel } from "./source-label.ts"; // POLYMIND
 import { usageRequestCountsText } from "./request-counts.ts"; // POLYMIND: stopped count (S2-103)
 import { formatDayLabel, formatUsageDecimal, formatUsagePercent, formatUsageTokens } from "./metrics.ts";
 import type { UsageInsightStats } from "./metrics.ts";
@@ -314,7 +315,7 @@ export function UsageInsights(props: {
     const topChannels = aggregates.byChannel
       .filter(used)
       .slice(0, 5)
-      .map((entry) => costAttribution(entry.channel, entry));
+      .map((entry) => costAttribution(usageSourceLabel(entry.channel), entry));
     const insightLists = [
       ["usage.overview.topModels", topModels, "usage.overview.noModelData"],
       ["usage.overview.topProviders", topProviders, "usage.overview.noProviderData"],

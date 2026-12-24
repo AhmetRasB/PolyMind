@@ -90,3 +90,31 @@ describe("approvals and scopes", () => {
     expect(capabilities(["operator.read", "operator.write", "operator.approvals"]).canApprove).toBe(true);
   });
 });
+
+describe("notices of a run (S2-204)", () => {
+  const notice = (seq: number, data: unknown, extra: object = {}) => ({ sessionKey: K, runId: "r1", seq, stream: "notice", data, ...extra });
+  const delta = (text: string) => ({ sessionKey: K, runId: "r1", state: "delta", message: { role: "assistant", content: text } });
+  it("shows a warning once, above the answer being written, and keeps it when the answer is done", () => {
+    const m = new ChatModel(K);
+    m.apply("chat", delta("Hel"));
+    const warning = notice(3, { phase: "warning", message: "Model değişti." });
+    expect(m.apply("agent", warning)).toBe(true);
+    expect(m.apply("agent", warning)).toBe(false);
+    m.apply("chat", { ...delta("Hello"), state: "final" });
+    expect(m.lines.map((l) => [l.role, l.text, l.level])).toEqual([["notice", "Model değişti.", "warning"], ["assistant", "Hello", undefined]]);
+  });
+  it("does not start or end a run, and takes information too", () => {
+    const m = new ChatModel(K);
+    expect(m.apply("agent", notice(0, { phase: "info", message: "Note" }))).toBe(true);
+    expect(m.activeRunId).toBeNull();
+    expect(m.lines[0]).toMatchObject({ role: "notice", level: "info", state: "done" });
+  });
+  it("ignores other chats, other streams, other phases and empty texts", () => {
+    const m = new ChatModel(K);
+    const ok = { phase: "warning", message: "x" };
+    for (const p of [notice(1, ok, { sessionKey: "agent:other:main" }), notice(1, ok, { stream: "tool" }), notice(1, { phase: "chat_error", message: "x" }), notice(1, { phase: "warning", message: " " }), notice(1, null)]) {
+      expect(m.apply("agent", p)).toBe(false);
+    }
+    expect(m.lines).toEqual([]);
+  });
+});

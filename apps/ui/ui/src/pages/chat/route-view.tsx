@@ -86,8 +86,14 @@ export function ChatRouteView(props: { data?: unknown; presented?: boolean }) {
           <PanelErrorState
             class="session-route-not-found"
             role="status"
-            title={t("chat.sessionRoute.notFoundTitle")}
-            subtitle={t("chat.sessionRoute.notFoundExplanation")}
+            title={
+              data().missingAgent ? t("routeNotFound.title") : t("chat.sessionRoute.notFoundTitle")
+            }
+            subtitle={
+              data().missingAgent
+                ? t("routeNotFound.description")
+                : t("chat.sessionRoute.notFoundExplanation")
+            }
             actions={
               <>
                 <button
@@ -95,7 +101,9 @@ export function ChatRouteView(props: { data?: unknown; presented?: boolean }) {
                   type="button"
                   onClick={() => navigateTo(data().currentSessionHref)}
                 >
-                  {t("chat.sessionRoute.goToMain")}
+                  {data().missingAgent
+                    ? t("routeNotFound.goToChat")
+                    : t("chat.sessionRoute.goToMain")}
                 </button>
                 <button class="btn" type="button" onClick={() => navigateTo(data().sessionsHref)}>
                   {t("chat.sessionRoute.viewSessions")}

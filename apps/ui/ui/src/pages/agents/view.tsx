@@ -45,6 +45,7 @@ import { AgentsPageMenu } from "./agents-page-menu.tsx";
 import type { AgentsPageView } from "./agents-page-state.ts";
 import { AgentFiles } from "./panels-files.tsx";
 import { AgentOverview } from "./panels-overview.tsx";
+import { AgentReadOnlyNote, isAgentProfilePanel } from "./read-only-note.tsx"; // POLYMIND
 import { AgentReadNotice, createAgentReadPending } from "./read-status.tsx";
 
 registerRouteSubtitlesEnglish();
@@ -290,7 +291,13 @@ export function Agents(props: AgentsProps) {
                         panelAccess() === "available" ? `agents-tab-${panel()}` : undefined
                       }
                     >
-                      {}
+                      {/* POLYMIND: say why the controls below are off (S2-202) */}
+                      <Show when={props.access.agentProfilesReadOnly && isAgentProfilePanel(visiblePanel())}>
+                        <AgentReadOnlyNote
+                          basePath={props.basePath}
+                          onOpen={props.onOpenRelatedSettings}
+                        />
+                      </Show>
                       <Show
                         when={
                           visiblePanel() !== null &&

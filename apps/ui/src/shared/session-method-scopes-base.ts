@@ -134,7 +134,11 @@ export function resolveSessionMethodScope(
       ? "operator.sessions.write"
       : undefined;
   }
-  if (method === "talk.session.appendAudio" || method === "talk.session.close") {
+  if (
+    method === "talk.session.resume" ||
+    method === "talk.session.appendAudio" ||
+    method === "talk.session.close"
+  ) {
     return "operator.sessions.write";
   }
   if (method === "sessions.create" && isRecord(params) && params.deviceFolder !== undefined) {

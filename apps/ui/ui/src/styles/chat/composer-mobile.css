@@ -204,6 +204,21 @@
     flex-shrink: 0;
   }
 
+  /* POLYMIND: with the coding chips and a long model name (Turkish "Otomatik (önce ücretsiz)") the footer wraps at
+     375 px. Dictation, Talk and Send stay at the right edge, as in the resting composer, and a model name wider than the
+     screen is cut instead of pushing out of the view. */
+  &:not([data-composer-resting="true"]) {
+    .agent-chat__composer-actions {
+      margin-inline-start: auto;
+    }
+
+    .agent-chat__composer-footer.agent-chat__composer-footer.agent-chat__composer-footer
+      .agent-chat__composer-controls {
+      min-width: 0;
+      max-width: 100%;
+    }
+  }
+
   &[data-composer-resting="true"]
     .agent-chat__input:has(
       .agent-chat__composer-combobox[data-prediction],

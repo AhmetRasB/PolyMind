@@ -1,6 +1,7 @@
 // Pure view-model helpers for the mobile chat and approval screens (gateway v4 payload shapes as the desktop server sends them).
 
-export type ChatLine = { key: string; role: "user" | "assistant"; text: string; state: "done" | "streaming" | "sending" | "error"; runId?: string; /** why a reply failed, as the computer words it (may be empty) */ error?: string };
+/** `notice`: what the computer says about a run (a model switch, a warning), not part of the transcript. */
+export type ChatLine = { key: string; role: "user" | "assistant" | "notice"; text: string; level?: "info" | "warning"; state: "done" | "streaming" | "sending" | "error"; runId?: string; /** why a reply failed, as the computer words it (may be empty) */ error?: string };
 
 type Part = { type?: string; text?: string };
 type Msg = { role?: string; content?: Part[] | string; __openclaw?: { id?: string; runId?: string; idempotencyKey?: string } };
@@ -49,6 +50,22 @@ export class ChatModel {
     return runId ? this.lines.find((x) => x.key === `idem:${runId}` && x.state === "sending") : undefined;
   }
 
+  /** A notice of a run (`agent` event, stream `notice`). The computer sends its text in the phone's language. */
+  private addNotice(p: Record<string, unknown>): boolean {
+    const d = p.data as { phase?: unknown; message?: unknown } | null | undefined;
+    if (p.stream !== "notice" || (d?.phase !== "warning" && d?.phase !== "info") || typeof d.message !== "string") return false;
+    const text = d.message.trim();
+    const runId = String(p.runId ?? "");
+    const key = `notice:${runId}:${String(p.seq ?? this.lines.length)}`;
+    if (!text || this.lines.some((x) => x.key === key)) return false;
+    const line: ChatLine = { key, role: "notice", text, level: d.phase, state: "done", runId };
+    // Above the answer being written, which stays the last thing on screen.
+    const answer = this.lines.findIndex((x) => x.key === `run:${runId}`);
+    if (answer < 0) this.lines.push(line);
+    else this.lines.splice(answer, 0, line);
+    return true;
+  }
+
   /** returns true when something changed */
   apply(event: string, payload: unknown): boolean {
     const p = payload as Record<string, unknown> | null;
@@ -70,6 +87,7 @@ export class ChatModel {
       this.lines.push({ key: id ?? `u${this.lines.length}`, role: "user", text, state: "done" });
       return true;
     }
+    if (event === "agent") return this.addNotice(p);
     if (event !== "chat") return false;
     const runId = String(p.runId ?? "");
     const state = String(p.state ?? "");

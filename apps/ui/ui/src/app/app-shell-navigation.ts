@@ -22,6 +22,7 @@ import {
   normalizeAgentId,
   parseAgentSessionKey,
   resolveUiConfiguredMainKey,
+  resolveUiDefaultAgentId,
 } from "../lib/sessions/session-key.ts";
 import { settingsParentTarget } from "../lib/settings-navigation.ts";
 import { modelProvidersFirstRun } from "../pages/model-providers/route.ts";
@@ -177,13 +178,25 @@ export class ShellNavigationOwner {
       attemptedPathname === sessionNavigationTarget({ context, face, sessionKey }).options.pathname;
     const parsedAgentId = parseAgentSessionKey(sessionKey)?.agentId;
     const knownAgents = context.agents.state.agentsList?.agents;
+    const agentIsKnown = (agentId: string) =>
+      !knownAgents || knownAgents.some((agent) => normalizeAgentId(agent.id) === agentId);
+    const navigationAgentId = resolveSessionNavigationAgentId(context);
     const replacementAgentId =
-      parsedAgentId &&
-      (!knownAgents || knownAgents.some((agent) => normalizeAgentId(agent.id) === parsedAgentId))
+      parsedAgentId && agentIsKnown(parsedAgentId)
         ? parsedAgentId
-        : resolveSessionNavigationAgentId(context);
+        : agentIsKnown(normalizeAgentId(navigationAgentId))
+          ? navigationAgentId
+          : // POLYMIND: the remembered agent may be gone too; its chat address is a not-found page (S2-107).
+            resolveUiDefaultAgentId({
+              agentsList: context.agents.state.agentsList,
+              hello: context.gateway.snapshot.hello,
+            });
+    // POLYMIND: the main chat of an agent that was deleted is not kept as "the current chat" (S2-107).
+    const agentGone = Boolean(
+      parsedAgentId && !activeSessionRow && !agentIsKnown(normalizeAgentId(parsedAgentId)),
+    );
     const replacementSessionKey =
-      !sessionWasDeleted && (activeSessionRow?.key || !activeRouteFailed)
+      !sessionWasDeleted && !agentGone && (activeSessionRow?.key || !activeRouteFailed)
         ? sessionKey
         : buildAgentMainSessionKey({
             agentId: replacementAgentId,

@@ -8,7 +8,11 @@ import { asOptionalRecord } from "@openclaw/normalization-core/record-coerce";
 import { normalizeNullableString } from "@openclaw/normalization-core/string-coerce";
 import { registerListener } from "../../../src/shared/listeners.js";
 import type { EventLogEntry } from "../api/event-log.ts";
-import { GatewayRequestError } from "../api/gateway-connect-errors.ts";
+import {
+  GatewayRequestError,
+  isTooManyConnectionsClose,
+  tooManyConnectionsFailure,
+} from "../api/gateway-connect-errors.ts";
 import {
   GatewayBrowserClient,
   resolveGatewayErrorDetailCode,
@@ -616,6 +620,8 @@ export function createApplicationGateway(
                   }),
           lastErrorCode: startupPending ? null : busy ? "GATEWAY_BUSY" : lastErrorCode,
           ...readConnectFailureDetails(error?.details, startupPending),
+          // POLYMIND (S2-78)
+          ...(!error && isTooManyConnectionsClose(code, reason) ? tooManyConnectionsFailure() : {}),
         });
       },
       onGap: ({ expected, received }) => {

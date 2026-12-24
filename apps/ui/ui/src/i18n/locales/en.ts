@@ -1283,6 +1283,10 @@ const startupEnglish = {
         title: "Couldn’t reach the Gateway",
         description: "Check that it’s running, then try again.",
       },
+      tooManyWindows: {
+        title: "Too many Polymind windows are open.",
+        description: "Close one, then try again.",
+      },
       reload: {
         title: "OpenClaw was updated",
         description: "Reload to get the latest version.",

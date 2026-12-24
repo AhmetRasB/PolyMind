@@ -37,6 +37,7 @@ import {
   syncAgentsCanonicalLocation,
 } from "./route-navigation.ts";
 import type { AgentsRouteData } from "./route.ts";
+import type { AgentRelatedRoute } from "./read-only-note.tsx"; // POLYMIND
 import { createAgentSelectionDrafts } from "./selection-drafts.ts";
 import { createAgentSkillsReset, createAgentSkillsReader } from "./skills.ts";
 import { createAgentToolsReads } from "./tools.ts";
@@ -510,6 +511,7 @@ export function createAgentsPageState(
       canCreateAgent: canCall("openclaw.chat", "operator.admin"),
       canPatchConfig: canWriteAgentEntries("config.patch"),
       canUpdateConfig: canWriteAgentEntries("config.set"),
+      agentProfilesReadOnly: !serverKeepsConfigPath(["agents", "entries"]), // POLYMIND
       canUpdateIdentity: canCall("agents.update", "operator.admin"),
       canWriteFiles: canCall("agents.files.set", "operator.admin"),
       canRunCron: canCall("cron.run", "operator.admin"),
@@ -622,6 +624,7 @@ export function createAgentsPageState(
         context.navigate("memory-import", { search: routeSearch({ agent: selectedAgentId }) }),
       onOpenMemorySettings: () => context.navigate("memory"),
       onOpenAgentDefaults: () => context.navigate("ai-agents"),
+      onOpenRelatedSettings: (route: AgentRelatedRoute) => context.navigate(route), // POLYMIND
       onSetDefault: selectDefaultAgent,
     };
   }

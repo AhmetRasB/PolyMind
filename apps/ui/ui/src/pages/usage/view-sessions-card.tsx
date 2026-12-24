@@ -11,6 +11,7 @@ import { useProviderDisplayLabel } from "../../lib/reactive/provider-presentatio
 import "../../components/tooltip.ts";
 import { usageSessionKeyLabel, usageSessionName } from "./helpers.ts";
 import { formatUsageTokens } from "./metrics.ts";
+import { usageSourceLabel } from "./source-label.ts"; // POLYMIND
 import type { UsageProps, UsageSessionEntry } from "./types.ts";
 
 const SESSION_SORT_OPTIONS = [
@@ -27,7 +28,7 @@ const buildSessionMeta = (
   const provider = session.modelProvider ?? session.providerOverride;
   const counts = session.usage?.messageCounts;
   return [
-    session.channel,
+    session.channel && usageSourceLabel(session.channel), // POLYMIND
     provider && providerDisplayLabel(provider),
     session.model,
     counts && `${counts.total.toLocaleString()} ${t("usage.overview.requestsAbbrev")}`,

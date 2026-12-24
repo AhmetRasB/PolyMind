@@ -25,11 +25,16 @@ const DICTATION_ENCODING = "g711_ulaw";
 const DICTATION_SAMPLE_RATE_HZ = 8000;
 const DICTATION_FIRST_FRAME_SAMPLES = 256;
 const DICTATION_RELAY_PACKET_SAMPLES = 4096;
+// POLYMIND: how long a lost connection may take to come back, unless the server names another time.
+const RESUME_WITHIN_MS = 60_000;
+const RESUME_CHECK_MS = 250;
 
 type DictationSessionResult = {
   sessionId: string;
   transcriptionSessionId?: string;
   recoverDraft?: true;
+  resumeToken?: string;
+  resumeWithinMs?: number;
   audio?: {
     inputEncoding?: unknown;
     inputSampleRateHz?: unknown;
@@ -100,6 +105,11 @@ export class ComposerDictationCommits {
       recovering ||= Boolean(session.recoveryRecordingId);
     }
     return recovering;
+  }
+
+  /** POLYMIND: false when a recording cannot go on over `client`. */
+  moveTo(client: GatewayBrowserClient): boolean {
+    return [...this.sessions].every((session) => session.moveTo(client));
   }
 
   retire(preserveRecovery: boolean): void {
@@ -206,10 +216,22 @@ export class ComposerDictationSession {
   private silentSamples = 0;
   private pendingAudio?: Float32Array;
   private pendingSamples = 0;
-  private readonly connectionGeneration: number;
+  private connectionGeneration: number;
+  // POLYMIND: a lost connection does not end a dictation. The microphone goes on, the audio waits in `unsent`, and
+  // `talk.session.resume` gives the session to the new connection. The token is kept in memory only.
+  private resumeToken: string | null = null;
+  private resumeWithinMs = RESUME_WITHIN_MS;
+  /** Audio the server has not confirmed; it starts at byte `receivedBytes` of the recording. */
+  private readonly unsent: Uint8Array[] = [];
+  private receivedBytes = 0;
+  private resuming: Promise<boolean> | null = null;
+  private finalDrainHolds = 0;
+  private lateFinalReceived = false;
+  private readonly eventHandlers = new Set<(frame: GatewayEventFrame) => void>();
+  private unsubscribeClient: (() => void) | null = null;
 
   constructor(
-    private readonly client: GatewayBrowserClient,
+    private client: GatewayBrowserClient,
     private readonly callbacks: ComposerDictationSessionCallbacks,
     private readonly options?: {
       sessionKey?: string;
@@ -228,6 +250,25 @@ export class ComposerDictationSession {
       (this.gatewayDisconnected ||
         !this.client.connected ||
         this.connectionGeneration !== this.client.connectionGeneration),
+    );
+  }
+
+  /** POLYMIND: true while this dictation can go on over another connection. */
+  get resumable(): boolean {
+    return Boolean(
+      this.resumeToken &&
+      this.sessionId &&
+      !this.recoveryRecordingId &&
+      !this.discarded &&
+      !this.failed,
+    );
+  }
+
+  private get connectionLost(): boolean {
+    return (
+      this.gatewayDisconnected ||
+      !this.client.connected ||
+      this.client.connectionGeneration !== this.connectionGeneration
     );
   }
 
@@ -261,6 +302,8 @@ export class ComposerDictationSession {
     });
     this.sessionId = result.sessionId;
     this.transcriptionSessionId = result.transcriptionSessionId ?? result.sessionId;
+    this.resumeToken = result.resumeToken || null;
+    this.resumeWithinMs = result.resumeWithinMs ?? RESUME_WITHIN_MS;
     if (this.stopped) {
       return;
     }
@@ -271,7 +314,7 @@ export class ComposerDictationSession {
       await this.closeRemote();
       throw new Error(t("chat.composer.dictationAudioUnsupported"));
     }
-    this.unsubscribe = this.client.addEventListener((frame) => {
+    this.unsubscribe = this.onEvent((frame) => {
       const payload = eventPayload(frame);
       if (
         !payload ||
@@ -328,9 +371,7 @@ export class ComposerDictationSession {
     if (
       this.stopped ||
       this.failed ||
-      this.gatewayDisconnected ||
-      !this.client.connected ||
-      this.client.connectionGeneration !== this.connectionGeneration
+      (this.connectionLost && !this.resumable)
     ) {
       return;
     }
@@ -390,7 +431,9 @@ export class ComposerDictationSession {
 
   async finish(requireTranscript?: true): Promise<string> {
     const transcript =
-      this.gatewayDisconnected || this.failed ? this.transcriptSnapshot() : this.waitForLateFinal();
+      (this.gatewayDisconnected && !this.resumable) || this.failed
+        ? this.transcriptSnapshot()
+        : this.waitForLateFinal();
     void this.stopAndClose(true).catch(() => undefined);
     const text = await transcript;
     if (this.recoveryInterrupted) {
@@ -437,9 +480,176 @@ export class ComposerDictationSession {
   }
 
   markGatewayDisconnected(): boolean {
+    if (this.resumable) {
+      void this.ensureConnection();
+      return this.hasTranscript();
+    }
     this.gatewayDisconnected = true;
     this.settleLateFinalDrain?.(false);
     return this.hasTranscript();
+  }
+
+  /** POLYMIND: goes on over `client`, which replaced the one used so far. False when that is not possible. */
+  moveTo(client: GatewayBrowserClient): boolean {
+    if (client === this.client) {
+      return true;
+    }
+    // The resume token is for the server that gave it.
+    if (!this.resumable || client.gatewayUrl !== this.client.gatewayUrl) {
+      return false;
+    }
+    this.client = client;
+    this.gatewayDisconnected = true;
+    if (this.unsubscribeClient) {
+      this.unsubscribeClient();
+      this.unsubscribeClient = client.addEventListener(this.dispatchGatewayEvent);
+    }
+    void this.ensureConnection();
+    return true;
+  }
+
+  private readonly dispatchGatewayEvent = (frame: GatewayEventFrame): void => {
+    for (const handler of this.eventHandlers) {
+      handler(frame);
+    }
+  };
+
+  /** Listens to the client in use, also after `moveTo`. */
+  private onEvent(handler: (frame: GatewayEventFrame) => void): () => void {
+    this.eventHandlers.add(handler);
+    this.unsubscribeClient ??= this.client.addEventListener(this.dispatchGatewayEvent);
+    return () => {
+      this.eventHandlers.delete(handler);
+      if (this.eventHandlers.size === 0) {
+        this.unsubscribeClient?.();
+        this.unsubscribeClient = null;
+      }
+    };
+  }
+
+  /** Waits for a lost connection and takes the session over. False when the dictation cannot go on. */
+  private ensureConnection(): Promise<boolean> {
+    if (!this.resumable || !this.connectionLost) {
+      return Promise.resolve(true);
+    }
+    this.resuming ??= this.resume().finally(() => {
+      this.resuming = null;
+    });
+    return this.resuming;
+  }
+
+  private async resume(): Promise<boolean> {
+    const giveUpAt = Date.now() + this.resumeWithinMs;
+    this.holdFinalDrain();
+    try {
+      while (this.resumable) {
+        const client = this.client;
+        const generation = client.connectionGeneration;
+        const current = () =>
+          client === this.client &&
+          client.connected &&
+          client.connectionGeneration === generation;
+        if (client.connected) {
+          let received: unknown;
+          try {
+            const result = await client.request<{ receivedBytes?: unknown }>("talk.session.resume", {
+              sessionId: this.sessionId,
+              resumeToken: this.resumeToken,
+            });
+            received = result.receivedBytes;
+          } catch {
+            // The server no longer has the session, unless the connection was lost again.
+            if (current()) {
+              break;
+            }
+          }
+          if (!this.resumable) {
+            return false;
+          }
+          if (current()) {
+            const waiting = this.unsent.reduce((sum, chunk) => sum + chunk.length, 0);
+            if (
+              typeof received !== "number" ||
+              !Number.isInteger(received) ||
+              received < this.receivedBytes ||
+              received > this.receivedBytes + waiting
+            ) {
+              break;
+            }
+            this.confirmAudio(received);
+            this.connectionGeneration = generation;
+            this.gatewayDisconnected = false;
+            return true;
+          }
+        }
+        if (Date.now() >= giveUpAt) {
+          break;
+        }
+        await new Promise((resolve) => globalThis.setTimeout(resolve, RESUME_CHECK_MS));
+      }
+      if (this.resumable) {
+        this.reportFailure(t("chat.composer.dictationDisconnected"));
+      }
+      return false;
+    } finally {
+      this.releaseFinalDrain();
+    }
+  }
+
+  /** The server has the first `total` bytes of the recording. */
+  private confirmAudio(total: number): void {
+    let confirmed = total - this.receivedBytes;
+    this.receivedBytes = Math.max(this.receivedBytes, total);
+    while (confirmed > 0 && this.unsent[0]) {
+      const chunk = this.unsent[0];
+      if (chunk.length > confirmed) {
+        this.unsent[0] = chunk.slice(confirmed);
+        return;
+      }
+      this.unsent.shift();
+      confirmed -= chunk.length;
+    }
+  }
+
+  private async sendAudio(): Promise<void> {
+    while (this.unsent.length > 0) {
+      if (this.discarded || this.failed || this.recoveryInterrupted) {
+        return;
+      }
+      if (!(await this.ensureConnection())) {
+        return;
+      }
+      const chunk = this.unsent[0];
+      if (!chunk) {
+        return;
+      }
+      const end = this.receivedBytes + chunk.length;
+      try {
+        await this.client.request("talk.session.appendAudio", {
+          sessionId: this.sessionId,
+          audioBase64: bytesToBase64(chunk),
+        });
+      } catch (error) {
+        // Whether this part arrived is not known: the answer to the resume tells.
+        if (this.resumable && this.connectionLost) {
+          continue;
+        }
+        throw error;
+      }
+      this.confirmAudio(end);
+    }
+  }
+
+  private holdFinalDrain(): void {
+    this.finalDrainHolds += 1;
+    this.pauseFinalDrain?.();
+  }
+
+  private releaseFinalDrain(): void {
+    this.finalDrainHolds -= 1;
+    if (this.finalDrainHolds === 0) {
+      this.resumeFinalDrain?.();
+    }
   }
 
   private detectSilence(samples: Float32Array): void {
@@ -462,15 +672,9 @@ export class ComposerDictationSession {
     if (!this.sessionId) {
       return;
     }
-    const sessionId = this.sessionId;
-    const audioBase64 = bytesToBase64(floatToG711Ulaw(samples));
+    this.unsent.push(floatToG711Ulaw(samples));
     this.appendChain = this.appendChain
-      .then(async () => {
-        if (this.discarded || this.recoveryInterrupted) {
-          return;
-        }
-        await this.client.request("talk.session.appendAudio", { sessionId, audioBase64 });
-      })
+      .then(() => this.sendAudio())
       .catch((error: unknown) => {
         this.reportFailure(formatDictationError(error));
       });
@@ -519,19 +723,36 @@ export class ComposerDictationSession {
     }
     const discard = this.discarded && !(this.preserveRecovery && this.recoveryRecordingId);
     if (!this.closeRequest || (discard && !this.closeRequest.discard)) {
-      this.pauseFinalDrain?.();
-      const promise = this.client
-        .request(
-          "talk.session.close",
-          { sessionId: this.sessionId, ...(discard ? { discard } : {}) },
-          { timeoutMs: null },
-        )
-        .then(() => undefined)
-        .catch(() => undefined)
-        .finally(() => this.resumeFinalDrain?.());
+      this.holdFinalDrain();
+      const promise = this.requestClose(discard).finally(() => this.releaseFinalDrain());
       this.closeRequest = { discard, promise };
     }
     return this.closeRequest.promise;
+  }
+
+  private async requestClose(discard: boolean): Promise<void> {
+    for (;;) {
+      if (!discard && this.resumable && this.connectionLost && !(await this.ensureConnection())) {
+        return;
+      }
+      try {
+        await this.client.request(
+          "talk.session.close",
+          { sessionId: this.sessionId, ...(discard ? { discard } : {}) },
+          { timeoutMs: null },
+        );
+        return;
+      } catch {
+        if (discard || !this.resumable || !this.connectionLost) {
+          return;
+        }
+        if (this.lateFinalReceived) {
+          this.settleLateFinalDrain?.(false);
+          return;
+        }
+        // The text never arrived: resume the session and close it again.
+      }
+    }
   }
 
   private waitForLateFinal(): Promise<string> {
@@ -552,10 +773,13 @@ export class ComposerDictationSession {
       const transcript = () => [...transcripts, partial].filter(Boolean).join(" ").trim();
       this.pauseFinalDrain = () => globalThis.clearTimeout(timer);
       this.resumeFinalDrain = () => {
+        globalThis.clearTimeout(timer);
         timer = globalThis.setTimeout(() => finish(transcript()), FINAL_TRANSCRIPT_MAX_WAIT_MS);
       };
-      this.resumeFinalDrain();
-      unsubscribe = this.client.addEventListener((frame) => {
+      if (this.finalDrainHolds === 0) {
+        this.resumeFinalDrain();
+      }
+      unsubscribe = this.onEvent((frame) => {
         const payload = eventPayload(frame);
         if (!payload || payload.transcriptionSessionId !== this.transcriptionSessionId) {
           return;
@@ -568,6 +792,7 @@ export class ComposerDictationSession {
         ) {
           transcripts.push(payload.text.trim());
           partial = "";
+          this.lateFinalReceived = true;
         } else if (payload.type === "error" || payload.type === "close") {
           if (payload.type === "error" || payload.reason === "error") {
             this.reportFailure(

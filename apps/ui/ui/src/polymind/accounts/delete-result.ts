@@ -14,11 +14,15 @@ export type DeleteResult = {
   aliasesRemoved?: string[];
   presetsChanged?: string[];
   presetsWithoutModel?: string[];
-  /** Names of what still uses its models and was left as it is. */
+  /** Names of what still uses its models (or the preset) and was left as it is. */
   automationsUsing?: string[];
   channelsUsing?: string[];
   templatesUsing?: string[];
   agentsUsing?: string[];
+  /** Projects with a council role on one of its models; the server names the default roles too. */
+  councilProjectsUsing?: string[];
+  /** Command-line agents of the council whose pinned model is one of its models. */
+  councilPinsUsing?: string[];
 };
 
 type Entry = readonly [en: string, tr: string];
@@ -37,6 +41,12 @@ const TEXT = {
   channelsUsing: ["These channels still use its models; pick another model for them: {names}.", "Bu kanallar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
   templatesUsing: ["These templates still use its models; pick another model for them: {names}.", "Bu şablonlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
   agentsUsing: ["These agents still use its models; pick another model for them: {names}.", "Bu ajanlar hâlâ onun modellerini kullanıyor; onlar için başka bir model seçin: {names}."],
+  automationsPreset: ["These automations still use this preset; pick a model for them: {names}.", "Bu otomasyonlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: {names}."],
+  channelsPreset: ["These channels still use this preset; pick a model for them: {names}.", "Bu kanallar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: {names}."],
+  templatesPreset: ["These templates still use this preset; pick a model for them: {names}.", "Bu şablonlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: {names}."],
+  agentsPreset: ["These agents still use this preset; pick a model for them: {names}.", "Bu ajanlar hâlâ bu ön ayarı kullanıyor; onlar için bir model seçin: {names}."],
+  councilProjectsUsing: ["Council roles still use its models; pick another model for the roles of: {names}.", "Konsey rolleri hâlâ onun modellerini kullanıyor; şunların rolleri için başka bir model seçin: {names}."],
+  councilPinsUsing: ["These council agents are pinned to one of its models; check their model: {names}.", "Bu konsey ajanları onun modellerinden birine sabitlenmiş; modellerini kontrol edin: {names}."],
   askAliases: [
     "Aliases that use it go on with their other models, or are removed when they have none: {names}.",
     "Onu kullanan takma adlar öteki modelleriyle devam eder; başka modeli olmayanlar kaldırılır: {names}.",
@@ -61,7 +71,8 @@ function nameList(names: readonly string[]): string {
  * The notice after a delete, or null when nothing else changed (the row is gone, that says enough). `only` is the
  * "only these providers" list as it is now.
  */
-export function deleteNotice(name: string, result: DeleteResult | null | undefined, only: readonly string[] | undefined): string | null {
+export function deleteNotice(what: "provider" | "preset", name: string, result: DeleteResult | null | undefined, only: readonly string[] | undefined): string | null {
+  const preset = what === "preset";
   const reset = list(result?.defaultsReset);
   const routing = list(result?.routingCleaned);
   const named = (
@@ -73,11 +84,14 @@ export function deleteNotice(name: string, result: DeleteResult | null | undefin
       | "automationsUsing"
       | "channelsUsing"
       | "templatesUsing"
-      | "agentsUsing",
+      | "agentsUsing"
+      | "councilProjectsUsing"
+      | "councilPinsUsing",
     mark = "",
+    text: keyof typeof TEXT = key,
   ) => {
     const names = list(result?.[key]);
-    return names.length > 0 ? [say(key, { names: nameList(names.map((n) => mark + n)) })] : [];
+    return names.length > 0 ? [say(text, { names: nameList(names.map((n) => mark + n)) })] : [];
   };
   const notes = [
     ...(reset.includes("model") ? [say("model")] : []),
@@ -89,10 +103,13 @@ export function deleteNotice(name: string, result: DeleteResult | null | undefin
     ...named("aliasesRemoved", "@"),
     ...named("presetsChanged"),
     ...named("presetsWithoutModel"),
-    ...named("automationsUsing"),
-    ...named("channelsUsing"),
-    ...named("templatesUsing"),
-    ...named("agentsUsing"),
+    // a preset has no models of its own to speak of
+    ...named("automationsUsing", "", preset ? "automationsPreset" : undefined),
+    ...named("channelsUsing", "", preset ? "channelsPreset" : undefined),
+    ...named("templatesUsing", "", preset ? "templatesPreset" : undefined),
+    ...named("agentsUsing", "", preset ? "agentsPreset" : undefined),
+    ...named("councilProjectsUsing"),
+    ...named("councilPinsUsing"),
   ];
   return notes.length > 0 ? [say("deleted", { name }), ...notes].join(" ") : null;
 }

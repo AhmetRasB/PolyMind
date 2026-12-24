@@ -13850,3 +13850,6 @@
 ["devices.inventory.renameTooLong","Use at most {max} characters.","En fazla {max} karakter kullanın.","2026-12-23T07:00:59.000Z"]
 ["cron.form.discardMessage","Your changes to this automation are not saved yet.","Bu otomasyondaki değişiklikleriniz henüz kaydedilmedi.","2026-12-23T08:00:00.000Z"]
 ["approvalHistory.capped","Only the newest {count} resolved approvals are kept.","Yalnızca en yeni {count} sonuçlandırılmış onay saklanır.","2026-12-23T08:00:00.000Z"]
+["chat.modelControls.switchNotApplied","Model not changed. Still using {current}.","Model değiştirilmedi. {current} kullanılmaya devam ediyor.","2026-12-24T06:45:33.286Z"]
+["connection.workspace.tooManyWindows.title","Too many Polymind windows are open.","Çok fazla Polymind penceresi açık.","2026-12-24T07:14:13.812Z"]
+["connection.workspace.tooManyWindows.description","Close one, then try again.","Birini kapatıp yeniden deneyin.","2026-12-24T07:14:13.812Z"]

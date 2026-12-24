@@ -288,6 +288,16 @@
       "Oturum değişti. Vazgeç'i seçin ve Hedef'i yeniden seçin."
     ],
     [
+      "connection.workspace.tooManyWindows.title",
+      "Too many Polymind windows are open.",
+      "Çok fazla Polymind penceresi açık."
+    ],
+    [
+      "connection.workspace.tooManyWindows.description",
+      "Close one, then try again.",
+      "Birini kapatıp yeniden deneyin."
+    ],
+    [
       "connection.scopeUpgrade.pending",
       "Ask an admin to approve this browser in Devices or run {command} on the Gateway. Retry checks the same request. Cancel stops waiting.",
       "Bir yöneticiden Cihazlar bölümünde bu tarayıcıyı onaylamasını isteyin veya Gateway üzerinde {command} komutunu çalıştırın. Yeniden deneme aynı isteği kontrol eder. Vazgeç beklemeyi durdurur."
@@ -401,6 +411,21 @@
       "approvalHistory.empty",
       "No resolved approvals yet.",
       "Henüz sonuçlandırılmış onay yok."
+    ],
+    [
+      "cron.form.discardMessage",
+      "Your changes to this automation are not saved yet.",
+      "Bu otomasyondaki değişiklikleriniz henüz kaydedilmedi."
+    ],
+    [
+      "approvalHistory.capped",
+      "Only the newest {count} resolved approvals are kept.",
+      "Yalnızca en yeni {count} sonuçlandırılmış onay saklanır."
+    ],
+    [
+      "chat.modelControls.switchNotApplied",
+      "Model not changed. Still using {current}.",
+      "Model değiştirilmedi. {current} kullanılmaya devam ediyor."
     ]
   ],
   "replacements": [

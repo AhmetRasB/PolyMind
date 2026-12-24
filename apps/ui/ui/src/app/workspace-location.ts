@@ -6,8 +6,19 @@ import { isSettingsTakeover } from "../app-navigation.ts";
 import type { RouteId } from "../app-routes.ts";
 import { isRouteAlias } from "../polymind/shell/route-gates.ts";
 
+/**
+ * Pages opened from inside Settings (Memory > Import, Accounts > setup guide) that are not Settings pages themselves.
+ * Remembered, Back would open them again instead of the last chat.
+ */
+const SETTINGS_ERRANDS: ReadonlySet<string> = new Set(["memory-import", "setup"]);
+
 /** Is this route a page "Back to app" may return to? */
 export function isWorkspaceLocation(...args: Parameters<typeof isSettingsTakeover>): boolean {
   const [routeId] = args;
-  return routeId !== undefined && !isSettingsTakeover(...args) && !isRouteAlias(routeId as RouteId);
+  return (
+    routeId !== undefined &&
+    !SETTINGS_ERRANDS.has(routeId) &&
+    !isSettingsTakeover(...args) &&
+    !isRouteAlias(routeId as RouteId)
+  );
 }

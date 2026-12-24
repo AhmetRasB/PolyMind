@@ -100,6 +100,7 @@ const SESSION_TARGET_POLICY_BY_METHOD = new Map<string, SessionTargetPolicy>([
     { fields: ["sessionKey"], profileIndependent: true, runStart: true, mayCreate: true },
   ],
   ["talk.session.steer", { fields: ["sessionKey"], profileIndependent: true }],
+  ["talk.session.resume", { profileIndependent: true }],
   ["talk.session.appendAudio", { profileIndependent: true }],
   ["talk.session.close", { profileIndependent: true }],
   ["talk.dictation.recovery", { fields: ["sessionKey"], required: true, profileIndependent: true }],

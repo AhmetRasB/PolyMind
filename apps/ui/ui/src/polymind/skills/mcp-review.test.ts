@@ -5,7 +5,8 @@ const locale = vi.hoisted(() => ({ value: "en" }));
 vi.mock("../../lib/reactive/i18n.ts", () => ({ getLocale: () => locale.value, t: (k: string) => k }));
 
 import { ps } from "../studio/i18n.ts";
-import { reviewButton, savedSwitchedOff, transportBadge } from "./logic.ts";
+import { reviewButton, savedSwitchedOff, serversLeftText, transportBadge } from "./logic.ts";
+import { tl } from "./strings.ts";
 
 afterEach(() => {
   locale.value = "en";
@@ -47,5 +48,27 @@ describe("the review of a plugin's tool servers", () => {
     expect(page).toMatch(/<Show when=\{savedSwitchedOff\(s\(\)\)\}>\s*<span class="pm-skills-hint pm-skills-block">\{ps\("mcp\.importOff"\)\}/u);
     expect(page).toContain("<Show when={transportBadge(s())}>");
     expect(page).not.toContain("{s().transport}</span>");
+  });
+});
+
+describe("the intro of the review (S2-286)", () => {
+  it("does not say that every ticked server runs", () => {
+    expect(tl("mcpIntro")).not.toContain("each will run");
+    expect(tl("mcpIntro")).toContain("saved switched off starts only when you switch it on");
+    locale.value = "tr";
+    expect(tl("mcpIntro")).toContain("ancak siz açınca başlar");
+  });
+});
+
+describe("the servers that stay when a plugin is removed (S2-285)", () => {
+  it("tells one that could not be removed from one that was not to be removed", () => {
+    expect(serversLeftText([], true)).toBeNull();
+    expect(serversLeftText(["a"], false)).toBe("serversLeft");
+    expect(serversLeftText(["a"], true)).toBe("serversNotRemoved");
+    expect(tl("serversNotRemoved", { list: "a" })).toContain("could not be removed. They stay and can still run: a.");
+    locale.value = "tr";
+    expect(tl("serversNotRemoved", { list: "a" })).toContain("kaldırılamadı");
+    const page = readFileSync(new URL("./packs-page.tsx", import.meta.url), "utf8");
+    expect(page).toContain("const stay = serversLeftText(left, removeServers);");
   });
 });

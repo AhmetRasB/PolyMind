@@ -52,7 +52,7 @@ import {
 } from "./store.ts";
 import { showConfirmDialog } from "../../components/confirm-dialog.ts";
 import { serverDetailCode } from "../common/server-errors.ts";
-import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, reviewButton, savedSwitchedOff, transportBadge, unsupportedGitSource } from "./logic.ts";
+import { catalogMatches, githubShorthandUrl, installFacts, installNotes, installOrReplace, looksLikeGitSource, reviewButton, savedSwitchedOff, serversLeftText, transportBadge, unsupportedGitSource } from "./logic.ts";
 import { ps } from "../studio/i18n.ts";
 import { tl } from "./strings.ts";
 import "./skills.css";
@@ -361,7 +361,8 @@ function RemoveButton(props: { name: string; servers: readonly string[] }) {
           .then((res) => {
             const left = res?.mcpServersLeft ?? [];
             // "info" stays until it is closed: servers that can still run must not scroll by in a 5 second message
-            say(left.length > 0 ? "info" : "success", [tl("removed", { name }), ...(left.length > 0 ? [tl("serversLeft", { list: names(left) })] : [])].join(" "));
+            const stay = serversLeftText(left, removeServers);
+            say(stay ? "info" : "success", [tl("removed", { name }), ...(stay ? [tl(stay, { list: names(left) })] : [])].join(" "));
             return load(true);
           })
           .catch(fail)

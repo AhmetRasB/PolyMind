@@ -1060,6 +1060,11 @@ function InstallDialog(props: {
   );
 }
 
+/** The lists of servers in the paste that are not imported, because another one is read. */
+function ImportListsIgnored(props: { of: ParsedImport | null }) {
+  return <For each={props.of?.ignoredLists ?? []}>{(list) => <span>{ps("mcp.importListIgnored", list)}</span>}</For>;
+}
+
 function ImportDialog(props: {
   gateway: StudioGateway;
   onClose: () => void;
@@ -1232,6 +1237,7 @@ function ImportDialog(props: {
             />
             <Show when={parsed() && parsed()!.valid.length === 0 && parsed()!.invalid.length > 0}>
               <div class="studio-import-skipped" role="status">
+                <ImportListsIgnored of={parsed()} />
                 <ul>
                   <For each={parsed()?.invalid ?? []}>
                     {(issue) => (
@@ -1286,6 +1292,11 @@ function ImportDialog(props: {
                   </ul>
                 </div>
               )}
+            </Show>
+            <Show when={(parsed()?.ignoredLists.length ?? 0) > 0}>
+              <div class="studio-import-skipped" role="status">
+                <ImportListsIgnored of={parsed()} />
+              </div>
             </Show>
             <Show when={(parsed()?.invalid.length ?? 0) + refused().length > 0}>
               <div class="studio-import-skipped" role="status">

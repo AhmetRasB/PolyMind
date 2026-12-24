@@ -61,3 +61,26 @@ describe("the badge in the import list (S2-272)", () => {
     expect(ps("mcp.disabledImport")).toBe("Kapalı olarak içe aktarılacak");
   });
 });
+
+describe("a second list of servers in the paste (S2-272)", () => {
+  it("is named in both languages, above the servers and when none can be imported", () => {
+    const list = { ignored: "servers", read: "mcpServers" };
+    expect(ps("mcp.importListIgnored", list)).toBe("The servers in “servers” are not imported: the JSON also has “mcpServers”, and only that list is read.");
+    locale.value = "tr";
+    expect(ps("mcp.importListIgnored", list)).toBe("“servers” içindeki sunucular içe aktarılmaz: JSON'da “mcpServers” da var ve yalnızca o liste okunur.");
+    expect(panel).toContain('{ps("mcp.importListIgnored", list)}');
+    expect(panel.match(/<ImportListsIgnored of=\{parsed\(\)\} \/>/gu)).toHaveLength(2);
+  });
+});
+
+describe("the edit review of a server with approvals (S2-286)", () => {
+  it("names every kind of approval that is cleared", () => {
+    for (const part of ["auto-approve for all tools", "“Always allow” in chats", "global list of approved tools"]) {
+      expect(ps("mcp.edit.clearsAuto")).toContain(part);
+    }
+    locale.value = "tr";
+    for (const part of ["tüm araçlarındaki otomatik onay", "sohbetlerdeki “Her zaman izin ver”", "onaylı araçların genel listesindeki"]) {
+      expect(ps("mcp.edit.clearsAuto")).toContain(part);
+    }
+  });
+});

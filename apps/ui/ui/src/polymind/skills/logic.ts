@@ -154,6 +154,14 @@ export function githubShorthandUrl(v: string): string | null {
 
 // ------------------------------------------------------------ tool servers of a plugin
 
+/** What to say about the servers that stay after a plugin was removed. `asked`: they were to be removed too. */
+export function serversLeftText(left: readonly string[], asked: boolean): "serversLeft" | "serversNotRemoved" | null {
+  if (left.length === 0) {
+    return null;
+  }
+  return asked ? "serversNotRemoved" : "serversLeft";
+}
+
 type ReviewedServer = {
   name: string;
   transport: string;

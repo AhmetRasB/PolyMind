@@ -6,7 +6,7 @@ import { KeyStore, MemoryKV } from "./key-store.ts";
 import { hexToId, runInitiatorHandshake } from "./noise-bridge.ts";
 import { RelayConnection } from "./relay-connection.ts";
 import { RemoteSocket } from "./remote-socket.ts";
-import { makeStack, sleep, waitFor } from "./test-stack.ts";
+import { makeStack, waitFor } from "./test-stack.ts";
 
 describe("Noise handshake hand-off", () => {
   it("keeps frames that arrive after ACCEPT in `early` until the caller takes over", async () => {
@@ -58,20 +58,43 @@ describe("GatewaySession handshake deadline", () => {
     expect(g.status).toBe("idle");
   });
 
-  it("a stopped session never turns ready from a connect answer that arrives late", async () => {
+  /** Holds back the desktop's answer to `connect` until `release`, so the test decides when it arrives. */
+  class HeldAnswerSocket extends RemoteSocket {
+    held: Event | null = null;
+    override dispatchEvent(e: Event): boolean {
+      if (e.type === "message" && JSON.parse((e as MessageEvent).data as string).type === "res") {
+        this.held = e;
+        return true;
+      }
+      return super.dispatchEvent(e);
+    }
+    release(): void {
+      super.dispatchEvent(this.held!);
+    }
+  }
+
+  // The answer reaches the session after stop(), or just before it (stop() then runs ahead of the session's own reaction).
+  it.each(["after", "just before"] as const)("a stopped session never turns ready from a connect answer that arrives late (%s the stop)", async (when) => {
     const stack = await makeStack();
     const seen: GatewayStatus[] = [];
     let readies = 0;
+    let socket!: HeldAnswerSocket;
     const g = new GatewaySession({
-      makeSocket: () => new RemoteSocket({ target: stack.target(), proto: stack.proto, wsFactory: (u) => stack.relay.connect(u) }),
+      makeSocket: () => (socket = new HeldAnswerSocket({ target: stack.target(), proto: stack.proto, wsFactory: (u) => stack.relay.connect(u) })),
       onStatus: (s) => seen.push(s),
       onReady: () => readies++,
     });
     g.start();
-    await waitFor(() => seen.includes("handshaking"));
+    await waitFor(() => socket.held !== null, 15_000);
+    expect(g.status).toBe("handshaking");
+    expect(JSON.parse((socket.held as MessageEvent).data as string).ok).toBe(true); // it would make the session ready
+    if (when === "just before") socket.release();
     g.stop();
-    await sleep(200);
+    if (when === "after") socket.release();
+    // The session reacts to an answer in promise callbacks; all of them have run when the next task starts.
+    await new Promise<void>((r) => setTimeout(r, 0));
     expect(readies).toBe(0);
+    expect(seen).not.toContain("ready");
     expect(g.status).toBe("idle");
   });
 });

@@ -318,3 +318,63 @@ describe("MCP dialogs and the keyboard (S2-157)", () => {
     }
   });
 });
+
+describe("which list of servers a paste is read from (S2-272)", () => {
+  const one = { s: { command: "x" } };
+  const read = (doc: unknown) => {
+    const p = parseMcpImport(JSON.stringify(doc));
+    return { names: p.valid.map((v) => v.name), invalid: p.invalid.map((v) => v.name), ignored: p.ignoredLists, fatal: p.fatal };
+  };
+
+  it("reads the first list with something in it, as the server does", () => {
+    for (const doc of [
+      { mcpServers: {}, servers: one },
+      { mcpServers: null, servers: one },
+      { mcpServers: [], servers: one },
+      { mcpServers: "x", servers: {}, mcp: one },
+      { mcp: { servers: one } },
+      { mcp: { inputs: [], servers: one, extra: {} } },
+      { mcp: { mcpServers: one }, mcpServers: {} },
+      { mcp: one },
+      one,
+    ]) {
+      expect(read(doc), JSON.stringify(doc)).toEqual({ names: ["s"], invalid: [], ignored: [], fatal: undefined });
+    }
+  });
+
+  it("takes a server that is called like a list for a server", () => {
+    expect(read({ mcp: { servers: { command: "x" }, t: { url: "https://h.invalid/" } } }).names).toEqual(["servers", "t"]);
+    expect(read({ mcp: { servers: { command: { command: "x" } } } }).names).toEqual(["command"]);
+  });
+
+  it("names every filled list that is not read, and sends only the one that is", () => {
+    const other = { t: { command: "y" } };
+    for (const [doc, ignored, from] of [
+      [{ mcpServers: one, servers: other }, ["servers"], "mcpServers"],
+      [{ servers: one, mcp: other, mcp_servers: {} }, ["mcp"], "servers"],
+      [{ mcp: { servers: other }, servers: one }, ["mcp.servers"], "servers"],
+      [{ mcp: { servers: one, ...other } }, ["mcp"], "mcp.servers"],
+      [{ mcpServers: one, servers: other, mcp_servers: other }, ["servers", "mcp_servers"], "mcpServers"],
+    ] as const) {
+      const got = read(doc);
+      expect(got.names, JSON.stringify(doc)).toEqual(["s"]);
+      expect(got.ignored).toEqual(ignored.map((i) => ({ ignored: i, read: from })));
+      expect(JSON.parse(parseMcpImport(JSON.stringify(doc)).json)).toEqual({ mcpServers: one });
+    }
+  });
+
+  it("still names the other list when nothing in the first can be used", () => {
+    expect(read({ mcpServers: { bad: {} }, servers: one })).toEqual({
+      names: [],
+      invalid: ["bad"],
+      ignored: [{ ignored: "servers", read: "mcpServers" }],
+      fatal: undefined,
+    });
+  });
+
+  it("finds no servers when every list is empty, whatever stands beside them", () => {
+    for (const doc of [{ mcpServers: {}, servers: {} }, { mcp: { servers: {} } }, { mcpServers: {}, s: { command: "x" } }]) {
+      expect(read(doc).fatal, JSON.stringify(doc)).toBe("noServers");
+    }
+  });
+});

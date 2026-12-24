@@ -9,6 +9,7 @@ import type {
   ProjectsAddResult,
   ProjectsListResult,
   ProjectsRegisterResult,
+  ProjectsRemoveResult,
   ProjectsRenameParams,
   ProjectsRenameResult,
 } from "../../../../packages/gateway-protocol/src/index.js";
@@ -100,6 +101,8 @@ export class ProjectsModel {
   listRead: { result: Promise<void> } = { result: Promise.resolve() };
   listError: string | null = null;
   accessRecoveryError: string | null = null;
+  /** POLYMIND: what the server added to the last removal (YOLO stayed off in the chats that had the project's role). */
+  removalNotice: string | null = null;
   operation: ProjectsOperation | null = null;
   selectedId: string | null = null;
   browserOpen = false;
@@ -169,6 +172,7 @@ export class ProjectsModel {
         | "listLoaded"
         | "listError"
         | "accessRecoveryError"
+        | "removalNotice"
         | "operation"
         | "selectedId"
         | "browserOpen"
@@ -250,7 +254,7 @@ export class ProjectsModel {
     if (!scope || !this.operatorAccess.canAdmin || this.operation !== null) {
       return null;
     }
-    this.update({ operation, listError: null, accessRecoveryError: null });
+    this.update({ operation, listError: null, accessRecoveryError: null, removalNotice: null });
     return scope;
   }
 
@@ -458,11 +462,16 @@ export class ProjectsModel {
       if (!choice || !this.gateway.isCurrent(scope)) {
         return false;
       }
+      let notice: string | undefined;
       try {
-        await scope.client.request("projects.remove", {
-          id: project.id,
-          ...(choice === "alternative" ? { deleteCheckout: true } : {}),
-        });
+        const result = await scope.client.request<ProjectsRemoveResult & { notice?: string }>(
+          "projects.remove",
+          {
+            id: project.id,
+            ...(choice === "alternative" ? { deleteCheckout: true } : {}),
+          },
+        );
+        notice = result?.notice;
       } catch (error) {
         if (this.gateway.isCurrent(scope)) {
           showProjectWriteError(
@@ -475,6 +484,11 @@ export class ProjectsModel {
       }
       if (this.gateway.isCurrent(scope) && this.selectedId === project.id) {
         this.update({ selectedId: null });
+      }
+      // POLYMIND: as on the Roles page: on the page, and as a toast because the list may be scrolled.
+      if (notice && this.gateway.isCurrent(scope)) {
+        this.update({ removalNotice: notice });
+        showToast({ message: notice, severity: "warning" });
       }
       return true;
     });

@@ -48,9 +48,10 @@ import { requestConfigWithYoloAcknowledgement } from "./config-yolo-acknowledgem
 
 /**
  * POLYMIND: what the server did differently from what was asked (for example a tool server written into the settings
- * is saved switched off, code MCP_SAVED_OFF). The text is already in the window's language.
+ * is saved switched off, code MCP_SAVED_OFF). The text is already in the window's language. The tool server and plugin
+ * pages show the notices of their own calls with it too.
  */
-function showServerNotices(ack: unknown): void {
+export function showServerNotices(ack: unknown): void {
   const notices = (ack as { notices?: unknown } | null)?.notices;
   if (!Array.isArray(notices)) {
     return;

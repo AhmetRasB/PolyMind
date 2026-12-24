@@ -89,6 +89,7 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
         listLoaded: false,
         listError: null,
         accessRecoveryError: null,
+        removalNotice: null,
         selectedId: null,
       }),
     invalidateRequests: () => model.invalidateRequests(),
@@ -336,6 +337,14 @@ export function renderProjectsView(model: ProjectsModel, view: () => ProjectsMod
             {(error) => (
               <InlineAlert tone="danger" role="alert">
                 {error()}
+              </InlineAlert>
+            )}
+          </Show>
+          {/* POLYMIND: what the server adds to a removal (YOLO stayed off). */}
+          <Show when={view().removalNotice}>
+            {(notice) => (
+              <InlineAlert tone="warning" onDismiss={() => model.update({ removalNotice: null })}>
+                {notice()}
               </InlineAlert>
             )}
           </Show>

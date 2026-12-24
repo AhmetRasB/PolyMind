@@ -79,6 +79,10 @@ const S = {
   uninstallConfirm: ["Remove {name}? Its skills and commands disappear.", "{name} kaldırılsın mı? Becerileri ve komutları kaybolur."],
   uninstallServers: ["Also remove the MCP servers imported from it: {list}", "Ondan içe aktarılan MCP sunucularını da kaldır: {list}"],
   serversLeft: ["These MCP servers stay and can still run: {list}. You can remove them in Studio.", "Şu MCP sunucuları kalıyor ve çalışmaya devam edebilir: {list}. Onları Stüdyo'dan kaldırabilirsiniz."],
+  serversNotRemoved: [
+    "These MCP servers could not be removed. They stay and can still run: {list}. Try removing them in Studio.",
+    "Şu MCP sunucuları kaldırılamadı; kalıyorlar ve çalışmaya devam edebilirler: {list}. Onları Stüdyo'dan kaldırmayı deneyin.",
+  ],
   replaceTitle: ["Replace the installed plugin?", "Kurulu eklentinin yerine geçsin mi?"],
   replaceMessage: [
     "A plugin named {name} is already installed from another source. Replacing it deletes its skills and commands and installs the new ones. MCP servers imported from it stay.",
@@ -96,8 +100,8 @@ const S = {
   mcpShowsSecrets: ["Passwords and keys are shown in full on this screen, so you see exactly what will run. The server list hides them.", "Parolalar ve anahtarlar bu ekranda tam gösterilir; böylece neyin çalışacağını aynen görürsünüz. Sunucu listesi onları gizler."],
   mcpTitle: ["MCP servers of {name}", "{name} MCP sunucuları"],
   mcpIntro: [
-    "These servers are not started. Tick the ones you trust: each will run exactly the command or connect to the address shown, with this computer's permissions.",
-    "Bu sunucular başlatılmadı. Güvendiklerinizi işaretleyin: her biri gösterilen komutu aynen çalıştırır ya da gösterilen adrese bağlanır, bu bilgisayarın yetkileriyle.",
+    "Opening this list starts nothing. Tick the ones you trust: each is saved with exactly the command or address shown, and runs with this computer's permissions. A server marked as saved switched off starts only when you switch it on; the others start as soon as you import them.",
+    "Bu listeyi açmak hiçbir şeyi başlatmaz. Güvendiklerinizi işaretleyin: her biri tam olarak gösterilen komut ya da adresle kaydedilir ve bu bilgisayarın yetkileriyle çalışır. Kapalı olarak kaydedileceği belirtilen sunucu ancak siz açınca başlar; diğerleri içe aktarır aktarmaz başlar.",
   ],
   mcpExists: ["already exists, will not be replaced", "zaten var, değiştirilmeyecek"],
   mcpImported: ["imported", "içe aktarıldı"],

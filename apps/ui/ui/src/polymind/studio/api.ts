@@ -1,6 +1,7 @@
 // POLYMIND: gateway access for the Studio page (`polymind.*` methods).
 import { createSignal, onSettled } from "solid-js";
 import type { ApplicationGatewaySnapshot } from "../../app/gateway.ts";
+import { showServerNotices } from "../../lib/config/config-gateway-operations.ts";
 import { useApplication } from "../../lib/reactive/context.ts";
 import { localizeServerError, serverCodeText } from "../common/server-errors.ts";
 import { ps } from "./i18n.ts";
@@ -40,7 +41,10 @@ export function useStudioGateway() {
     if (!client) {
       throw new Error(ps("common.disconnected"));
     }
-    return client.request<T>(method, params);
+    const res = await client.request<T>(method, params);
+    // a changed, removed or replaced tool server says here which approvals are gone
+    showServerNotices(res);
+    return res;
   }
 
   /** Subscribe to gateway events for the lifetime of the calling component. */

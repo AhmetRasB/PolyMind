@@ -1,6 +1,7 @@
 // POLYMIND: Skills & plugins state + gateway calls (`polymind.skills.*`).
 import { createSignal } from "solid-js";
 import type { ApplicationContext } from "../../app/context-types.ts";
+import { showServerNotices } from "../../lib/config/config-gateway-operations.ts";
 import { formatUiError } from "../../lib/format-error.ts";
 import { isGatewayMethodAdvertised } from "../../lib/gateway-methods.ts";
 import { gatewayRevision, trackGateway } from "../shell/gateway-revision.ts";
@@ -126,12 +127,15 @@ export function advertised(method: string): boolean {
   return appRef ? isGatewayMethodAdvertised(appRef.gateway.snapshot, method) === true : false;
 }
 
-export function call<T>(method: string, params: unknown = {}): Promise<T> {
+export async function call<T>(method: string, params: unknown = {}): Promise<T> {
   const client = appRef?.gateway.snapshot.client;
   if (!client) {
-    return Promise.reject(new Error(tl("notConnected")));
+    throw new Error(tl("notConnected"));
   }
-  return client.request<T>(method, params);
+  const res = await client.request<T>(method, params);
+  // importing servers or removing a plugin with its servers says here which approvals are gone
+  showServerNotices(res);
+  return res;
 }
 
 export function say(tone: "success" | "danger" | "info", text: string) {

@@ -24,11 +24,14 @@ export type ParsedImport = {
   /** Entries that can be imported, with the command each one runs (`null` for hosted servers). */
   valid: { name: string; command: string | null; address: string | null }[];
   invalid: ImportIssue[];
+  /** Lists with servers in them that are not imported, because `read` counts first. */
+  ignoredLists: { ignored: string; read: string }[];
   /** `{"mcpServers": {...}}` holding only the valid entries: this is what goes to the server. */
   json: string;
 };
 
-const ROOT_KEYS = ["mcpServers", "servers", "mcp_servers", "mcp"] as const;
+/** Where the servers of a paste may be, in the order in which they count (pm-mcp config.rs `LISTS`). */
+const LISTS = ["mcpServers", "servers", "mcp_servers", "mcp.servers", "mcp.mcpServers", "mcp"] as const;
 const HTTP_TYPES = new Set(["streamablehttp", "http", "streamable", "remote"]);
 
 function isRecord(v: unknown): v is Record<string, unknown> {
@@ -106,9 +109,36 @@ function checkEntry(
   return { ok: true, command, address: null };
 }
 
+/** Whether a server is described here, and not a list of servers. */
+function describesServer(v: Record<string, unknown>): boolean {
+  return ["command", "url", "serverUrl", "httpUrl"].some((k) => typeof v[k] === "string" || Array.isArray(v[k]));
+}
+
+/** The list at one of the `LISTS`, as far as it is one. The same rule as `list_at` of the server. */
+function listAt(root: Record<string, unknown>, place: (typeof LISTS)[number]): Record<string, unknown> | null {
+  const mcp = root.mcp;
+  const nested = (key: string) => {
+    const v = isRecord(mcp) ? mcp[key] : undefined;
+    return isRecord(v) && !describesServer(v) ? v : null;
+  };
+  if (place.startsWith("mcp.")) {
+    return nested(place.slice(4));
+  }
+  const list = root[place];
+  if (!isRecord(list)) {
+    return null;
+  }
+  const inner = place === "mcp" ? ["servers", "mcpServers"].filter((k) => nested(k)) : [];
+  if (inner.length === 0) {
+    return list;
+  }
+  // beside a list of its own, `mcp` holds other settings; only what describes a server is one
+  return Object.fromEntries(Object.entries(list).filter(([k, v]) => !inner.includes(k) && isRecord(v) && describesServer(v)));
+}
+
 /** Reads pasted MCP JSON (Claude Desktop, Cursor, Cline, VS Code, bare name map) entry by entry. */
 export function parseMcpImport(input: string): ParsedImport {
-  const empty: ParsedImport = { valid: [], invalid: [], json: "" };
+  const empty: ParsedImport = { valid: [], invalid: [], ignoredLists: [], json: "" };
   const text = input.replace(/^\uFEFF/u, "").trim();
   if (!text) {
     return { ...empty, fatal: "empty" };
@@ -125,15 +155,14 @@ export function parseMcpImport(input: string): ParsedImport {
   if (!isRecord(root)) {
     return { ...empty, fatal: "notObject" };
   }
-  let servers: Record<string, unknown> | null = null;
-  for (const key of ROOT_KEYS) {
-    const v = root[key];
-    if (isRecord(v)) {
-      servers = v;
-      break;
-    }
-  }
-  if (!servers) {
+  // the first list with something in it is read, as on the server
+  const lists = LISTS.flatMap((place) => {
+    const list = listAt(root, place);
+    return list ? [{ place, list }] : [];
+  });
+  const [read, ...others] = lists.filter(({ list }) => Object.keys(list).length > 0);
+  let servers: Record<string, unknown> | null = read?.list ?? null;
+  if (lists.length === 0) {
     const values = Object.values(root);
     if (values.length > 0 && values.every(isRecord)) {
       servers = root;
@@ -154,7 +183,8 @@ export function parseMcpImport(input: string): ParsedImport {
       invalid.push({ name, reason: res.reason });
     }
   }
-  return { valid, invalid, json: valid.length ? JSON.stringify({ mcpServers: kept }) : "" };
+  const ignoredLists = read ? others.map(({ place }) => ({ ignored: place, read: read.place })) : [];
+  return { valid, invalid, ignoredLists, json: valid.length ? JSON.stringify({ mcpServers: kept }) : "" };
 }
 
 // -------------------------------------------------------------- tool danger

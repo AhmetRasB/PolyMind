@@ -418,10 +418,10 @@ Method names below are the ones this server advertises today (`methods/mod.rs`, 
 | Read: chat and sessions | `health`, `status`, `chat.history`, `chat.startup`, `chat.metadata`, `sessions.list/search/describe/resolve`, `sessions.messages.subscribe/unsubscribe`, `sessions.subscribe`, `sessions.groups.list`, `agents.list`, `agent.identity.get`, `models.list`, `users.self/list`, `users.prefs.get`, `projects.list`, `commands.list`, `tools.effective/catalog`, `artifacts.list`, `question.list`, `sessions.processes.list`, `presence.activity`, `progressCard.get`, `update.status`, `channels.status` | yes | yes | yes | yes |
 | Read: automation and Council status | `cron.list/get/status/runs/history/listSuspended`, `polymind.automation.board/preview`, `polymind.council.runs/run.get/session.get/history.list/history.get/members/agents`, `polymind.workers.list` | yes | yes | yes | yes |
 | Read: files and git (registered projects only) | `polymind.ide.root/tree/fileList/stat/file.read/search/git.status/git.diff/git.log/changes/reviewed.get/trash.list`, `polymind.portals.list/read` | yes | yes | yes | yes |
-| Chat | `chat.send`, `chat.abort`, `sessions.abort`, `sessions.create/patch/reset`, `users.prefs.set`, `users.setDisplayName` | no | yes | yes | yes |
+| Chat | `chat.send`, `chat.abort`, `sessions.abort`, `sessions.create/patch`, `users.prefs.set`, `users.setDisplayName` | no | yes | yes | yes |
 | Approvals | `approval.resolve`, `exec.approval.list`, `plugin.approval.list`, `openclaw.approval.list`, `exec.approvals.get` | list only | list only | yes | yes |
 | Stop Council and workers | `polymind.council.abort`, `polymind.workers.stop` | no | no | yes | yes |
-| Write: runs and organisation | `sessions.delete`, `sessions.groups.create/rename/delete/put`, `projects.register/remove/rename`, `polymind.council.discuss/execute`, `cron.run`, `cron.acknowledgeFailure`, `polymind.ide.reviewed.set`, `polymind.ide.checkpoint.take` | no | no | no | yes |
+| Write: runs and organisation | `sessions.delete`, `sessions.reset`, `sessions.groups.create/rename/delete/put`, `projects.register/remove/rename`, `polymind.council.discuss/execute`, `cron.run`, `cron.acknowledgeFailure`, `polymind.ide.reviewed.set`, `polymind.ide.checkpoint.take` | no | no | no | yes |
 | Write: files | `polymind.ide.file.write/create/rename/delete`, `polymind.ide.trash.restore`, `polymind.ide.git.discard`, `polymind.portals.export/delete` | no | no | no | yes (inside project roots only; size cap 2 MiB per write) |
 | Never remote (v1) | see list below | no | no | no | no |
 

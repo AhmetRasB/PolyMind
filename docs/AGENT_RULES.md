@@ -47,7 +47,8 @@ These are never negotiable. The short form is in AGENTS.md.
    is shared: never run `cargo clean`, and if you see "Blocking waiting for file lock", wait.
 4. **Tests.** Every fix gets a test where practical. Tests must not hit the network, real providers, the real OS
    keychain or programs on the machine's `PATH`. Do not use fixed sleeps that a slow CI machine breaks; wait for the
-   result instead.
+   result instead. A test that undoes a safety check to see it fail follows the same rule: it calls only the check, or
+   uses a program that does not exist or a loopback address.
 5. **Cross-platform.** Paths and processes must work on macOS, Windows and Linux. CI runs clippy on Linux with
    `-D warnings`, so code or imports used only under `cfg(target_os = "macos")` must be gated the same way.
 6. **Quality.** No `todo!()` or `unimplemented!()` in real paths, no panics on bad input, errors mapped to

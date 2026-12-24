@@ -613,7 +613,7 @@ seq:int>=0 (REQ, per-run monotonic)  state:"status"|"delta"|"final"|"aborted"|"e
  "errorDetail"?:{"provider":"p","model":"m","failoverReason":"..","httpStatus":429,"providerErrorMessagePreview":".."},
  "usage"?,"stopReason"?:"error"}
 ```
-`errorKind` in `refusal|timeout|rate_limit|context_length|state_contention|unknown` (UI maps `timeout` to run status timeout). `errorMessage` REQ in practice (displayed). Also the UI accepts an `agent` event `stream:"notice"` with `data.phase:"chat_error"` as a chat error fallback; not needed if you send `chat error`.
+`errorKind` in `refusal|timeout|rate_limit|context_length|state_contention|payment_required|unknown`; `retryAfterMs` (optional) says in how many ms the models can be used again (UI maps `timeout` to run status timeout). `errorMessage` REQ in practice (displayed). Also the UI accepts an `agent` event `stream:"notice"` with `data.phase:"chat_error"` as a chat error fallback; not needed if you send `chat error`.
 
 ### A.3.7 state: "status"
 `{"state":"status","phase":"starting_model","waitReason"?:"response"|"slot","retry"?:{"attempt":1,"maxAttempts":3,"reason":"..","retryAt"?:ms}}`.
@@ -956,7 +956,7 @@ Field semantics:
 | `isMain`, `isBackground`, `isDock` | bool | main row highlighted; `isDock` rows hidden when `excludeDock:true` (UI always sends it) |
 | `spawnedBy`, `parentSessionKey`, `parentSessionId`, `childSessions[]`, `spawnDepth`, `subagentRole`, `controlOwnerSessionKey` | | sub-agent tree (sidebar children, subagents panel). Map Polymind sub-chats/sub-agents here. `spawnedBy` is the filter param for "children of X". |
 | `projectId`, `workspaceDir`, `execCwd`, `worktree{id,branch,repoRoot}`, `worktreeState`, `repository{url,ref,branch}`, `deviceFolder{deviceId,path}` | | workspace binding shown in header/diff panel; `projectId`+`workspaceDir` are the useful ones for Polymind folder projects |
-| `permissionMode` | `read-only\|guarded\|workspace\|full` | composer permission chip. Map Polymind Plan/Act + auto-approve here (read-only ~ Plan, guarded ~ Act w/ prompts, workspace/full ~ auto-approve). |
+| `permissionMode`, `permissionModeInherited?` | `read-only\|guarded\|workspace\|full`, boolean | composer permission chip. Map Polymind Plan/Act + auto-approve here (read-only ~ Plan, guarded ~ Act w/ prompts, workspace/full ~ auto-approve). |
 | `toolOverrides{mcpServers:{name:bool},mcpToolsDeny:{name:[tools]},skills:{name:bool},webSearch}` | | per-session MCP/skill toggles (`sessions.patch toolOverrides`) |
 | `visibility`, `owner`, `participants`, `createdActor`, `sharingRole`... | | multi-user/sharing; omit (single local user) |
 | `channel`, `accountId`, `peerKind`, `chatType`, `origin`, `deliveryContext`, `lastChannel`, `lastTo` | | channel-originated sessions (Telegram etc.); omit for local |
@@ -1819,13 +1819,15 @@ Retry in place (`chat.send` with `retryMessageId`):
   other options are ignored.
 * Everything after the message is removed and the message is answered again. It keeps its id, text and attachments. Project
   files are not touched. Windows get `sessions.changed` with `reason: "rewind"` and load the chat again.
-* Use the `runId` of the result: it can differ from `idempotencyKey`.
+* The `runId` of the result and of the events is the `idempotencyKey` of the call.
 * When messages follow, the first call is refused with `retry_removes_messages` and their number in `details.removes`. Ask the
   user, then repeat the call with `retryRemoves` set to that number. If the number changed in between, it is refused again.
-* Other refusals: `retry_message_gone` (no such user message in the chat), `retry_needs_new_message` (the text starts with `@` or
-  `/`, or it is a Compare chat: send it as a new message), `session_active` (a reply is running or a message is waiting).
+* Other refusals: `retry_message_gone` (no such user message in the chat), `session_active` (a reply is running or a message is
+  waiting).
+* A message to chosen models or agents (`@`) and one of a Compare chat are answered in place too, by the same ones.
 * A task given to a team (stored as `[Team: <mode>] <task>`) is answered by the same members in the same mode again. For one
-  stored before the members were kept with the message, the chat's own model answers.
+  stored before the members were kept with the message, the chat's own model answers. The refusal `retry_removes_messages` then
+  has `details.teamUnknown: true`, and the run sends a notice with the code `team_unknown`.
 * `unknown_team_member`: a member of that team no longer exists. Nothing is removed, and `retry_removes_messages` is not asked
   first. The message names the member.
 
@@ -1842,8 +1844,7 @@ Stopping a run (`chat.abort`, `sessions.abort`):
 A chat that is running. `hasActiveRun: true`, `activeRunIds` and `status: "running"` hold from the moment `chat.send` answers
 `started`, in `sessionInfo` of `chat.history`, in session rows and in session events. `chat.history` then always has `inFlightRun`
 too. For a moment after the start, before the first event of the run, it is `{runId, text: "", startedAt}` without
-`textThroughEventSeq`, and `startedAt` is the time of the request. One exception: the run of a sub-agent, in the sub-agent's own
-chat, has `hasActiveRun: true` without `inFlightRun` once its events come.
+`textThroughEventSeq`, and `startedAt` is the time of the request. This also holds for the run of a sub-agent in its own chat.
 
 Summary jobs (`polymind.meetings.jobs`):
 
@@ -1871,6 +1872,8 @@ Dictation after a lost connection:
 
 Permission mode of a chat (`permissionMode` of `sessions.create` and `sessions.patch`):
 
+* `permissionModeInherited` in session rows, session events and the answer of `sessions.patch` is `true` when the chat has no
+  rules of its own. `permissionMode` is then only the mode that applies right now.
 * Every mode stores rules on the chat itself. So a chat set to `guarded` or `read-only` still asks when YOLO is on for every
   chat. `read-only` stores the rules of `guarded`: they count after the chat leaves Plan mode.
 * `null` in `sessions.create` is the same as leaving the field out. In `sessions.patch` it takes the chat's own rules off: the
@@ -1944,6 +1947,9 @@ Other refusal codes:
 | `CHANNEL_ID_REQUIRED` | saving a channel | `id` is there but blank. Leave it out for a new channel. |
 | `CRON_BAD_FIELD` | `cron.*` | A field has the wrong type or a value that is not known, such as a blank `mode` of `cron.run`. |
 | `MODEL_NAME_TAKEN` | `polymind.local.tune` | A local model has this name already. |
+| `folder_no_answer` | `chat.send`, `cron.run`, anything else that starts a run | The drive with the folder of the chat does not answer, so its rules could not be checked. Nothing was started. |
+| `COUNCIL_PROJECT_TOO_BROAD` | `polymind.council.*` with a project folder | The folder holds everybody's files or every program (such as `/Users`). Choose one in it. |
+| `not_from_catalog` | `polymind.mcp.update` with `params` | The server was not installed from the catalog. Edit its command or address. |
 | `installed_copy` | installing a plugin from a folder | The folder is the installed copy of a plugin. Choose the one it came from. |
 | `input_not_audio`, `bad_size`, `bad_duration` | `polymind.media.generate` | The input file is no audio or video, or the size or length is out of range. |
 
@@ -1957,10 +1963,11 @@ address or headers change, nothing the user allowed for the tools of that name c
   `polymind.skills.mcpImport`, `polymind.skills.uninstall` (with `removeServers`), `config.patch` and `config.set`.
 * The answer then has `notices: [{code: "MCP_APPROVALS_CLEARED", servers, message}]`: `servers` are the names that lost
   something, `message` is in the window's language. Without a loss there is no `notices`. Approvals that were only in the
-  entry of a server that is deleted or replaced are not reported; `polymind.mcp.update` does report them. `config.patch` and
+  entry of a server that is changed, replaced or deleted are reported too. `config.patch` and
   `config.set` also report approvals that the document gives and that were not saved, and can add the notices
   `MCP_SAVED_OFF` and `MCP_SETTINGS_IGNORED` (see "Settings documents").
-* `approvals_not_removed`: a grant could not be removed, so the server was not changed. No approval was removed either.
+* `approvals_not_removed`: a grant could not be removed, so the server was not changed. No approval was removed either. When
+  only grants given during the change could not be removed, the message says so: the change is saved, the servers are off.
   `polymind.skills.uninstall` does not fail with it (see the table).
 * `MCP_UNKNOWN_TOOL`: only a tool that a saved server lists right now can be approved. This holds for
   `polymind.mcp.setAutoApprove`, for `mcpToolAllowlist` in `polymind.autoApprove.set` (global or one chat) and for

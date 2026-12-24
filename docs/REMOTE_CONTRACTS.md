@@ -485,10 +485,10 @@ in `advertised_methods()` has no entry, and `no_scope_can_call_the_never_remote_
 | `read.automation` | read | `cron.list/get/status/runs/history/listSuspended`, `polymind.council.runs/run.get/...`, `polymind.workers.list` |
 | `read.files` | read | `polymind.ide.tree/file.read/search/git.*`, `polymind.portals.list/read`, `sessions.files.*` |
 | `approvals.list` | read | `exec.approval.list`, `plugin.approval.list`, `openclaw.approval.list`, `exec.approvals.get`, `exec.approval.grants.list`, `approval.history`, `approval.get` |
-| `chat` | chat | `chat.send`, `chat.abort`, `sessions.abort/create/patch/reset/fork`, `users.prefs.set`, `users.setDisplayName` |
+| `chat` | chat | `chat.send`, `chat.abort`, `sessions.abort/create/patch/fork`, `users.prefs.set`, `users.setDisplayName` |
 | `approve` | approve | `approval.resolve` (dangerous allows: see 3.5) |
 | `stop` | approve | `polymind.council.abort`, `polymind.workers.stop` |
-| `write.runs` | full | `sessions.delete`, `sessions.groups.create/rename/delete/put`, `projects.remove/rename`, `polymind.council.discuss/execute/history.resume`, `cron.run`, `cron.acknowledgeFailure`, `polymind.ide.reviewed.set`, `polymind.ide.checkpoint.take` |
+| `write.runs` | full | `sessions.delete`, `sessions.reset`, `sessions.groups.create/rename/delete/put`, `projects.remove/rename`, `polymind.council.discuss/execute/history.resume`, `cron.run`, `cron.acknowledgeFailure`, `polymind.ide.reviewed.set`, `polymind.ide.checkpoint.take` |
 | `write.files` | full | `polymind.ide.file.write/create/rename/delete`, `polymind.ide.trash.restore`, `polymind.ide.git.discard`, `polymind.portals.export/delete` (content over 2 MiB: `REMOTE_WRITE_TOO_LARGE`) |
 | `never` | nobody | everything below |
 
